@@ -10,6 +10,8 @@
 import { useState, useEffect, useCallback, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { ipc } from "../../lib/ipc/client";
+import { describeError } from "../../i18n";
+import { toast } from "../../lib/store/toastStore";
 import type { LspServerConfigDto, LspServerStatusDto } from "../../lib/ipc/client";
 import { Spinner } from "../../components/ui/Spinner";
 
@@ -158,6 +160,26 @@ export function LspSection(): ReactNode {
     }
   }, [loadStatuses]);
 
+  // Registry-driven install (ADR-0032 R4-c): npm/pypi/go-install land on
+  // PATH; github-release downloads into the app-data lsp/ dir.
+  const [installing, setInstalling] = useState<string | null>(null);
+  const installServer = useCallback(
+    async (language: string): Promise<void> => {
+      setInstalling(language);
+      try {
+        const report = await ipc.lspInstall(language);
+        toast.success(t("settings.lsp.installDone", { server: report.serverId, version: report.version }));
+        void loadConfigs();
+        void loadStatuses();
+      } catch (e) {
+        toast.error(describeError(e));
+      } finally {
+        setInstalling(null);
+      }
+    },
+    [loadConfigs, loadStatuses, t],
+  );
+
   const redetect = useCallback(
     async (language: string): Promise<void> => {
       setDetecting(language);
@@ -245,6 +267,15 @@ export function LspSection(): ReactNode {
                   )}
                 </div>
                 <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => void installServer(cfg.language)}
+                    disabled={installing !== null}
+                    className="rounded border border-ink-muted/40 px-2 py-0.5 text-xs text-ink-muted hover:bg-ink-muted/10 disabled:cursor-not-allowed disabled:opacity-40"
+                    title={t("settings.lsp.installHint")}
+                  >
+                    {installing === cfg.language ? t("settings.lsp.installing") : t("settings.lsp.install")}
+                  </button>
                   <button
                     type="button"
                     onClick={() => void redetect(cfg.language)}

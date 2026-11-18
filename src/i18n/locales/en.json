@@ -896,7 +896,11 @@
       "editorNoLsp": "No LSP",
       "logsShow": "Server logs (stderr)",
       "logsHide": "Hide server logs",
-      "logsEmpty": "No log output yet"
+      "logsEmpty": "No log output yet",
+      "install": "Install",
+      "installing": "Installing…",
+      "installDone": "{{server}} {{version}} installed",
+      "installHint": "Install the default server via its registry source (npm / pip / go / GitHub release)"
     },
     "navLabel": "Settings sections",
     "evolution": {

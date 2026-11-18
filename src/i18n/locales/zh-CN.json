@@ -896,7 +896,11 @@
       "editorNoLsp": "无 LSP",
       "logsShow": "服务器日志（stderr）",
       "logsHide": "收起服务器日志",
-      "logsEmpty": "暂无日志输出"
+      "logsEmpty": "暂无日志输出",
+      "install": "安装",
+      "installing": "安装中…",
+      "installDone": "{{server}} {{version}} 安装完成",
+      "installHint": "按注册表声明的来源安装默认服务器（npm / pip / go / GitHub release）"
     },
     "navLabel": "设置分类",
     "evolution": {
