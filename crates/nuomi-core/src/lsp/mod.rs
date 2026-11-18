@@ -19,14 +19,20 @@ pub mod client;
 pub mod defaults;
 pub mod detector;
 pub mod docstore;
+pub mod dto;
 pub mod manager;
+pub mod mux;
+pub mod provider;
 pub mod transport;
 pub mod types;
 pub mod uri;
 
 pub use client::LspClient;
 pub use docstore::DocStore;
+pub use dto::{DocSymbolDto, HoverDto, LocationDto, NavResult, Precision, WsSymbolDto};
 pub use manager::{ConfigSource, LspManager};
+pub use mux::LocationKind;
+pub use provider::{LspProvider, NavRequest, WsSymbolRequest};
 pub use types::{LspLanguageId, LspServerConfig, LspServerStatus};
 
 use thiserror::Error;

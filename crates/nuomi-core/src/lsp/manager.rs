@@ -19,6 +19,9 @@ use super::client::LspClient;
 use super::defaults;
 use super::detector;
 use super::docstore::{self, ContentChange, DocStore};
+use super::dto::{DocSymbolDto, HoverDto, LocationDto, NavResult, WsSymbolDto};
+use super::mux;
+use super::provider::{LanguageProvider, LspProvider, NavRequest, WsSymbolRequest};
 use super::types::{LspLanguageId, LspServerConfig, LspServerStatus};
 use super::LspError;
 
@@ -89,6 +92,9 @@ pub struct LspManager {
     cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
     /// Spawn failure backoff per language.
     backoff: Mutex<HashMap<LspLanguageId, BackoffState>>,
+    /// Registered navigation providers per language (v1: the LSP provider;
+    /// SCIP/tree-sitter plug in during R4, ADR-0032).
+    providers: Mutex<HashMap<LspLanguageId, Vec<Arc<dyn LanguageProvider>>>>,
     /// Database path for config persistence. `None` = in-memory only (tests).
     db_path: Option<PathBuf>,
 }
@@ -103,6 +109,7 @@ impl LspManager {
             log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             cancels: Arc::new(Mutex::new(HashMap::new())),
             backoff: Mutex::new(HashMap::new()),
+            providers: Mutex::new(HashMap::new()),
             db_path: None,
         }
     }
@@ -125,6 +132,7 @@ impl LspManager {
             log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             cancels: Arc::new(Mutex::new(HashMap::new())),
             backoff: Mutex::new(HashMap::new()),
+            providers: Mutex::new(HashMap::new()),
             db_path: Some(db_path),
         }
     }
@@ -358,6 +366,12 @@ impl LspManager {
                 entry.client = Some(Arc::clone(&client));
                 entry.status = LspServerStatus::Ready;
                 self.backoff.lock().await.remove(language);
+                // (Re)register the navigation provider for this language
+                // (fresh client after a crash → fresh provider, ADR-0032 R2).
+                self.providers.lock().await.insert(
+                    language.clone(),
+                    vec![Arc::new(LspProvider::new(Arc::clone(&client)))],
+                );
                 Ok(client)
             }
             Err(e) => {
@@ -421,6 +435,8 @@ impl LspManager {
             }
             entry.status = LspServerStatus::NotStarted;
         }
+        drop(registry);
+        self.providers.lock().await.remove(language);
         Ok(())
     }
 
@@ -436,6 +452,8 @@ impl LspManager {
             }
             entry.status = LspServerStatus::NotStarted;
         }
+        drop(registry);
+        self.providers.lock().await.clear();
     }
 
     /// Get the list of all known (configured) languages.
@@ -654,6 +672,80 @@ impl LspManager {
         let buf = self.log_buffer.lock().await;
         let start = buf.len().saturating_sub(n);
         buf.iter().skip(start).cloned().collect()
+    }
+
+    // ---------- navigation via the provider mux (ADR-0032 R2) ----------
+
+    async fn providers_for(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+    ) -> Result<Vec<Arc<dyn LanguageProvider>>, LspError> {
+        // Lazily start (and therefore register) the provider set.
+        self.ensure_started(language, root_uri).await?;
+        Ok(self
+            .providers
+            .lock()
+            .await
+            .get(language)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Hover across all supporting providers (merged, source-annotated).
+    pub async fn nav_hover(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        req: &NavRequest,
+    ) -> Result<Vec<HoverDto>, LspError> {
+        let providers = self.providers_for(language, root_uri).await?;
+        Ok(mux::hover_all(&providers, req).await)
+    }
+
+    /// First non-empty location result in priority order.
+    pub async fn nav_locations(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        kind: mux::LocationKind,
+        req: &NavRequest,
+    ) -> Result<Option<NavResult<LocationDto>>, LspError> {
+        let providers = self.providers_for(language, root_uri).await?;
+        mux::first_non_empty_locations(&providers, req, kind).await
+    }
+
+    /// References union (deduped, exact sources first).
+    pub async fn nav_references(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        req: &NavRequest,
+    ) -> Result<NavResult<LocationDto>, LspError> {
+        let providers = self.providers_for(language, root_uri).await?;
+        Ok(mux::references_union(&providers, req).await)
+    }
+
+    /// Document symbols (main source, fall through on empty).
+    pub async fn nav_document_symbols(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        req: &NavRequest,
+    ) -> Result<NavResult<DocSymbolDto>, LspError> {
+        let providers = self.providers_for(language, root_uri).await?;
+        Ok(mux::document_symbols_main(&providers, req).await)
+    }
+
+    /// Workspace symbols union (deduped).
+    pub async fn nav_workspace_symbols(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        req: &WsSymbolRequest,
+    ) -> Result<NavResult<WsSymbolDto>, LspError> {
+        let providers = self.providers_for(language, root_uri).await?;
+        Ok(mux::workspace_symbols_union(&providers, req).await)
     }
 }
 
