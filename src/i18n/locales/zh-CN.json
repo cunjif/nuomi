@@ -893,7 +893,10 @@
       "sourceDefault": "默认",
       "sourceNone": "无",
       "editorTooltip": "LSP: {{status}}",
-      "editorNoLsp": "无 LSP"
+      "editorNoLsp": "无 LSP",
+      "logsShow": "服务器日志（stderr）",
+      "logsHide": "收起服务器日志",
+      "logsEmpty": "暂无日志输出"
     },
     "navLabel": "设置分类",
     "evolution": {
@@ -1128,6 +1131,10 @@
       "gotoDefinition": "转到定义",
       "findReferences": "查找引用",
       "noReferences": "未找到引用",
+      "sourceLsp": "LSP",
+      "sourceIndex": "本地索引",
+      "loadingReferences": "正在查找引用…",
+      "referencesTruncated": "仅显示前 {{total}} 条结果",
       "jumpBack": "后退（跳转历史）",
       "jumpForward": "前进（跳转历史）",
       "goToTypeDefinition": "转到类型定义",

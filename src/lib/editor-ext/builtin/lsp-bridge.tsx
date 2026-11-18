@@ -44,7 +44,9 @@ import { extractSymbols } from "./outline-symbols";
 
 export const EXT_ID = "builtin.lsp-bridge";
 
-const LSP_LANGUAGES = ["typescript", "javascript", "rust", "python", "java", "go", "c", "cpp"];
+/** Monaco language ids with LSP wiring (also drives the Alt+F1 references
+ * panel and the MonacoTab outline LSP preference, ADR-0032 R3). */
+export const LSP_LANGUAGES = ["typescript", "javascript", "rust", "python", "java", "go", "c", "cpp"];
 
 // Timeout tiers (ADR-0031): completion stays tight (typing latency), hover /
 // signature / formatting get a mid budget, cross-file navigation gets the
@@ -68,7 +70,7 @@ export function updateLspStatusCache(entries: Record<string, string>): void {
 }
 
 /** True when the LS is known to be unusable — providers return undefined immediately. */
-function lspBlocked(language: string): boolean {
+export function lspBlocked(language: string): boolean {
   const status = lspStatusCache.get(language);
   return status === "failed" || status === "disabled";
 }
@@ -1238,6 +1240,40 @@ const STATUS_DOT_BG: Record<string, string> = {
 function LspStatusIndicator(): ReactNode {
   const [statusMap, setStatusMap] = useState<Record<string, string>>({});
   const [activeLang, setActiveLang] = useState<string | null>(null);
+  const [progressPct, setProgressPct] = useState<number | null>(null);
+
+  // Work-done progress (ADR-0032 R3): $/progress notifications flow through
+  // the shell's `lsp://` event channel — show the latest percentage while a
+  // server reports an indexing/analysis token, clear it on `end`.
+  useEffect(() => {
+    if (!hasTauriRuntime()) return undefined;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{
+          language: string;
+          method: string;
+          params: { token?: string; value?: { kind?: string; percentage?: number } };
+        }>("lsp://$/progress", (e) => {
+          const value = e.payload.params?.value;
+          if (value === undefined || value === null) return;
+          if (value.kind === "end") {
+            setProgressPct(null);
+          } else if (typeof value.percentage === "number") {
+            setProgressPct(Math.max(0, Math.min(100, Math.round(value.percentage))));
+          }
+        }),
+      )
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!hasTauriRuntime()) return undefined;
@@ -1291,6 +1327,7 @@ function LspStatusIndicator(): ReactNode {
     >
       <span className={`inline-block h-1.5 w-1.5 rounded-full ${STATUS_DOT_BG[kind]}`} />
       {label}
+      {progressPct !== null && <span className="font-mono">…{progressPct}%</span>}
     </div>
   );
 }

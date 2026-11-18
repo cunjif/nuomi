@@ -893,7 +893,10 @@
       "sourceDefault": "Default",
       "sourceNone": "None",
       "editorTooltip": "LSP: {{status}}",
-      "editorNoLsp": "No LSP"
+      "editorNoLsp": "No LSP",
+      "logsShow": "Server logs (stderr)",
+      "logsHide": "Hide server logs",
+      "logsEmpty": "No log output yet"
     },
     "navLabel": "Settings sections",
     "evolution": {
@@ -1121,6 +1124,10 @@
       "gotoDefinition": "Go to Definition",
       "findReferences": "Find References",
       "noReferences": "No references found",
+      "sourceLsp": "LSP",
+      "sourceIndex": "local index",
+      "loadingReferences": "Searching references…",
+      "referencesTruncated": "Showing {{total}} of more results",
       "jumpBack": "Back (jump history)",
       "jumpForward": "Forward (jump history)",
       "goToTypeDefinition": "Go to Type Definition",

@@ -177,6 +177,23 @@ export function LspSection(): ReactNode {
     [],
   );
 
+  // Server stderr log tail (ADR-0032 R3): 3s polling while expanded.
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [logs, setLogs] = useState<string[]>([]);
+  const refreshLogs = useCallback(async () => {
+    try {
+      setLogs(await ipc.lspLogTail(200));
+    } catch {
+      // best-effort
+    }
+  }, []);
+  useEffect(() => {
+    if (!logsOpen) return undefined;
+    void refreshLogs();
+    const timer = setInterval(() => void refreshLogs(), 3000);
+    return () => clearInterval(timer);
+  }, [logsOpen, refreshLogs]);
+
   if (loading) {
     return (
       <div className="p-4">
@@ -285,6 +302,25 @@ export function LspSection(): ReactNode {
             </div>
           );
         })}
+      </div>
+
+      <div className="mt-4">
+        <button
+          type="button"
+          onClick={() => setLogsOpen((v) => !v)}
+          aria-expanded={logsOpen}
+          className="rounded border border-ink-muted/40 px-2 py-1 text-xs text-ink-muted hover:bg-ink-muted/10"
+        >
+          {logsOpen ? t("settings.lsp.logsHide") : t("settings.lsp.logsShow")}
+        </button>
+        {logsOpen && (
+          <pre
+            data-testid="lsp-log-tail"
+            className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap rounded border border-ink-muted/30 bg-surface p-2 font-mono text-[11px] leading-relaxed text-ink-muted"
+          >
+            {logs.length === 0 ? t("settings.lsp.logsEmpty") : logs.join("\n")}
+          </pre>
+        )}
       </div>
     </div>
   );

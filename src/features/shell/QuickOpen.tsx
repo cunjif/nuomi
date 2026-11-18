@@ -285,7 +285,9 @@ export function QuickOpen(): ReactNode {
           line,
         });
       }
-      return hits.filter((h) => h.name !== "");
+      // Cap at the query-result level too (ADR-0032 R3): huge symbol tables
+      // stop at 200 entries; the UI list further slices to MAX_RESULTS.
+      return hits.filter((h) => h.name !== "").slice(0, 200);
     },
     enabled: mode === "symbols" && symbolLang !== null,
     staleTime: 15_000,

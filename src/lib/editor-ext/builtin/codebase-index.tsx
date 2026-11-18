@@ -23,6 +23,7 @@ import type { EditorExtContext } from "../types";
 import { getOutlineProviders } from "../registry";
 import { ipc } from "../../../lib/ipc/client";
 import { i18n } from "../../../i18n";
+import { useUiStore } from "../../../lib/store/uiStore";
 import {
   jumpBack,
   jumpForward,
@@ -31,10 +32,32 @@ import {
   requestOpenSymbol,
   type ReferenceHit,
 } from "../indexer/workspace-index";
+import { LSP_LANGUAGES, lspBlocked, nextReqId, seqOfDoc } from "./lsp-bridge";
+import { groupByPath } from "./outline-symbols";
 
 export const EXT_ID = "builtin.codebase-index";
 
 const NAV_LANGUAGES = ["typescript", "javascript", "rust", "python", "java", "go", "c", "cpp"];
+
+/** References panel cap (ADR-0032 R3): LSP results beyond this are truncated
+ * with an explicit notice instead of freezing the DOM. */
+const REFERENCES_PANEL_CAP = 500;
+
+/** `file://` LSP location URI → workspace-relative path (or null outside root). */
+async function lspUriToRelative(uri: string): Promise<string | null> {
+  try {
+    const ws = await ipc.getWorkspace();
+    const root = ws.root ?? "";
+    if (root === "") return null;
+    const { Uri } = await import("monaco-editor");
+    const fsPath = Uri.parse(uri).fsPath.replaceAll("\\", "/");
+    const normRoot = root.replaceAll("\\", "/").replace(/\/+$/, "");
+    if (!fsPath.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)) return null;
+    return fsPath.slice(normRoot.length + 1);
+  } catch {
+    return null;
+  }
+}
 
 function wordAt(model: Monaco.editor.ITextModel, position: Monaco.Position): string | null {
   const word = model.getWordAtPosition(position);
@@ -111,24 +134,78 @@ interface NavHit {
   text: string;
 }
 
+export interface NavPanelOptions {
+  /** Result provenance shown as a badge: "lsp" (exact) vs "index" (local). */
+  source?: string | null;
+  /** How many hits were dropped beyond the panel cap (0 = none). */
+  truncated?: number;
+}
+
 interface NavPanelState {
   open: boolean;
   word: string;
   hits: NavHit[];
+  source: string | null;
+  loading: boolean;
+  truncated: number;
   close: () => void;
-  show: (word: string, hits: NavHit[]) => void;
+  /** Immediate display of a query still in flight (loading=true). */
+  showLoading: (word: string) => void;
+  show: (word: string, hits: NavHit[], opts?: NavPanelOptions) => void;
+  /** Backfills a line snippet once fetched from disk. */
+  updateHitText: (path: string, line: number, text: string) => void;
 }
 
 export const useNavPanelStore = create<NavPanelState>((set) => ({
   open: false,
   word: "",
   hits: [],
+  source: null,
+  loading: false,
+  truncated: 0,
   close: () => set({ open: false }),
-  show: (word, hits) => set({ open: true, word, hits }),
+  showLoading: (word) => set({ open: true, word, hits: [], source: null, loading: true, truncated: 0 }),
+  show: (word, hits, opts) =>
+    set({
+      open: true,
+      word,
+      hits,
+      source: opts?.source ?? null,
+      loading: false,
+      truncated: opts?.truncated ?? 0,
+    }),
+  updateHitText: (path, line, text) =>
+    set((s) => ({
+      hits: s.hits.map((h) => (h.path === path && h.line === line && h.text === "" ? { ...h, text } : h)),
+    })),
 }));
 
 function toNavHits(hits: ReferenceHit[]): NavHit[] {
   return hits.map((h) => ({ path: h.path, line: h.line, text: h.text }));
+}
+
+/** Fetch line snippets for LSP hits (server locations carry no text). Serial
+ * reads capped at one pass; failures leave the snippet empty. */
+async function fetchMissingLineTexts(hits: NavHit[]): Promise<void> {
+  const missingPaths = [...new Set(hits.filter((h) => h.text === "").map((h) => h.path))];
+  if (missingPaths.length === 0) return;
+  const wsId = useUiStore.getState().activeWorkspaceId;
+  if (wsId === null) return;
+  for (const path of missingPaths) {
+    let lines: string[] | null = null;
+    try {
+      const content = await ipc.readFile(path, wsId);
+      lines = content.split("\n");
+    } catch {
+      lines = null;
+    }
+    if (lines === null) continue;
+    const { updateHitText } = useNavPanelStore.getState();
+    for (const hit of hits.filter((h) => h.path === path && h.text === "")) {
+      const text = (lines[hit.line] ?? "").trim();
+      if (text !== "") updateHitText(path, hit.line, text);
+    }
+  }
 }
 
 function NavPanel(): ReactNode {
@@ -136,10 +213,34 @@ function NavPanel(): ReactNode {
   const open = useNavPanelStore((s) => s.open);
   const word = useNavPanelStore((s) => s.word);
   const hits = useNavPanelStore((s) => s.hits);
+  const source = useNavPanelStore((s) => s.source);
+  const loading = useNavPanelStore((s) => s.loading);
+  const truncated = useNavPanelStore((s) => s.truncated);
   const close = useNavPanelStore((s) => s.close);
   const rootRef = useRef<HTMLDivElement>(null);
   useClickOutside([rootRef], { enabled: open, onOutside: close });
+
+  const grouped = groupByPath(hits);
+
+  // LSP hits carry no line text: backfill snippets from disk once per query.
+  useEffect(() => {
+    if (!open || loading || hits.length === 0) return;
+    let cancelled = false;
+    void (async () => {
+      const missing = hits.filter((h) => h.text === "");
+      if (missing.length === 0) return;
+      // Wait one tick so updateHitText writes have settled before re-checking.
+      await fetchMissingLineTexts(missing);
+      if (cancelled) return;
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, loading, hits]);
+
   if (!open) return null;
+  const sourceLabel =
+    source === "lsp" ? t("editor.nav.sourceLsp") : source === "index" ? t("editor.nav.sourceIndex") : null;
   return (
     <div
       ref={rootRef}
@@ -147,9 +248,15 @@ function NavPanel(): ReactNode {
       aria-label={t("editor.nav.findReferences")}
       className="absolute bottom-4 right-4 z-20 flex max-h-96 w-96 flex-col gap-2 rounded border border-ink-muted/40 bg-surface-raised p-3 shadow-lg"
     >
-      <div className="flex items-center justify-between">
-        <h3 className="truncate text-xs font-semibold text-ink">
-          <span className="font-mono">{word}</span> · {hits.length}
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex min-w-0 items-center gap-1.5 truncate text-xs font-semibold text-ink">
+          <span className="font-mono">{word}</span>
+          {sourceLabel !== null && (
+            <span className="shrink-0 rounded bg-ink-muted/15 px-1 py-px text-[10px] font-normal text-ink-muted">
+              {sourceLabel}
+            </span>
+          )}
+          {!loading && <span className="shrink-0 font-normal text-ink-muted">· {hits.length}</span>}
         </h3>
         <button
           type="button"
@@ -160,27 +267,47 @@ function NavPanel(): ReactNode {
           ×
         </button>
       </div>
-      <ul className="min-h-0 flex-1 overflow-y-auto">
-        {hits.length === 0 && <li className="text-xs text-ink-muted">{t("editor.nav.noReferences")}</li>}
-        {hits.map((hit, i) => (
-          <li key={`${hit.path}-${hit.line}-${i}`}>
-            <button
-              type="button"
-              onClick={() => {
-                close();
-                requestOpenSymbol(hit.path, hit.line);
-              }}
-              className="flex w-full items-baseline gap-2 rounded px-1 py-0.5 text-left text-xs hover:bg-surface-overlay focus-visible:ring-2 focus-visible:ring-ink-accent"
-              title={`${hit.path}:${hit.line + 1}`}
-            >
-              <span className="min-w-0 flex-1 truncate font-mono text-ink">{hit.text !== "" ? hit.text : hit.path}</span>
-              <span className="shrink-0 font-mono text-ink-muted">
-                {hit.path}:{hit.line + 1}
-              </span>
-            </button>
-          </li>
-        ))}
-      </ul>
+      {loading && <p className="text-xs text-ink-muted">{t("editor.nav.loadingReferences")}</p>}
+      {!loading && (
+        <ul className="min-h-0 flex-1 overflow-y-auto">
+          {hits.length === 0 && <li className="text-xs text-ink-muted">{t("editor.nav.noReferences")}</li>}
+          {grouped.map((group) => (
+            <li key={group.path} className="mb-1">
+              <div
+                className="truncate px-1 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-ink-muted"
+                title={group.path}
+              >
+                {group.path} · {group.items.length}
+              </div>
+              <ul>
+                {group.items.map((hit, i) => (
+                  <li key={`${hit.path}-${hit.line}-${i}`}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        close();
+                        requestOpenSymbol(hit.path, hit.line);
+                      }}
+                      className="flex w-full items-baseline gap-2 rounded px-1 py-0.5 text-left text-xs hover:bg-surface-overlay focus-visible:ring-2 focus-visible:ring-ink-accent"
+                      title={`${hit.path}:${hit.line + 1}`}
+                    >
+                      {hit.text !== "" && (
+                        <span className="min-w-0 flex-1 truncate font-mono text-ink">{hit.text}</span>
+                      )}
+                      <span className="shrink-0 font-mono text-ink-muted">:{hit.line + 1}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </li>
+          ))}
+          {truncated > 0 && (
+            <li className="px-1 py-0.5 text-[10px] text-ink-muted">
+              {t("editor.nav.referencesTruncated", { total: hits.length + truncated })}
+            </li>
+          )}
+        </ul>
+      )}
     </div>
   );
 }
@@ -214,8 +341,55 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
   const findReferences = (): void => {
     const word = currentWord();
     if (word === null) return;
-    useNavPanelStore.getState().show(word, toNavHits(getWorkspaceIndex().data?.references.get(word) ?? []));
+    const model = editor.getModel();
+    const position = editor.getPosition();
+    void findReferencesAsync(word, model, position);
   };
+
+  /** Alt+F1 semantics (ADR-0032 R3): the exact LSP references result wins
+   * whenever the LS is usable (empty result = symbol genuinely has no
+   * references); the local index is the fallback when LSP is blocked,
+   * unconfigured, or fails. Results beyond the panel cap are truncated. */
+  async function findReferencesAsync(
+    word: string,
+    model: Monaco.editor.ITextModel | null,
+    position: Monaco.Position | null,
+  ): Promise<void> {
+    const language = model?.getLanguageId() ?? "";
+    if (model !== null && position !== null && LSP_LANGUAGES.includes(language) && !lspBlocked(language)) {
+      useNavPanelStore.getState().showLoading(word);
+      try {
+        const ws = await ipc.getWorkspace();
+        const root = ws.root ?? "";
+        if (root !== "") {
+          const nav = await ipc.lspReferences(language, `file:///${root.replaceAll("\\", "/")}`, model.uri.toString(), {
+            id: nextReqId(),
+            seq: seqOfDoc(model.uri.toString()),
+            line: position.lineNumber - 1,
+            character: position.column - 1,
+          });
+          const total = nav.items.length;
+          const capped = nav.items.slice(0, REFERENCES_PANEL_CAP);
+          const hits: NavHit[] = [];
+          for (const loc of capped) {
+            const relative = await lspUriToRelative(loc.uri);
+            if (relative === null) continue;
+            hits.push({ path: relative, line: loc.range.start.line, text: "" });
+          }
+          useNavPanelStore.getState().show(word, hits, {
+            source: nav.source,
+            truncated: Math.max(0, total - hits.length),
+          });
+          return;
+        }
+      } catch {
+        // LSP failed — fall through to the local index.
+      }
+    }
+    useNavPanelStore.getState().show(word, toNavHits(getWorkspaceIndex().data?.references.get(word) ?? []), {
+      source: "index",
+    });
+  }
   editor.addCommand(monaco.KeyCode.F12, jumpToDefinition);
   editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.F1, findReferences);
   // ADR-0031: VSCode navigateBack/Forward over the cross-tab jump history.

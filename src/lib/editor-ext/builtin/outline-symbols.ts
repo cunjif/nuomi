@@ -122,6 +122,23 @@ export function extractSymbols(language: string, content: string): DocumentSymbo
   return symbols;
 }
 
+/** Group hits by file preserving first-seen order (exported for tests:
+ * the NavPanel's primary structure is per-file grouping). */
+export function groupByPath<T extends { path: string }>(hits: T[]): Array<{ path: string; items: T[] }> {
+  const order: string[] = [];
+  const groups = new Map<string, T[]>();
+  for (const hit of hits) {
+    const existing = groups.get(hit.path);
+    if (existing === undefined) {
+      order.push(hit.path);
+      groups.set(hit.path, [hit]);
+    } else {
+      existing.push(hit);
+    }
+  }
+  return order.map((path) => ({ path, items: groups.get(path) ?? [] }));
+}
+
 const provider: SymbolProvider = {
   id: "builtin.regex.symbols",
   languages: ["*"],
@@ -129,6 +146,77 @@ const provider: SymbolProvider = {
     return extractSymbols(doc.language, doc.content);
   },
 };
+
+// --- LSP outline bridge (ADR-0032 R3) -----------------------------------------
+
+/** LSP SymbolKind number → the coarse kind string the outline panel renders. */
+export function lspSymbolKindToCoarse(kind: number): string {
+  const coarse: Record<number, string> = {
+    1: "file",
+    2: "module",
+    3: "namespace",
+    4: "package",
+    5: "class",
+    6: "method",
+    7: "property",
+    8: "field",
+    9: "method",
+    10: "enum",
+    11: "interface",
+    12: "function",
+    13: "variable",
+    14: "const",
+    20: "key",
+    22: "enumMember",
+    23: "struct",
+    24: "event",
+    26: "typeParam",
+  };
+  return coarse[kind] ?? "symbol";
+}
+
+/** Range containment for the selectionRange sanity check. */
+function rangeContains(
+  outer: { start: { line: number; character: number }; end: { line: number; character: number } },
+  inner: { start: { line: number; character: number }; end: { line: number; character: number } },
+): boolean {
+  const outerStart = outer.start.line * 100_000 + outer.start.character;
+  const outerEnd = outer.end.line * 100_000 + outer.end.character;
+  const innerStart = inner.start.line * 100_000 + inner.start.character;
+  const innerEnd = inner.end.line * 100_000 + inner.end.character;
+  return outerStart <= innerStart && innerEnd <= outerEnd;
+}
+
+/**
+ * Flattens the hierarchical LSP documentSymbol tree (DocSymbolDto items) into
+ * the outline panel's flat DocumentSymbol list. `selectionRange` must be
+ * contained in `range` — servers that emit inverted ranges fall back to
+ * `range` (design §D12). `children` recurse breadth-first.
+ */
+export function lspDocSymbolsToOutline(
+  items: Array<{
+    name: string;
+    kind: number;
+    range: { start: { line: number; character: number }; end: { line: number; character: number } };
+    selectionRange: { start: { line: number; character: number }; end: { line: number; character: number } };
+    detail?: string | null;
+    children: Array<unknown>;
+  }>,
+): DocumentSymbol[] {
+  const out: DocumentSymbol[] = [];
+  for (const item of items) {
+    const selectionRange = rangeContains(item.range, item.selectionRange) ? item.selectionRange : item.range;
+    out.push({
+      name: item.name,
+      kind: lspSymbolKindToCoarse(item.kind),
+      detail: item.detail ?? undefined,
+      range: item.range,
+      selectionRange,
+    });
+    out.push(...lspDocSymbolsToOutline(item.children as Parameters<typeof lspDocSymbolsToOutline>[0]));
+  }
+  return out;
+}
 
 /** Exported for tests: the registered provider is exactly this one. */
 export function regexSymbolProvider(): SymbolProvider {
