@@ -160,6 +160,30 @@ export function LspSection(): ReactNode {
     }
   }, [loadStatuses]);
 
+  // Offline SCIP index generation (ADR-0032 R4-4): registry-declared indexer
+  // runs in the workspace root, then the index mounts for cold-start nav.
+  const [indexing, setIndexing] = useState<string | null>(null);
+  const runIndexer = useCallback(
+    async (language: string): Promise<void> => {
+      const ws = await ipc.getWorkspace();
+      const root = ws.root ?? "";
+      if (root === "") {
+        toast.error(t("settings.lsp.indexNoWorkspace"));
+        return;
+      }
+      setIndexing(language);
+      try {
+        const report = await ipc.lspIndex(language, `file:///${root.replaceAll("\\", "/")}`);
+        toast.success(t("settings.lsp.indexDone", { documents: report.documents }));
+      } catch (e) {
+        toast.error(describeError(e));
+      } finally {
+        setIndexing(null);
+      }
+    },
+    [t],
+  );
+
   // Registry-driven install (ADR-0032 R4-c): npm/pypi/go-install land on
   // PATH; github-release downloads into the app-data lsp/ dir.
   const [installing, setInstalling] = useState<string | null>(null);
@@ -267,6 +291,15 @@ export function LspSection(): ReactNode {
                   )}
                 </div>
                 <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => void runIndexer(cfg.language)}
+                    disabled={indexing !== null}
+                    className="rounded border border-ink-muted/40 px-2 py-0.5 text-xs text-ink-muted hover:bg-ink-muted/10 disabled:cursor-not-allowed disabled:opacity-40"
+                    title={t("settings.lsp.indexHint")}
+                  >
+                    {indexing === cfg.language ? t("settings.lsp.indexing") : t("settings.lsp.index")}
+                  </button>
                   <button
                     type="button"
                     onClick={() => void installServer(cfg.language)}

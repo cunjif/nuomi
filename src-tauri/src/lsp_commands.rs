@@ -506,6 +506,31 @@ pub async fn impl_lsp_install(
     Ok(report.into())
 }
 
+/// SCIP index report (ADR-0032 R4-4).
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspIndexReportDto {
+    pub language: String,
+    pub documents: usize,
+}
+
+/// Run the registry-declared SCIP indexer for a language and load the
+/// produced index offline-precise provider (ADR-0032 R4-4). `root` is the
+/// workspace path (computed by the shell).
+pub async fn impl_lsp_index(
+    state: &AppState,
+    language: String,
+    root: String,
+) -> Result<LspIndexReportDto, IpcError> {
+    let lang = LspLanguageId::new(language.clone());
+    let documents = state
+        .lsp_manager
+        .index_run(&lang, std::path::Path::new(&root))
+        .await
+        .map_err(IpcError::from)?;
+    Ok(LspIndexReportDto { language, documents })
+}
+
 /// Cancel an in-flight request by its frontend-issued id.
 pub async fn impl_lsp_cancel(state: &AppState, id: u64) -> Result<(), IpcError> {
     state.lsp_manager.cancel_request(id).await;

@@ -2171,6 +2171,9 @@ export function testDoubleCommands(): CommandSet {
       onMessage.onmessage?.({ kind: "done", total: 1 });
       return ok(null);
     },
+    async lspIndex(_language: string, _rootUri: string) {
+      return ok({ language: "typescript", documents: 42 });
+    },
     async lspCancel(_id: number) {
       return ok(null);
     },

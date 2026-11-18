@@ -899,6 +899,11 @@
       "logsEmpty": "No log output yet",
       "install": "Install",
       "installing": "Installing…",
+      "index": "Generate SCIP index",
+      "indexing": "Indexing…",
+      "indexDone": "Index built ({{documents}} files)",
+      "indexNoWorkspace": "Open a workspace first",
+      "indexHint": "Run the registry SCIP indexer, then serve offline-precise navigation while the server cold-starts",
       "installDone": "{{server}} {{version}} installed",
       "installHint": "Install the default server via its registry source (npm / pip / go / GitHub release)"
     },

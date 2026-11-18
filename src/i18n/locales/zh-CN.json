@@ -899,6 +899,11 @@
       "logsEmpty": "暂无日志输出",
       "install": "安装",
       "installing": "安装中…",
+      "index": "生成 SCIP 索引",
+      "indexing": "索引生成中…",
+      "indexDone": "索引已构建（{{documents}} 个文件）",
+      "indexNoWorkspace": "请先打开工作区",
+      "indexHint": "运行注册表声明的 SCIP 索引器，服务器冷启动期间提供离线精确导航",
       "installDone": "{{server}} {{version}} 安装完成",
       "installHint": "按注册表声明的来源安装默认服务器（npm / pip / go / GitHub release）"
     },

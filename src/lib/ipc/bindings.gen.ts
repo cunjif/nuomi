@@ -1850,6 +1850,19 @@ async lspInstall(language: string) : Promise<Result<LspInstallReportDto, IpcErro
 }
 },
 /**
+ * Run the registry-declared SCIP indexer for a language and load the index
+ * (ADR-0032 R4-4). `root_uri` is the workspace root (same form as
+ * lsp_start — the frontend owns workspace state).
+ */
+async lspIndex(language: string, rootUri: string) : Promise<Result<LspIndexReportDto, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_index", { language, rootUri }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Cancel an in-flight LSP request by its frontend-issued id (ADR-0032 R1).
  */
 async lspCancel(id: number) : Promise<Result<null, IpcError>> {
@@ -2314,6 +2327,10 @@ export type LspDocSymbolDto = { name: string; kind: number; range: LspRangeDto; 
  * `contents` as-is — no LSP union shapes ever cross the IPC boundary.
  */
 export type LspHoverDto = { source: string; precision: LspPrecisionDto; contents: string[]; range?: LspRangeDto | null }
+/**
+ * SCIP index report (ADR-0032 R4-4).
+ */
+export type LspIndexReportDto = { language: string; documents: number }
 /**
  * Install report (ADR-0032 R4-c): what got installed and how to start it.
  */

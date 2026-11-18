@@ -2164,6 +2164,22 @@ pub async fn lsp_log_tail(
     lsp_commands::impl_lsp_log_tail(&state, n).await
 }
 
+/// Run the registry-declared SCIP indexer for a language and load the index
+/// (ADR-0032 R4-4). `root_uri` is the workspace root (same form as
+/// lsp_start — the frontend owns workspace state).
+#[tauri::command]
+#[specta::specta]
+pub async fn lsp_index(
+    state: tauri::State<'_, AppState>,
+    language: String,
+    root_uri: String,
+) -> Result<lsp_commands::LspIndexReportDto, IpcError> {
+    let root_path = nuomi_core::lsp::LspManager::normalize_doc_uri(&root_uri)
+        .and_then(|n| nuomi_core::lsp::uri::uri_to_path(&n))
+        .map_err(IpcError::from)?;
+    lsp_commands::impl_lsp_index(&state, language, root_path.to_string_lossy().into_owned()).await
+}
+
 /// Cancel an in-flight LSP request by its frontend-issued id (ADR-0032 R1).
 #[tauri::command]
 #[specta::specta]

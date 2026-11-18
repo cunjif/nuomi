@@ -268,6 +268,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         tauri_cmds::lsp_restart,
         tauri_cmds::lsp_log_tail,
         tauri_cmds::lsp_install,
+        tauri_cmds::lsp_index,
         tauri_cmds::lsp_cancel,
         tauri_cmds::lsp_completion,
         tauri_cmds::lsp_hover,
