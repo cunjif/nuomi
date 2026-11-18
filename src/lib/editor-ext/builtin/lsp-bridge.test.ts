@@ -153,7 +153,11 @@ describe("lsp-bridge provider fast-fail (status cache)", () => {
         await lspDocumentSymbols(...args);
         return {
           status: "ok" as const,
-          data: [{ name: "LspSym", kind: 5, range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } } }],
+          data: {
+            source: "lsp",
+            precision: "precise",
+            items: [{ name: "LspSym", kind: 5, range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } }, children: [] }],
+          },
         };
       },
     });
@@ -165,7 +169,7 @@ describe("lsp-bridge provider fast-fail (status cache)", () => {
     // Empty LSP result → regex outline fallback (never silent).
     injectIpcCommands({
       ...base,
-      lspDocumentSymbols: async () => ({ status: "ok" as const, data: [] }),
+      lspDocumentSymbols: async () => ({ status: "ok" as const, data: { source: "lsp", precision: "precise", items: [] } }),
     });
     const fallback = await makeDocumentSymbolProvider("typescript").provideDocumentSymbols(
       fakeModel("function greet() {}\n"),
@@ -404,11 +408,11 @@ describe("lsp-bridge M3 — typeDefinition / implementation / codeAction", () =>
       "typescript",
       "file:///C:/ws",
       "file:///C:/ws/a.ts",
-      0,
-      0,
-      expect.arrayContaining([expect.objectContaining({ message: "cannot find name", severity: 1 })]),
-      expect.any(Number),
-      expect.any(Number),
+      expect.objectContaining({
+        line: 0,
+        character: 0,
+        diagnostics: expect.arrayContaining([expect.objectContaining({ message: "cannot find name", severity: 1 })]),
+      }),
     );
   });
 });

@@ -257,10 +257,13 @@ export function QuickOpen(): ReactNode {
       if (root === "") return [];
       const id = nextReqId();
       signal.addEventListener("abort", () => cancelRequest(id), { once: true });
-      const result = await ipc.lspWorkspaceSymbols(symbolLang, `file:///${root.replaceAll("\\", "/")}`, debouncedQuery, id);
-      if (!Array.isArray(result)) return [];
+      const result = await ipc.lspWorkspaceSymbols(symbolLang, `file:///${root.replaceAll("\\", "/")}`, {
+        id,
+        query: debouncedQuery,
+      });
+      if (typeof result !== "object" || result === null || !Array.isArray(result.items)) return [];
       const hits: SymbolHit[] = [];
-      for (const raw of result) {
+      for (const raw of result.items) {
         if (typeof raw !== "object" || raw === null) continue;
         const s = raw as Record<string, unknown>;
         const loc = s.location;

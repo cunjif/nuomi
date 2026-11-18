@@ -103,6 +103,21 @@ function lspRangeToMonaco(monaco: typeof Monaco, range: LspRange): Monaco.IRange
   );
 }
 
+/** NavResult items → Monaco locations (LocationLink shape keeps
+ * originSelectionRange so the Ctrl/Cmd hover underline still works). */
+function navLocationsToMonaco(
+  monaco: typeof Monaco,
+  items: Array<{ uri: string; range: LspRange; originSelectionRange?: LspRange | null }>,
+): Monaco.languages.LocationLink[] {
+  return items.map((loc) => ({
+    uri: monaco.Uri.parse(loc.uri),
+    range: lspRangeToMonaco(monaco, loc.range),
+    ...(loc.originSelectionRange !== undefined && loc.originSelectionRange !== null
+      ? { originSelectionRange: lspRangeToMonaco(monaco, loc.originSelectionRange) }
+      : {}),
+  }));
+}
+
 function safeRange(raw: unknown): LspRange | null {
   if (typeof raw !== "object" || raw === null) return null;
   const r = raw as Record<string, unknown>;
@@ -156,7 +171,12 @@ function makeCompletionProvider(monaco: typeof Monaco, language: string): Monaco
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspCompletion(language, toFileUri(root), model.uri.toString(), position.lineNumber - 1, position.column - 1, id, seqOfDoc(model.uri.toString())),
+        ipc.lspCompletion(language, toFileUri(root), model.uri.toString(), {
+          id,
+          seq: seqOfDoc(model.uri.toString()),
+          line: position.lineNumber - 1,
+          character: position.column - 1,
+        }),
         COMPLETION_TIMEOUT_MS,
       );
       if (result === null) {
@@ -207,7 +227,12 @@ function makeSignatureHelpProvider(language: string): Monaco.languages.Signature
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspSignatureHelp(language, toFileUri(root), model.uri.toString(), position.lineNumber - 1, position.column - 1, id, seqOfDoc(model.uri.toString())),
+        ipc.lspSignatureHelp(language, toFileUri(root), model.uri.toString(), {
+          id,
+          seq: seqOfDoc(model.uri.toString()),
+          line: position.lineNumber - 1,
+          character: position.column - 1,
+        }),
         REQUEST_TIMEOUT_MS,
       );
       if (result === null || typeof result !== "object") {
@@ -257,32 +282,26 @@ function makeHoverProvider(language: string): Monaco.languages.HoverProvider {
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspHover(language, toFileUri(root), model.uri.toString(), position.lineNumber - 1, position.column - 1, id, seqOfDoc(model.uri.toString())),
+        ipc.lspHover(language, toFileUri(root), model.uri.toString(), {
+          id,
+          seq: seqOfDoc(model.uri.toString()),
+          line: position.lineNumber - 1,
+          character: position.column - 1,
+        }),
         REQUEST_TIMEOUT_MS,
       );
-      if (result === null || typeof result !== "object") {
+      if (result === null) {
         cancelRequest(id);
         return undefined;
       }
-      const hover = result as Record<string, unknown>;
-      const contents = hover.contents;
-      if (contents === undefined) return undefined;
-      let monacoContents: Monaco.IMarkdownString[];
-      if (typeof contents === "string") {
-        monacoContents = [{ value: contents }];
-      } else if (Array.isArray(contents)) {
-        monacoContents = contents.map((c) => {
-          if (typeof c === "string") return { value: c };
-          const mc = c as Record<string, string>;
-          return { value: mc.value ?? "" };
-        });
-      } else {
-        const mc = contents as Record<string, string>;
-        monacoContents = [{ value: mc.value ?? "" }];
-      }
+      // Mux output: one HoverDto per answering provider (priority order).
+      // Pick the first one with content; sources are annotated in `source`.
+      const hover = result.find((h) => h.contents.length > 0);
+      if (hover === undefined) return undefined;
+      const monacoContents: Monaco.IMarkdownString[] = hover.contents.map((value) => ({ value }));
       let range: Monaco.IRange | undefined;
-      const r = safeRange(hover.range);
-      if (r !== null) {
+      const r = hover.range;
+      if (r !== undefined && r !== null) {
         range = {
           startLineNumber: r.start.line + 1,
           startColumn: r.start.character + 1,
@@ -304,19 +323,20 @@ export function makeDefinitionProvider(monaco: typeof Monaco, language: string):
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspDefinition(language, toFileUri(root), model.uri.toString(), position.lineNumber - 1, position.column - 1, id, seqOfDoc(model.uri.toString())),
+        ipc.lspDefinition(language, toFileUri(root), model.uri.toString(), {
+          id,
+          seq: seqOfDoc(model.uri.toString()),
+          line: position.lineNumber - 1,
+          character: position.column - 1,
+        }),
         NAVIGATION_TIMEOUT_MS,
       );
       if (result === null) {
         cancelRequest(id);
         return undefined;
       }
-      const locations = safeLocations(result);
-      if (locations.length === 0) return undefined;
-      return locations.map((loc) => ({
-        uri: monaco.Uri.parse(loc.uri),
-        range: lspRangeToMonaco(monaco, loc.range),
-      }));
+      if (result.items.length === 0) return undefined;
+      return navLocationsToMonaco(monaco, result.items);
     },
   };
 }
@@ -330,19 +350,20 @@ function makeReferenceProvider(monaco: typeof Monaco, language: string): Monaco.
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspReferences(language, toFileUri(root), model.uri.toString(), position.lineNumber - 1, position.column - 1, id, seqOfDoc(model.uri.toString())),
+        ipc.lspReferences(language, toFileUri(root), model.uri.toString(), {
+          id,
+          seq: seqOfDoc(model.uri.toString()),
+          line: position.lineNumber - 1,
+          character: position.column - 1,
+        }),
         NAVIGATION_TIMEOUT_MS,
       );
       if (result === null) {
         cancelRequest(id);
         return undefined;
       }
-      const locations = safeLocations(result);
-      if (locations.length === 0) return undefined;
-      return locations.map((loc) => ({
-        uri: monaco.Uri.parse(loc.uri),
-        range: lspRangeToMonaco(monaco, loc.range),
-      }));
+      if (result.items.length === 0) return undefined;
+      return navLocationsToMonaco(monaco, result.items);
     },
   };
 }
@@ -356,7 +377,10 @@ function makeFormattingProvider(monaco: typeof Monaco, language: string): Monaco
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspFormatting(language, toFileUri(root), model.uri.toString(), id, seqOfDoc(model.uri.toString())),
+        ipc.lspFormatting(language, toFileUri(root), model.uri.toString(), {
+          id,
+          seq: seqOfDoc(model.uri.toString()),
+        }),
         REQUEST_TIMEOUT_MS,
       );
       if (result === null || !Array.isArray(result)) {
@@ -487,14 +511,19 @@ export function makeDocumentSymbolProvider(language: string): Monaco.languages.D
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspDocumentSymbols(language, toFileUri(root), model.uri.toString(), id, seqOfDoc(model.uri.toString())),
+        ipc.lspDocumentSymbols(language, toFileUri(root), model.uri.toString(), {
+          id,
+          seq: seqOfDoc(model.uri.toString()),
+        }),
         NAVIGATION_TIMEOUT_MS,
       );
-      if (result === null || !Array.isArray(result)) {
+      if (result === null) {
         cancelRequest(id);
         return regexSymbolsToMonaco(model);
       }
-      const mapped = lspDocumentSymbolsToMonaco(result);
+      // NavResult items keep the hierarchical DocumentSymbol JSON shape, so
+      // the existing tree mapper consumes them unchanged.
+      const mapped = lspDocumentSymbolsToMonaco(result.items);
       return mapped.length > 0 ? mapped : regexSymbolsToMonaco(model);
     },
   };
@@ -787,7 +816,12 @@ export async function startRename(editor: Monaco.editor.IStandaloneCodeEditor): 
   }
   const prepareId = nextReqId();
   const prepare = await withTimeout(
-    ipc.lspPrepareRename(language, toFileUri(root), model.uri.toString(), position.lineNumber - 1, position.column - 1, prepareId, seqOfDoc(model.uri.toString())),
+    ipc.lspPrepareRename(language, toFileUri(root), model.uri.toString(), {
+      id: prepareId,
+      seq: seqOfDoc(model.uri.toString()),
+      line: position.lineNumber - 1,
+      character: position.column - 1,
+    }),
     NAVIGATION_TIMEOUT_MS,
   );
   if (prepare === null || typeof prepare !== "object") {
@@ -828,7 +862,13 @@ async function confirmRename(monaco: typeof Monaco, newName: string): Promise<vo
   const { modelUri, language, root, line, character } = ctx;
   const renameId = nextReqId();
   const result = await withTimeout(
-    ipc.lspRename(language, toFileUri(root), modelUri, line, character, newName, renameId, seqOfDoc(modelUri)),
+    ipc.lspRename(language, toFileUri(root), modelUri, {
+      id: renameId,
+      seq: seqOfDoc(modelUri),
+      line,
+      character,
+      newName,
+    }),
     NAVIGATION_TIMEOUT_MS * 2,
   );
   if (result === null) cancelRequest(renameId);
@@ -947,7 +987,12 @@ export function makeTypeDefinitionProvider(monaco: typeof Monaco, language: stri
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspTypeDefinition(language, toFileUri(root), model.uri.toString(), position.lineNumber - 1, position.column - 1, id, seqOfDoc(model.uri.toString())),
+        ipc.lspTypeDefinition(language, toFileUri(root), model.uri.toString(), {
+          id,
+          seq: seqOfDoc(model.uri.toString()),
+          line: position.lineNumber - 1,
+          character: position.column - 1,
+        }),
         NAVIGATION_TIMEOUT_MS,
       );
       if (result === null) {
@@ -973,7 +1018,12 @@ export function makeImplementationProvider(monaco: typeof Monaco, language: stri
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspImplementation(language, toFileUri(root), model.uri.toString(), position.lineNumber - 1, position.column - 1, id, seqOfDoc(model.uri.toString())),
+        ipc.lspImplementation(language, toFileUri(root), model.uri.toString(), {
+          id,
+          seq: seqOfDoc(model.uri.toString()),
+          line: position.lineNumber - 1,
+          character: position.column - 1,
+        }),
         NAVIGATION_TIMEOUT_MS,
       );
       if (result === null) {
@@ -1065,16 +1115,13 @@ export function makeCodeActionProvider(monaco: typeof Monaco, language: string):
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspCodeAction(
-          language,
-          toFileUri(root),
-          model.uri.toString(),
-          range.startLineNumber - 1,
-          range.startColumn - 1,
-          diagnostics,
+        ipc.lspCodeAction(language, toFileUri(root), model.uri.toString(), {
           id,
-          seqOfDoc(model.uri.toString()),
-        ),
+          seq: seqOfDoc(model.uri.toString()),
+          line: range.startLineNumber - 1,
+          character: range.startColumn - 1,
+          diagnostics,
+        }),
         REQUEST_TIMEOUT_MS,
       );
       if (result === null || !Array.isArray(result)) {
