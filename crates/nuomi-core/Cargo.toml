@@ -31,6 +31,10 @@ toml = "0.8"
 dirs = "5"
 # Zip install source for the plugin panel (ADR 0009 §4 addendum): deflate only.
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# LSP ecosystem (ADR-0032 R4-c/d): installer file watching, glob matching, gzip assets.
+notify.workspace = true
+globset.workspace = true
+flate2.workspace = true
 # Regex for steward data cleansing redaction patterns (K-Steward-5).
 regex = "1"
 # Steward attachment text extraction (steward_workbench_v2 4.3): PDF via

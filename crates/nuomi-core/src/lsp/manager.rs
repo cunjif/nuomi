@@ -24,6 +24,7 @@ use super::provider::{LanguageProvider, LspProvider, NavRequest, WsSymbolRequest
 use super::registry;
 use super::stack;
 use super::types::{LspLanguageId, LspServerConfig, LspServerStatus};
+use super::watcher;
 use super::LspError;
 
 /// Maximum number of concurrent LS processes.
@@ -96,6 +97,9 @@ pub struct LspManager {
     /// Registered navigation providers per language (v1: the LSP provider;
     /// SCIP/tree-sitter plug in during R4, ADR-0032).
     providers: Mutex<HashMap<LspLanguageId, Vec<Arc<dyn LanguageProvider>>>>,
+    /// Live file watchers per language (didChangeWatchedFiles, ADR-0032 R4-d);
+    /// rebuilt when the server re-registers watchers for a new root.
+    watchers: Mutex<HashMap<LspLanguageId, watcher::WatcherHandle>>,
     /// Database path for config persistence. `None` = in-memory only (tests).
     db_path: Option<PathBuf>,
 }
@@ -111,6 +115,7 @@ impl LspManager {
             cancels: Arc::new(Mutex::new(HashMap::new())),
             backoff: Mutex::new(HashMap::new()),
             providers: Mutex::new(HashMap::new()),
+            watchers: Mutex::new(HashMap::new()),
             db_path: None,
         }
     }
@@ -134,6 +139,7 @@ impl LspManager {
             cancels: Arc::new(Mutex::new(HashMap::new())),
             backoff: Mutex::new(HashMap::new()),
             providers: Mutex::new(HashMap::new()),
+            watchers: Mutex::new(HashMap::new()),
             db_path: Some(db_path),
         }
     }
@@ -434,9 +440,71 @@ impl LspManager {
                 .await
                 .map_err(|e| LspError::InitializeFailed(e.to_string()))?;
             self.replay_open_docs(&client).await;
+            self.setup_watchers(language, &client, root_uri).await;
         }
 
         Ok(client)
+    }
+
+    /// Wire up `workspace/didChangeWatchedFiles` forwarding (ADR-0032 R4-d):
+    /// after initialize, servers that dynamically registered watchers get a
+    /// notify-based file watcher on the workspace root. Re-setup happens per
+    /// initialize (crash restart → fresh registrations); unchanged roots skip.
+    async fn setup_watchers(&self, language: &LspLanguageId, client: &Arc<LspClient>, root_uri: &str) {
+        let registrations = client.dynamic_registrations().await;
+        let globs = watcher::watcher_globs(&registrations);
+        let mut watchers = self.watchers.lock().await;
+        if globs.is_empty() {
+            watchers.remove(language);
+            return;
+        }
+        let Ok(normalized) = super::uri::normalize_uri(root_uri) else {
+            return;
+        };
+        let Ok(root_path) = super::uri::uri_to_path(&normalized) else {
+            return;
+        };
+        if let Some(existing) = watchers.get(language) {
+            if existing.root() == root_path {
+                return;
+            }
+        }
+        match watcher::spawn(root_path, globs, Arc::clone(client)) {
+            Ok(handle) => {
+                tracing::info!(target: "nuomi::lsp", "watching {root_uri} for didChangeWatchedFiles ({language})");
+                watchers.insert(language.clone(), handle);
+            }
+            Err(e) => {
+                tracing::warn!(target: "nuomi::lsp", "watcher setup skipped for {language}: {e}");
+            }
+        }
+    }
+
+    /// Install the registry default server for a language (ADR-0032 R4-c).
+    /// github-release installs register the extracted binary path as the
+    /// user config; package-manager installs leave the config untouched (the
+    /// command lands on PATH).
+    pub async fn install_server(
+        &self,
+        language: &LspLanguageId,
+        dest_root: &std::path::Path,
+    ) -> Result<super::installer::InstallReport, LspError> {
+        let reg = registry::Registry::get();
+        let Some(server_id) = reg.default_server_id(language) else {
+            return Err(LspError::NotAvailable(language.to_string()));
+        };
+        let server = reg.server(server_id).ok_or_else(|| LspError::NotAvailable(server_id.to_string()))?;
+        let report = super::installer::install(server, dest_root).await?;
+        if report.install_dir.is_some() {
+            // Extracted binary outside PATH: register it as the user config.
+            self.set_user_config(
+                LspServerConfig::new(language.as_str().to_string(), report.command.clone())
+                    .with_args(server.args.clone())
+                    .with_enabled(true),
+            )
+            .await;
+        }
+        Ok(report)
     }
 
     /// Re-send `didOpen` for every open document (crash recovery).
@@ -466,6 +534,7 @@ impl LspManager {
         }
         drop(registry);
         self.providers.lock().await.remove(language);
+        self.watchers.lock().await.remove(language);
         Ok(())
     }
 
@@ -483,6 +552,7 @@ impl LspManager {
         }
         drop(registry);
         self.providers.lock().await.clear();
+        self.watchers.lock().await.clear();
     }
 
     /// Get the list of all known (configured) languages.

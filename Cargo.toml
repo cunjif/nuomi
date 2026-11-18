@@ -40,6 +40,11 @@ bytes = "1"
 # outbound webhook signing (bots-telemetry-m1)
 hmac = "0.12"
 sha2 = "0.10"
+# LSP file watching (ADR-0032 R4-d) and glob matching for registered watchers.
+notify = "7"
+globset = "0.4"
+# gzip member extraction for github-release server assets (ADR-0032 R4-c).
+flate2 = "1"
 base64 = "0.22"
 
 # steward attachment text extraction (steward_workbench_v2 4.3)

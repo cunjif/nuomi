@@ -19,6 +19,7 @@ pub mod client;
 pub mod detector;
 pub mod docstore;
 pub mod dto;
+pub mod installer;
 pub mod manager;
 pub mod mux;
 pub mod provider;
@@ -27,6 +28,7 @@ pub mod stack;
 pub mod transport;
 pub mod types;
 pub mod uri;
+pub mod watcher;
 
 pub use client::LspClient;
 pub use docstore::DocStore;

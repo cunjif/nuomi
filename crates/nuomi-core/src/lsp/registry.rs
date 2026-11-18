@@ -25,6 +25,10 @@ pub struct RegistryInstall {
     pub package: Option<String>,
     #[serde(default)]
     pub repo: Option<String>,
+    /// SHA-256 of the downloaded asset (github-release, optional — declared
+    /// when the install is version-pinned; latest-tag installs skip it).
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
