@@ -37,7 +37,19 @@ import { groupByPath } from "./outline-symbols";
 
 export const EXT_ID = "builtin.codebase-index";
 
-const NAV_LANGUAGES = ["typescript", "javascript", "rust", "python", "java", "go", "c", "cpp"];
+const NAV_LANGUAGES = [
+  "typescript",
+  "javascript",
+  "rust",
+  "python",
+  "java",
+  "go",
+  "c",
+  "cpp",
+  "html",
+  "css",
+  "json",
+];
 
 /** References panel cap (ADR-0032 R3): LSP results beyond this are truncated
  * with an explicit notice instead of freezing the DOM. */

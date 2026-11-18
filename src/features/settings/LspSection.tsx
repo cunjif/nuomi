@@ -22,6 +22,9 @@ const LANGUAGE_LABELS: Record<string, string> = {
   rust: "Rust",
   c: "C",
   cpp: "C++",
+  html: "HTML",
+  css: "CSS",
+  json: "JSON",
 };
 
 const STATUS_POLL_MS = 2000;

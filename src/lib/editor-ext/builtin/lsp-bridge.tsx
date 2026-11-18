@@ -46,7 +46,19 @@ export const EXT_ID = "builtin.lsp-bridge";
 
 /** Monaco language ids with LSP wiring (also drives the Alt+F1 references
  * panel and the MonacoTab outline LSP preference, ADR-0032 R3). */
-export const LSP_LANGUAGES = ["typescript", "javascript", "rust", "python", "java", "go", "c", "cpp"];
+export const LSP_LANGUAGES = [
+  "typescript",
+  "javascript",
+  "rust",
+  "python",
+  "java",
+  "go",
+  "c",
+  "cpp",
+  "html",
+  "css",
+  "json",
+];
 
 // Timeout tiers (ADR-0031): completion stays tight (typing latency), hover /
 // signature / formatting get a mid budget, cross-file navigation gets the
