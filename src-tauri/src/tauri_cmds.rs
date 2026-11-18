@@ -2243,6 +2243,21 @@ pub async fn lsp_formatting(
     lsp_commands::impl_lsp_formatting(&state, language, root_uri, uri, req).await
 }
 
+/// Streaming references via Tauri channel (ADR-0032 R4-3f): batches push
+/// incrementally; the command returns unit after the final `done` message.
+#[tauri::command]
+#[specta::specta]
+pub async fn lsp_references_stream(
+    state: tauri::State<'_, AppState>,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: lsp_commands::LspPosReq,
+    on_message: tauri::ipc::Channel<lsp_commands::LspRefStreamMessageDto>,
+) -> Result<(), IpcError> {
+    lsp_commands::impl_lsp_references_stream(&state, language, root_uri, uri, req, on_message).await
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn lsp_document_symbols(

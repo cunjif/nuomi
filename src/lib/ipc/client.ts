@@ -63,6 +63,7 @@ import {
   type LspRenameReq,
   type LspCodeActionReq,
   type LspWsSymbolReq,
+  type LspRefStreamMessageDto,
   type ConfigSourceDto,
 } from "./bindings.gen";
 
@@ -469,6 +470,13 @@ export const ipc = {
   lspRestart: (language: string, rootUri: string) => unwrap(current.lspRestart(language, rootUri)),
   lspLogTail: (n: number) => unwrap(current.lspLogTail(n)),
   lspInstall: (language: string) => unwrap(current.lspInstall(language)),
+  lspReferencesStream: (
+    language: string,
+    rootUri: string,
+    uri: string,
+    req: LspPosReq,
+    onMessage: import("@tauri-apps/api/core").Channel<LspRefStreamMessageDto>,
+  ) => unwrap(current.lspReferencesStream(language, rootUri, uri, req, onMessage)),
   lspCancel: (id: number) => unwrap(current.lspCancel(id)),
   lspCompletion: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
     unwrap(current.lspCompletion(language, rootUri, uri, req)),

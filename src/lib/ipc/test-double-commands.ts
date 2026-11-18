@@ -72,6 +72,7 @@ import type {
   LspNavLocationsDto,
   LspNavDocSymbolsDto,
   LspNavWsSymbolsDto,
+  LspRefStreamMessageDto,
 } from "./bindings.gen";
 import type { commands as Commands } from "./bindings.gen";
 import { listDir, nextId, tdState } from "./test-double-state";
@@ -2151,6 +2152,24 @@ export function testDoubleCommands(): CommandSet {
         command: "basedpyright-langserver",
         args: ["--stdio"],
       });
+    },
+    async lspReferencesStream(
+      _language: string,
+      _rootUri: string,
+      _uri: string,
+      _req: unknown,
+      onMessage: { onmessage?: (msg: LspRefStreamMessageDto) => void },
+    ) {
+      onMessage.onmessage?.({
+        kind: "batch",
+        source: "lsp",
+        precision: "precise",
+        items: [
+          { uri: "file:///C:/ws/a.ts", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } } },
+        ],
+      });
+      onMessage.onmessage?.({ kind: "done", total: 1 });
+      return ok(null);
     },
     async lspCancel(_id: number) {
       return ok(null);

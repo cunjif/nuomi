@@ -1892,6 +1892,18 @@ async lspReferences(language: string, rootUri: string, uri: string, req: LspPosR
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Streaming references via Tauri channel (ADR-0032 R4-3f): batches push
+ * incrementally; the command returns unit after the final `done` message.
+ */
+async lspReferencesStream(language: string, rootUri: string, uri: string, req: LspPosReq, onMessage: TAURI_CHANNEL<LspRefStreamMessageDto>) : Promise<Result<null, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_references_stream", { language, rootUri, uri, req, onMessage }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async lspSignatureHelp(language: string, rootUri: string, uri: string, req: LspPosReq) : Promise<Result<JsonValue, IpcError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("lsp_signature_help", { language, rootUri, uri, req }) };
@@ -2323,6 +2335,12 @@ export type LspPosReq = { id: number; seq: number; line: number; character: numb
 export type LspPositionDto = { line: number; character: number }
 export type LspPrecisionDto = "precise" | "searchBased"
 export type LspRangeDto = { start: LspPositionDto; end: LspPositionDto }
+/**
+ * Streaming references channel message (ADR-0032 R4-3f): batches land
+ * incrementally, an explicit `done` closes the stream (never inferred from
+ * the command's return — the command returns unit on completion).
+ */
+export type LspRefStreamMessageDto = { kind: "batch"; source: string; precision: LspPrecisionDto; items: LspLocationDto[] } | { kind: "done"; total: number }
 export type LspRenameReq = { id: number; seq: number; line: number; character: number; newName: string }
 export type LspServerConfigDto = { language: string; command: string; args?: string[]; enabled?: boolean; env?: ([string, string])[]; working_dir?: string | null; init_timeout_secs?: number }
 export type LspServerStatusDto = { language: string; status: string }
@@ -2606,6 +2624,7 @@ export type StewardRunStatusDto = { state: StewardRunStatusStateDto; label: stri
 export type StewardRunStatusStateDto = "idle" | "running" | "awaiting_approval" | "failed"
 export type StewardSessionDto = { id: string; stewardId: string; title: string; goal?: string | null; createdAt: number; updatedAt: number; todoList?: TodoItemDto[] | null; runStatus?: StewardRunStatusDto | null }
 export type StewardSettingsDto = { soul: SoulConfigDto | null; binding: BindingConfigDto; runStatus: StewardRunStatusDto; todoList: TodoItemDto[]; messageStats: MessageStatsDto }
+export type TAURI_CHANNEL<TSend> = null
 export type TaskDto = { id: string; sessionId: string | null; title: string; description: string; status: string; createdAt: number; updatedAt: number; workspaceId: string; workspaceLabel: string | null; source: string; assigneeTeamId: string | null; createdBy: string | null }
 export type TeamDto = { id: string; name: string; topology: TeamTopologyDto; memberRoleIds: string[]; config: JsonValue; createdAt: number; updatedAt: number }
 export type TeamInput = { name: string; topology: TeamTopologyDto; memberRoleIds: string[]; 

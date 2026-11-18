@@ -16,6 +16,7 @@
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 use nuomi_core::lsp::{
     docstore::ContentChange,
@@ -528,14 +529,16 @@ async fn get_client(
 
 /// Shared query path: wait for the frontend's document sync to be applied,
 /// then run the request under the cancellation token registered for the
-/// request id. Cancelling aborts the task; the server-side computation is
-/// abandoned (late responses are dropped by the client reader).
+/// request id. Full-chain cancellation (ADR-0032 R4-3d): the token flows into
+/// the client layer, so a cancel aborts the JSON-RPC call **and** sends
+/// `$/cancelRequest` to the server. The outer select is a defensive fallback
+/// for mux paths that outlive a single client request.
 async fn run_cancellable<F, T>(
     state: &AppState,
     id: u64,
     uri: &str,
     seq: u64,
-    make_fut: impl FnOnce(String) -> F,
+    make_fut: impl FnOnce(String, CancellationToken) -> F,
 ) -> Result<T, IpcError>
 where
     F: Future<Output = Result<T, LspError>>,
@@ -550,7 +553,7 @@ where
     let result = tokio::select! {
         biased;
         _ = token.cancelled() => Err(LspError::Cancelled),
-        r = make_fut(normalized.clone()) => r,
+        r = make_fut(normalized.clone(), token.clone()) => r,
     };
     state.lsp_manager.unregister_cancel(id).await;
     result.map_err(IpcError::from)
@@ -575,13 +578,13 @@ pub async fn impl_lsp_hover(
 ) -> Result<Vec<LspHoverDto>, IpcError> {
     let lang = LspLanguageId::new(&language);
     let root = root_uri.clone();
-    let hovers = run_cancellable(state, req.id, &uri, req.seq, |uri| {
+    let hovers = run_cancellable(state, req.id, &uri, req.seq, |uri, token| {
         let lang = lang.clone();
         let root = root.clone();
         async move {
             state
                 .lsp_manager
-                .nav_hover(&lang, &root, &nav_request(uri, &req))
+                .nav_hover(&lang, &root, &nav_request(uri, &req), &token)
                 .await
         }
     })
@@ -653,13 +656,13 @@ async fn nav_locations_command(
 ) -> Result<Option<LspNavLocationsDto>, IpcError> {
     let lang = LspLanguageId::new(&language);
     let root = root_uri.clone();
-    let result = run_cancellable(state, req.id, &uri, req.seq, |uri| {
+    let result = run_cancellable(state, req.id, &uri, req.seq, |uri, token| {
         let lang = lang.clone();
         let root = root.clone();
         async move {
             state
                 .lsp_manager
-                .nav_locations(&lang, &root, kind, &nav_request(uri, &req))
+                .nav_locations(&lang, &root, kind, &nav_request(uri, &req), &token)
                 .await
         }
     })
@@ -676,18 +679,86 @@ pub async fn impl_lsp_references(
 ) -> Result<LspNavLocationsDto, IpcError> {
     let lang = LspLanguageId::new(&language);
     let root = root_uri.clone();
-    let result = run_cancellable(state, req.id, &uri, req.seq, |uri| {
+    let result = run_cancellable(state, req.id, &uri, req.seq, |uri, token| {
         let lang = lang.clone();
         let root = root.clone();
         async move {
             state
                 .lsp_manager
-                .nav_references(&lang, &root, &nav_request(uri, &req))
+                .nav_references(&lang, &root, &nav_request(uri, &req), &token)
                 .await
         }
     })
     .await?;
     Ok(nav_locations(result))
+}
+
+/// Streaming references channel message (ADR-0032 R4-3f): batches land
+/// incrementally, an explicit `done` closes the stream (never inferred from
+/// the command's return — the command returns unit on completion).
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LspRefStreamMessageDto {
+    Batch {
+        source: String,
+        precision: LspPrecisionDto,
+        items: Vec<LspLocationDto>,
+    },
+    Done {
+        total: i64,
+    },
+}
+
+/// Streaming references (ADR-0032 R4-3f): each provider's result is pushed as
+/// its own batch through the Tauri channel — a slow provider never delays an
+/// earlier one's results. Cancel behaves exactly like the one-shot command
+/// (full-chain token). The stream ends with a single `done` message carrying
+/// the deduped total.
+pub async fn impl_lsp_references_stream(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspPosReq,
+    on_message: tauri::ipc::Channel<LspRefStreamMessageDto>,
+) -> Result<(), IpcError> {
+    let lang = LspLanguageId::new(&language);
+    let root = root_uri.clone();
+    let normalized = LspManager::normalize_doc_uri(&uri)?;
+    state
+        .lsp_manager
+        .wait_doc_applied(&normalized, req.seq)
+        .await
+        .map_err(IpcError::from)?;
+    let token = state.lsp_manager.register_cancel(req.id).await;
+    let manager = &state.lsp_manager;
+    let nav_req = nav_request(normalized.clone(), &req);
+    let send_result = tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(LspError::Cancelled),
+        r = manager
+            .nav_references_streaming(&lang, &root, &nav_req, &token, |source, precision, items| {
+                let _ = on_message.send(LspRefStreamMessageDto::Batch {
+                    source: source.to_string(),
+                    precision: precision.into(),
+                    items: items.into_iter().map(Into::into).collect(),
+                });
+            }) => r,
+    };
+    state.lsp_manager.unregister_cancel(req.id).await;
+    match send_result {
+        Ok(total) => {
+            let _ = on_message.send(LspRefStreamMessageDto::Done {
+                total: total as i64,
+            });
+            Ok(())
+        }
+        Err(LspError::Cancelled) => Err(IpcError::from(LspError::Cancelled)),
+        Err(e) => {
+            let _ = on_message.send(LspRefStreamMessageDto::Done { total: 0 });
+            Err(IpcError::from(e))
+        }
+    }
 }
 
 pub async fn impl_lsp_document_symbols(
@@ -699,7 +770,7 @@ pub async fn impl_lsp_document_symbols(
 ) -> Result<LspNavDocSymbolsDto, IpcError> {
     let lang = LspLanguageId::new(&language);
     let root = root_uri.clone();
-    let result = run_cancellable(state, req.id, &uri, req.seq, |uri| {
+    let result = run_cancellable(state, req.id, &uri, req.seq, |uri, token| {
         let lang = lang.clone();
         let root = root.clone();
         async move {
@@ -713,6 +784,7 @@ pub async fn impl_lsp_document_symbols(
                         line: 0,
                         character: 0,
                     },
+                    &token,
                 )
                 .await
         }
@@ -735,7 +807,7 @@ pub async fn impl_lsp_workspace_symbols(
     let result = tokio::select! {
         biased;
         _ = token.cancelled() => Err(LspError::Cancelled),
-        r = state.lsp_manager.nav_workspace_symbols(&lang, &root_uri, &ws_req) => r,
+        r = state.lsp_manager.nav_workspace_symbols(&lang, &root_uri, &ws_req, &token) => r,
     };
     state.lsp_manager.unregister_cancel(req.id).await;
     result.map(nav_ws_symbols).map_err(IpcError::from)
@@ -751,8 +823,10 @@ pub async fn impl_lsp_completion(
     req: LspPosReq,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, req.id, &uri, req.seq, |uri| async move {
-        client.completion(&uri, req.line, req.character).await
+    run_cancellable(state, req.id, &uri, req.seq, |uri, token| async move {
+        client
+            .completion(&uri, req.line, req.character, &token)
+            .await
     })
     .await
 }
@@ -765,8 +839,10 @@ pub async fn impl_lsp_signature_help(
     req: LspPosReq,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, req.id, &uri, req.seq, |uri| async move {
-        client.signature_help(&uri, req.line, req.character).await
+    run_cancellable(state, req.id, &uri, req.seq, |uri, token| async move {
+        client
+            .signature_help(&uri, req.line, req.character, &token)
+            .await
     })
     .await
 }
@@ -779,8 +855,8 @@ pub async fn impl_lsp_formatting(
     req: LspDocReq,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, req.id, &uri, req.seq, |uri| async move {
-        client.formatting(&uri).await
+    run_cancellable(state, req.id, &uri, req.seq, |uri, token| async move {
+        client.formatting(&uri, &token).await
     })
     .await
 }
@@ -793,8 +869,10 @@ pub async fn impl_lsp_prepare_rename(
     req: LspPosReq,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, req.id, &uri, req.seq, |uri| async move {
-        client.prepare_rename(&uri, req.line, req.character).await
+    run_cancellable(state, req.id, &uri, req.seq, |uri, token| async move {
+        client
+            .prepare_rename(&uri, req.line, req.character, &token)
+            .await
     })
     .await
 }
@@ -807,9 +885,9 @@ pub async fn impl_lsp_rename(
     req: LspRenameReq,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, req.id, &uri, req.seq, |uri| async move {
+    run_cancellable(state, req.id, &uri, req.seq, |uri, token| async move {
         client
-            .rename(&uri, req.line, req.character, &req.new_name)
+            .rename(&uri, req.line, req.character, &req.new_name, &token)
             .await
     })
     .await
@@ -823,9 +901,9 @@ pub async fn impl_lsp_code_action(
     req: LspCodeActionReq,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, req.id, &uri, req.seq, |uri| async move {
+    run_cancellable(state, req.id, &uri, req.seq, |uri, token| async move {
         client
-            .code_action(&uri, req.line, req.character, req.diagnostics)
+            .code_action(&uri, req.line, req.character, req.diagnostics, &token)
             .await
     })
     .await
