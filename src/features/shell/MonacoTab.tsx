@@ -17,6 +17,7 @@ import {
 import type { DocumentSymbol, EditorWysiwygApi } from "../../lib/editor-ext";
 import { WysiwygMarkdownEditor } from "../../lib/editor-ext/builtin/wysiwyg-markdown";
 import { extractSymbols } from "../../lib/editor-ext/builtin/outline-symbols";
+import { notifyDocSaved } from "../../lib/editor-ext/builtin/lsp-bridge";
 import { ipc } from "../../lib/ipc/client";
 import { monoFontStack } from "../../lib/theme/monoFont";
 import { useTheme } from "../../lib/store/useTheme";
@@ -176,6 +177,9 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
       void qc.invalidateQueries({ queryKey: ["file", effectiveWsId, effectivePath] });
       // Keep the workspace code index fresh for definition/reference nav.
       updateFileIndex(path, value);
+      // LSP didSave (ADR-0032 R1): servers key formatting/diagnostics off it.
+      const model = editorRef.current?.getModel();
+      if (model != null) notifyDocSaved(language, model.uri.toString(), value);
       toast.success(t("files.saved"));
     },
     onError: (e) => toast.error(describeError(e)),

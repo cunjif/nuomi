@@ -17,7 +17,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import { listWorkspaceFiles, requestOpenSymbol, triggerActiveEditorFind } from "../../lib/editor-ext/indexer/workspace-index";
-import { lspUriToRelativePath } from "../../lib/editor-ext/builtin/lsp-bridge";
+import { lspUriToRelativePath, nextReqId } from "../../lib/editor-ext/builtin/lsp-bridge";
+
+/** Fire-and-forget LSP request cancellation (ADR-0032 R1). */
+function cancelRequest(id: number): void {
+  void ipc.lspCancel(id).catch(() => {});
+}
 import { registerPaletteCommand, usePaletteCommands, type PaletteCommand } from "../../lib/commands/palette";
 import { usePaletteStore } from "../../lib/store/paletteStore";
 import { THEME_STORAGE_KEY, nextTheme, useUiStore } from "../../lib/store/uiStore";
@@ -245,12 +250,14 @@ export function QuickOpen(): ReactNode {
 
   const symbolsQuery = useQuery({
     queryKey: ["workspace-symbols", symbolLang, debouncedQuery],
-    queryFn: async (): Promise<SymbolHit[]> => {
+    queryFn: async ({ signal }): Promise<SymbolHit[]> => {
       if (symbolLang === null) return [];
       const ws = await ipc.getWorkspace();
       const root = ws.root ?? "";
       if (root === "") return [];
-      const result = await ipc.lspWorkspaceSymbols(symbolLang, `file:///${root.replaceAll("\\", "/")}`, debouncedQuery);
+      const id = nextReqId();
+      signal.addEventListener("abort", () => cancelRequest(id), { once: true });
+      const result = await ipc.lspWorkspaceSymbols(symbolLang, `file:///${root.replaceAll("\\", "/")}`, debouncedQuery, id);
       if (!Array.isArray(result)) return [];
       const hits: SymbolHit[] = [];
       for (const raw of result) {

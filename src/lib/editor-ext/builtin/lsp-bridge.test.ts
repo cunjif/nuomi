@@ -4,6 +4,7 @@ import { testDoubleCommands, tdState } from "../../ipc/test-double";
 import { useUiStore } from "../../store/uiStore";
 import {
   applyLspTextEdits,
+  bumpDocSeq,
   ensureLspEditorOpener,
   lspCodeActionsToMonaco,
   lspDocumentSymbolsToMonaco,
@@ -13,7 +14,12 @@ import {
   makeDocumentSymbolProvider,
   makeImplementationProvider,
   makeTypeDefinitionProvider,
+  monacoChangesToLsp,
+  nextReqId,
   parseWorkspaceEdit,
+  releaseDocSeq,
+  resetDocSeq,
+  seqOfDoc,
   updateLspStatusCache,
   withTimeout,
 } from "./lsp-bridge";
@@ -112,7 +118,7 @@ describe("lsp-bridge provider fast-fail (status cache)", () => {
     } as unknown as Monaco.editor.ITextModel;
   }
 
-  const noToken = {} as Monaco.CancellationToken;
+  const noToken = { onCancellationRequested: () => ({ dispose() {} }) } as unknown as Monaco.CancellationToken;
 
   it("returns undefined from the definition provider without an IPC call when failed", async () => {
     updateLspStatusCache({ typescript: "failed" });
@@ -256,7 +262,7 @@ describe("lsp-bridge M3 — typeDefinition / implementation / codeAction", () =>
   });
 
   const noopUriFactory = (uri: string) => ({ fsPath: uri } as unknown as Monaco.Uri);
-  const noToken = {} as Monaco.CancellationToken;
+  const noToken = { onCancellationRequested: () => ({ dispose() {} }) } as unknown as Monaco.CancellationToken;
 
   function fakeModel(content = ""): Monaco.editor.ITextModel {
     return {
@@ -401,6 +407,8 @@ describe("lsp-bridge M3 — typeDefinition / implementation / codeAction", () =>
       0,
       0,
       expect.arrayContaining([expect.objectContaining({ message: "cannot find name", severity: 1 })]),
+      expect.any(Number),
+      expect.any(Number),
     );
   });
 });
@@ -442,5 +450,65 @@ describe("lsp-bridge editor opener (ADR-0031)", () => {
     ).toBe(false);
     // Non-file scheme → passthrough.
     expect(await handler.openCodeEditor(null, { scheme: "https", fsPath: "x" }, undefined)).toBe(false);
+  });
+});
+
+describe("lsp-bridge document sync sequence (ADR-0032 R1)", () => {
+  it("resets to 1 on open, bumps monotonically per sent change, releases on close", () => {
+    const uri = "file:///C:/ws/a.ts";
+    resetDocSeq(uri);
+    expect(seqOfDoc(uri)).toBe(1);
+    expect(bumpDocSeq(uri)).toBe(2);
+    expect(bumpDocSeq(uri)).toBe(3);
+    expect(seqOfDoc(uri)).toBe(3);
+    releaseDocSeq(uri);
+    // Unknown/never-opened documents default to 1 (the didOpen seq).
+    expect(seqOfDoc("file:///C:/ws/never-opened.ts")).toBe(1);
+    releaseDocSeq("file:///C:/ws/never-opened.ts");
+  });
+
+  it("keeps independent documents independent", () => {
+    const a = "file:///C:/ws/a.ts";
+    const b = "file:///C:/ws/b.ts";
+    resetDocSeq(a);
+    resetDocSeq(b);
+    bumpDocSeq(a);
+    expect(seqOfDoc(a)).toBe(2);
+    expect(seqOfDoc(b)).toBe(1);
+    releaseDocSeq(a);
+    releaseDocSeq(b);
+  });
+
+  it("issues monotonically increasing request ids", () => {
+    const first = nextReqId();
+    const second = nextReqId();
+    expect(second).toBeGreaterThan(first);
+  });
+});
+
+describe("lsp-bridge monacoChangesToLsp (ADR-0032 R1)", () => {
+  it("converts Monaco ranges to 0-based UTF-16 LSP shape", () => {
+    const result = monacoChangesToLsp([
+      {
+        range: { startLineNumber: 1, startColumn: 3, endLineNumber: 2, endColumn: 5 },
+        rangeOffset: 2,
+        rangeLength: 7,
+        text: "hello",
+      },
+    ]);
+    expect(result).toEqual([
+      { range: [0, 2, 1, 4], text: "hello" },
+    ]);
+  });
+
+  it("passes multiple changes through in order", () => {
+    const result = monacoChangesToLsp([
+      { range: { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 1 }, rangeOffset: 0, rangeLength: 0, text: "a" },
+      { range: { startLineNumber: 5, startColumn: 2, endLineNumber: 6, endColumn: 2 }, rangeOffset: 9, rangeLength: 3, text: "" },
+    ]);
+    expect(result).toHaveLength(2);
+    expect(result[0]?.text).toBe("a");
+    expect(result[1]?.range).toEqual([4, 1, 5, 1]);
+    expect(result[1]?.text).toBe("");
   });
 });
