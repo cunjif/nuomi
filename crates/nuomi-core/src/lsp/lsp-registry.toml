@@ -1,0 +1,91 @@
+# LSP server registry (ADR-0032 R4-a): Mason-style declarative mapping, embedded
+# at compile time via include_str!. The `[language_defaults]` section picks the
+# default server per language; every `[servers.*]` entry declares how to start
+# it and (optionally) how to install it — the installer (R4-c) reads the same
+# entries. `requires_runtime` is ecosystem metadata: "node" | "jdk" | omitted.
+#
+# install.source values: npm (global npm install) | pypi (pip install) |
+# github-release (binary download, SHA-256 verified) | go-install.
+# Version pinning and SHA-256 hashes live with the installer (R4-c), not here.
+
+[language_defaults]
+typescript = "typescript-language-server"
+javascript = "typescript-language-server"
+python = "basedpyright"
+java = "jdtls"
+go = "gopls"
+rust = "rust-analyzer"
+c = "clangd"
+cpp = "clangd"
+html = "vscode-html"
+css = "vscode-css"
+json = "vscode-json"
+
+[servers.typescript-language-server]
+languages = ["typescript", "javascript"]
+command = "typescript-language-server"
+args = ["--stdio"]
+requires_runtime = "node"
+install = { source = "npm", package = "typescript-language-server typescript" }
+
+# TS7 native server — selected by the stack picker (stack.rs) when the
+# workspace is on typescript 7.x, never a language default.
+[servers.tsgo]
+languages = ["typescript", "javascript"]
+command = "tsgo"
+args = ["lsp", "--stdio"]
+
+[servers.basedpyright]
+languages = ["python"]
+command = "basedpyright-langserver"
+args = ["--stdio"]
+requires_runtime = "node"
+install = { source = "pypi", package = "basedpyright" }
+
+[servers.pyright]
+languages = ["python"]
+command = "pyright-langserver"
+args = ["--stdio"]
+requires_runtime = "node"
+install = { source = "npm", package = "pyright" }
+
+[servers.jdtls]
+languages = ["java"]
+command = "jdtls"
+requires_runtime = "jdk"
+
+[servers.gopls]
+languages = ["go"]
+command = "gopls"
+args = ["serve"]
+install = { source = "go-install", package = "golang.org/x/tools/gopls@latest" }
+
+[servers.rust-analyzer]
+languages = ["rust"]
+command = "rust-analyzer"
+install = { source = "github-release", repo = "rust-lang/rust-analyzer" }
+
+[servers.clangd]
+languages = ["c", "cpp"]
+command = "clangd"
+
+[servers.vscode-html]
+languages = ["html"]
+command = "vscode-html-language-server"
+args = ["--stdio"]
+requires_runtime = "node"
+install = { source = "npm", package = "vscode-langservers-extracted" }
+
+[servers.vscode-css]
+languages = ["css"]
+command = "vscode-css-language-server"
+args = ["--stdio"]
+requires_runtime = "node"
+install = { source = "npm", package = "vscode-langservers-extracted" }
+
+[servers.vscode-json]
+languages = ["json"]
+command = "vscode-json-language-server"
+args = ["--stdio"]
+requires_runtime = "node"
+install = { source = "npm", package = "vscode-langservers-extracted" }

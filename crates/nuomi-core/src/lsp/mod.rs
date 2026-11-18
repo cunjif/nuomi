@@ -16,13 +16,14 @@
 //! - `detector`: PATH + SDK auto-detection (ADR-0028)
 
 pub mod client;
-pub mod defaults;
 pub mod detector;
 pub mod docstore;
 pub mod dto;
 pub mod manager;
 pub mod mux;
 pub mod provider;
+pub mod registry;
+pub mod stack;
 pub mod transport;
 pub mod types;
 pub mod uri;

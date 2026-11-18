@@ -909,7 +909,8 @@ mod tests {
                     "degrade reply must keep the generic copy prefix, got: {content}"
                 );
                 assert!(
-                    content.contains("[错误详情] protocol violation from 'err': connection refused"),
+                    content
+                        .contains("[错误详情] protocol violation from 'err': connection refused"),
                     "bubble must surface the vendor error detail, got: {content}"
                 );
             }

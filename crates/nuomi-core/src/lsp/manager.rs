@@ -16,12 +16,13 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::client::LspClient;
-use super::defaults;
 use super::detector;
 use super::docstore::{self, ContentChange, DocStore};
 use super::dto::{DocSymbolDto, HoverDto, LocationDto, NavResult, WsSymbolDto};
 use super::mux;
 use super::provider::{LanguageProvider, LspProvider, NavRequest, WsSymbolRequest};
+use super::registry;
+use super::stack;
 use super::types::{LspLanguageId, LspServerConfig, LspServerStatus};
 use super::LspError;
 
@@ -188,7 +189,7 @@ impl LspManager {
                 return ConfigSource::AutoDetected;
             }
         }
-        if defaults::default_config(language).is_some() {
+        if registry::Registry::get().default_config(language).is_some() {
             ConfigSource::Default
         } else {
             ConfigSource::None
@@ -196,7 +197,9 @@ impl LspManager {
     }
 
     /// Get the effective config for a language (user > autodetected > default).
-    /// Side-effect-free — does not trigger live detection.
+    /// Side-effect-free — does not trigger live detection. The typescript
+    /// stack override is NOT applied here (it needs the workspace root; the
+    /// live-start path applies it).
     pub async fn effective_config(&self, language: &LspLanguageId) -> Option<LspServerConfig> {
         {
             let user_configs = self.user_configs.lock().await;
@@ -210,13 +213,19 @@ impl LspManager {
                 return Some(cfg.clone());
             }
         }
-        defaults::default_config(language)
+        registry::Registry::get().default_config(language)
     }
 
-    /// Resolve config with live detection (user > autodetected > detect > default).
+    /// Resolve config with live detection (user > autodetected > detect >
+    /// stack override > registry default). `root_path` feeds the TS7/TS6
+    /// stack picker (ADR-0032 R4-b); `None` skips the override.
     /// Triggers PATH + SDK probing on first call for a language, persisting the
     /// result for subsequent calls.
-    async fn resolve_config(&self, language: &LspLanguageId) -> Option<LspServerConfig> {
+    async fn resolve_config(
+        &self,
+        language: &LspLanguageId,
+        root_path: Option<&std::path::Path>,
+    ) -> Option<LspServerConfig> {
         {
             let user_configs = self.user_configs.lock().await;
             if let Some(cfg) = user_configs.get(language) {
@@ -234,7 +243,10 @@ impl LspManager {
                 .await;
             return Some(cfg);
         }
-        defaults::default_config(language)
+        if let Some(cfg) = stack::override_config(language, root_path).await {
+            return Some(cfg);
+        }
+        registry::Registry::get().default_config(language)
     }
 
     async fn set_autodetected_config(&self, lang: LspLanguageId, cfg: LspServerConfig) {
@@ -294,11 +306,22 @@ impl LspManager {
 
     /// Start a Language Server for the given language (lazy, if not already running).
     ///
-    /// Uses the four-tier discovery strategy: user config → persisted autodetect
-    /// → live PATH/SDK detection → default config → error.
+    /// Uses the discovery strategy: user config → persisted autodetect →
+    /// live PATH/SDK detection → TS stack override → registry default → error.
+    /// `root_path` feeds the TS7/TS6 stack picker (None elsewhere in tests).
     pub async fn start(&self, language: &LspLanguageId) -> Result<Arc<LspClient>, LspError> {
+        self.start_with_root(language, None).await
+    }
+
+    /// Root-aware start: the workspace root enables the typescript stack
+    /// picker (`tsgo` on TS7 workspaces, ADR-0032 R4-b).
+    pub async fn start_with_root(
+        &self,
+        language: &LspLanguageId,
+        root_path: Option<&std::path::Path>,
+    ) -> Result<Arc<LspClient>, LspError> {
         let config = self
-            .resolve_config(language)
+            .resolve_config(language, root_path)
             .await
             .ok_or_else(|| LspError::NotAvailable(language.to_string()))?;
 
@@ -397,7 +420,13 @@ impl LspManager {
         language: &LspLanguageId,
         root_uri: &str,
     ) -> Result<Arc<LspClient>, LspError> {
-        let client = self.start(language).await?;
+        // Workspace root for the stack picker; non-file roots skip the override.
+        let root_path = super::uri::normalize_uri(root_uri)
+            .ok()
+            .and_then(|normalized| super::uri::uri_to_path(&normalized).ok());
+        let client = self
+            .start_with_root(language, root_path.as_deref())
+            .await?;
 
         if !client.is_initialized() {
             client
@@ -473,7 +502,7 @@ impl LspManager {
                 langs.push(lang.clone());
             }
         }
-        for cfg in defaults::all_defaults() {
+        for cfg in registry::Registry::get().all_default_configs() {
             if !langs.contains(&cfg.language) {
                 langs.push(cfg.language);
             }
@@ -514,7 +543,7 @@ impl LspManager {
             }
         }
 
-        for cfg in defaults::all_defaults() {
+        for cfg in registry::Registry::get().all_default_configs() {
             if !result.iter().any(|(l, _)| l == &cfg.language) {
                 result.push((cfg.language, LspServerStatus::NotStarted));
             }
@@ -819,7 +848,8 @@ mod tests {
 
         mgr.remove_user_config(&LspLanguageId::new("python")).await;
         let cfg = mgr.effective_config(&LspLanguageId::new("python")).await;
-        assert_eq!(cfg.unwrap().command, "pyright-langserver");
+        // Registry default switched to basedpyright (ADR-0032 R4-a).
+        assert_eq!(cfg.unwrap().command, "basedpyright-langserver");
     }
 
     #[tokio::test]

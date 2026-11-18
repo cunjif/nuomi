@@ -18,8 +18,9 @@ use crate::adapters::spawn_candidates;
 ///
 /// Order per language (ADR-0028 §1):
 /// - java: `jdtls` → `jdt-language-server` → vscode-java extension scan
-/// - python: `pyright-langserver` → `pylsp` → `ruff-lsp` → `VIRTUAL_ENV`/`CONDA_PREFIX` bin dir inference
+/// - python: `basedpyright-langserver` → `pyright-langserver` → `pylsp` → `ruff-lsp` → `VIRTUAL_ENV`/`CONDA_PREFIX` bin dir inference
 /// - typescript/javascript: `typescript-language-server`
+/// - html/css/json: `vscode-{html,css,json}-language-server` (langservers-extracted)
 /// - go: `gopls` → `bingo` → `GOBIN`/`GOPATH/bin`/`GOROOT/bin` inference
 /// - rust: `rust-analyzer`
 /// - c/cpp: `clangd` → `ccls`
@@ -29,12 +30,26 @@ pub fn detect_config(language: &LspLanguageId) -> Option<LspServerConfig> {
         "python" => detect_python(),
         "typescript" => detect_typescript("typescript"),
         "javascript" => detect_typescript("javascript"),
+        "html" => detect_langserver("html", "vscode-html-language-server"),
+        "css" => detect_langserver("css", "vscode-css-language-server"),
+        "json" => detect_langserver("json", "vscode-json-language-server"),
         "go" => detect_go(),
         "rust" => detect_rust(),
         "c" => detect_clangd("c"),
         "cpp" => detect_clangd("cpp"),
         _ => None,
     }
+}
+
+/// Single-command detector for the langservers-extracted family (all speak
+/// `--stdio`).
+fn detect_langserver(language: &str, command: &str) -> Option<LspServerConfig> {
+    if is_in_path(command) {
+        return Some(
+            LspServerConfig::new(language, command).with_args(vec!["--stdio".into()]),
+        );
+    }
+    None
 }
 
 /// Returns true if `command` is found on PATH.
@@ -78,8 +93,9 @@ fn detect_java() -> Option<LspServerConfig> {
 }
 
 fn detect_python() -> Option<LspServerConfig> {
-    // Tier 1: PATH.
-    for cmd in ["pyright-langserver", "pylsp", "ruff-lsp"] {
+    // Tier 1: PATH. basedpyright first (ADR-0032 R4-a: registry default), then
+    // the legacy candidates.
+    for cmd in ["basedpyright-langserver", "pyright-langserver", "pylsp", "ruff-lsp"] {
         if is_in_path(cmd) {
             return Some(python_config(cmd));
         }
@@ -102,8 +118,9 @@ fn detect_python() -> Option<LspServerConfig> {
 }
 
 /// Build a Python LspServerConfig for a bare command name found on PATH.
+/// basedpyright and pyright both speak `--stdio`.
 fn python_config(cmd: &str) -> LspServerConfig {
-    let args = if cmd == "pyright-langserver" {
+    let args = if matches!(cmd, "pyright-langserver" | "basedpyright-langserver") {
         vec!["--stdio".to_string()]
     } else {
         Vec::new()
@@ -114,7 +131,7 @@ fn python_config(cmd: &str) -> LspServerConfig {
 /// Build a Python LspServerConfig for a command resolved to an absolute path
 /// inside a venv/conda env. The bare name is kept for arg decisions only.
 fn python_config_with_path(bare_name: &str, full_path: &std::path::Path) -> LspServerConfig {
-    let args = if bare_name == "pyright-langserver" {
+    let args = if matches!(bare_name, "pyright-langserver" | "basedpyright-langserver") {
         vec!["--stdio".to_string()]
     } else {
         Vec::new()
@@ -126,7 +143,7 @@ fn python_config_with_path(bare_name: &str, full_path: &std::path::Path) -> LspS
 /// command name (e.g. "pyright-langserver") and the resolved full path of the
 /// first match, respecting the same candidate priority as PATH detection.
 fn find_python_ls_in_dir(bin_dir: &std::path::Path) -> Option<(&'static str, PathBuf)> {
-    for cmd in ["pyright-langserver", "pylsp", "ruff-lsp"] {
+    for cmd in ["basedpyright-langserver", "pyright-langserver", "pylsp", "ruff-lsp"] {
         for candidate in spawn_candidates(cmd) {
             let full = bin_dir.join(&candidate);
             if full.is_file() {
