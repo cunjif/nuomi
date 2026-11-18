@@ -464,6 +464,47 @@ pub async fn impl_lsp_log_tail(state: &AppState, n: usize) -> Result<Vec<String>
     Ok(state.lsp_manager.log_tail(n).await)
 }
 
+/// Install report (ADR-0032 R4-c): what got installed and how to start it.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspInstallReportDto {
+    pub server_id: String,
+    pub version: String,
+    pub command: String,
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<String>,
+}
+
+impl From<nuomi_core::lsp::installer::InstallReport> for LspInstallReportDto {
+    fn from(r: nuomi_core::lsp::installer::InstallReport) -> Self {
+        Self {
+            server_id: r.server_id,
+            version: r.version,
+            command: r.command,
+            args: r.args,
+            install_dir: r.install_dir.map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+}
+
+/// Install the registry default server for a language. `dest_root` is the
+/// app-data `lsp/` directory (computed by the shell). github-release installs
+/// register the extracted binary as the user config.
+pub async fn impl_lsp_install(
+    state: &AppState,
+    language: String,
+    dest_root: String,
+) -> Result<LspInstallReportDto, IpcError> {
+    let lang = LspLanguageId::new(language);
+    let report = state
+        .lsp_manager
+        .install_server(&lang, std::path::Path::new(&dest_root))
+        .await
+        .map_err(IpcError::from)?;
+    Ok(report.into())
+}
+
 /// Cancel an in-flight request by its frontend-issued id.
 pub async fn impl_lsp_cancel(state: &AppState, id: u64) -> Result<(), IpcError> {
     state.lsp_manager.cancel_request(id).await;

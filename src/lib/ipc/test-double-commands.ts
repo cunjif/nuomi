@@ -2144,6 +2144,14 @@ export function testDoubleCommands(): CommandSet {
     async lspLogTail(_n: number) {
       return ok([] as string[]);
     },
+    async lspInstall(_language: string) {
+      return ok({
+        serverId: "basedpyright",
+        version: "global",
+        command: "basedpyright-langserver",
+        args: ["--stdio"],
+      });
+    },
     async lspCancel(_id: number) {
       return ok(null);
     },

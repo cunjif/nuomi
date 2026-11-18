@@ -468,6 +468,7 @@ export const ipc = {
   lspStop: (language: string) => unwrap(current.lspStop(language)),
   lspRestart: (language: string, rootUri: string) => unwrap(current.lspRestart(language, rootUri)),
   lspLogTail: (n: number) => unwrap(current.lspLogTail(n)),
+  lspInstall: (language: string) => unwrap(current.lspInstall(language)),
   lspCancel: (id: number) => unwrap(current.lspCancel(id)),
   lspCompletion: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
     unwrap(current.lspCompletion(language, rootUri, uri, req)),

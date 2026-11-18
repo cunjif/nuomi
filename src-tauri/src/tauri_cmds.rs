@@ -1,5 +1,7 @@
 //! Tauri command wrappers: thin delegates to commands::* impls.
 
+use tauri::Manager;
+
 use crate::commands;
 use crate::ipc_error::IpcError;
 use crate::lsp_commands;
@@ -2132,6 +2134,24 @@ pub async fn lsp_restart(
     root_uri: String,
 ) -> Result<(), IpcError> {
     lsp_commands::impl_lsp_restart(&state, language, root_uri).await
+}
+
+/// Install the registry default LSP server for a language (ADR-0032 R4-c).
+/// npm/pypi/go-install land on PATH; github-release downloads into the
+/// app-data `lsp/` dir and registers the binary as the user config.
+#[tauri::command]
+#[specta::specta]
+pub async fn lsp_install(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    language: String,
+) -> Result<lsp_commands::LspInstallReportDto, IpcError> {
+    let dest_root = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join("lsp");
+    lsp_commands::impl_lsp_install(&state, language, dest_root.to_string_lossy().into_owned()).await
 }
 
 /// Tail of the LSP log ring buffer (stderr lines, oldest last).

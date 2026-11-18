@@ -1837,6 +1837,19 @@ async lspLogTail(n: number) : Promise<Result<string[], IpcError>> {
 }
 },
 /**
+ * Install the registry default LSP server for a language (ADR-0032 R4-c).
+ * npm/pypi/go-install land on PATH; github-release downloads into the
+ * app-data `lsp/` dir and registers the binary as the user config.
+ */
+async lspInstall(language: string) : Promise<Result<LspInstallReportDto, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_install", { language }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Cancel an in-flight LSP request by its frontend-issued id (ADR-0032 R1).
  */
 async lspCancel(id: number) : Promise<Result<null, IpcError>> {
@@ -2289,6 +2302,10 @@ export type LspDocSymbolDto = { name: string; kind: number; range: LspRangeDto; 
  * `contents` as-is — no LSP union shapes ever cross the IPC boundary.
  */
 export type LspHoverDto = { source: string; precision: LspPrecisionDto; contents: string[]; range?: LspRangeDto | null }
+/**
+ * Install report (ADR-0032 R4-c): what got installed and how to start it.
+ */
+export type LspInstallReportDto = { serverId: string; version: string; command: string; args: string[]; installDir?: string | null }
 export type LspLocationDto = { uri: string; range: LspRangeDto; originSelectionRange?: LspRangeDto | null }
 export type LspNavDocSymbolsDto = { source: string; precision: LspPrecisionDto; items: LspDocSymbolDto[] }
 /**
