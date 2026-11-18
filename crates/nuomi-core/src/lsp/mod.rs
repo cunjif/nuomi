@@ -24,6 +24,8 @@ pub mod manager;
 pub mod mux;
 pub mod provider;
 pub mod registry;
+pub mod scip_index;
+pub mod scip_provider;
 pub mod stack;
 pub mod transport;
 pub mod types;

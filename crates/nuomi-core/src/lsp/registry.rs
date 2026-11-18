@@ -62,16 +62,30 @@ impl RegistryServer {
     }
 }
 
+/// Offline SCIP indexer declaration for a language (ADR-0032 R4-4).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryIndexer {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Workspace-relative output path the indexer writes (loaded after run).
+    pub output: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct RegistryToml {
     language_defaults: std::collections::HashMap<String, String>,
     servers: std::collections::HashMap<String, ServerToml>,
+    #[serde(default)]
+    indexers: std::collections::HashMap<String, RegistryIndexer>,
 }
 
 #[derive(Debug)]
 pub struct Registry {
     defaults: std::collections::HashMap<String, String>,
     servers: std::collections::HashMap<String, RegistryServer>,
+    indexers: std::collections::HashMap<String, RegistryIndexer>,
     /// Registry-sorted default configs (stable order for status listings).
     default_configs: Vec<LspServerConfig>,
 }
@@ -118,6 +132,7 @@ impl Registry {
         Ok(Self {
             defaults: raw.language_defaults,
             servers,
+            indexers: raw.indexers,
             default_configs: default_configs.into_iter().map(|(_, cfg)| cfg).collect(),
         })
     }
@@ -146,6 +161,11 @@ impl Registry {
     /// All language defaults in registry order (known-languages listings).
     pub fn all_default_configs(&self) -> Vec<LspServerConfig> {
         self.default_configs.clone()
+    }
+
+    /// Offline indexer declaration for a language (None = no SCIP indexer).
+    pub fn indexer(&self, language: &LspLanguageId) -> Option<&RegistryIndexer> {
+        self.indexers.get(language.as_str())
     }
 
     /// Every language the registry has a default for.
@@ -229,6 +249,17 @@ mod tests {
         let mut sorted = langs.clone();
         sorted.sort();
         assert_eq!(langs, sorted);
+    }
+
+    #[test]
+    fn indexers_declared_for_four_languages() {
+        let r = Registry::get();
+        for lang in ["typescript", "python", "rust", "go"] {
+            let indexer = r.indexer(&LspLanguageId::new(lang)).expect(lang);
+            assert_eq!(indexer.output, "index.scip");
+            assert!(!indexer.command.is_empty());
+        }
+        assert!(r.indexer(&LspLanguageId::new("java")).is_none());
     }
 
     #[test]

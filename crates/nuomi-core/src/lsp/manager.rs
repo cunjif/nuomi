@@ -22,6 +22,8 @@ use super::dto::{DocSymbolDto, HoverDto, LocationDto, NavResult, WsSymbolDto};
 use super::mux;
 use super::provider::{LanguageProvider, LspProvider, NavRequest, WsSymbolRequest};
 use super::registry;
+use super::scip_index::{self as scip_mod, ScipIndex};
+use super::scip_provider::ScipProvider;
 use super::stack;
 use super::types::{LspLanguageId, LspServerConfig, LspServerStatus};
 use super::watcher;
@@ -100,6 +102,10 @@ pub struct LspManager {
     /// Live file watchers per language (didChangeWatchedFiles, ADR-0032 R4-d);
     /// rebuilt when the server re-registers watchers for a new root.
     watchers: Mutex<HashMap<LspLanguageId, watcher::WatcherHandle>>,
+    /// Offline SCIP index (ADR-0032 R4-4) keyed by workspace root: serves
+    /// exact definition/references during the LSP cold-start window and for
+    /// files the live server cannot see. Loaded on demand from index.scip.
+    scip: Mutex<Option<(Arc<ScipIndex>, PathBuf)>>,
     /// Database path for config persistence. `None` = in-memory only (tests).
     db_path: Option<PathBuf>,
 }
@@ -116,6 +122,7 @@ impl LspManager {
             backoff: Mutex::new(HashMap::new()),
             providers: Mutex::new(HashMap::new()),
             watchers: Mutex::new(HashMap::new()),
+            scip: Mutex::new(None),
             db_path: None,
         }
     }
@@ -140,6 +147,7 @@ impl LspManager {
             backoff: Mutex::new(HashMap::new()),
             providers: Mutex::new(HashMap::new()),
             watchers: Mutex::new(HashMap::new()),
+            scip: Mutex::new(None),
             db_path: Some(db_path),
         }
     }
@@ -787,13 +795,74 @@ impl LspManager {
     ) -> Result<Vec<Arc<dyn LanguageProvider>>, LspError> {
         // Lazily start (and therefore register) the provider set.
         self.ensure_started(language, root_uri).await?;
-        Ok(self
+        let mut providers = self
             .providers
             .lock()
             .await
             .get(language)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        // Offline SCIP provider (ADR-0032 R4-4): mounted per workspace root
+        // whenever an index has been loaded for it. Language-agnostic — the
+        // mux's freshness gate and merge strategies handle overlap with LSP.
+        let scip = self.scip.lock().await;
+        if let Some((index, root)) = scip.as_ref() {
+            providers.push(Arc::new(ScipProvider::new(Arc::clone(index), root.clone())));
+        }
+        Ok(providers)
+    }
+
+    /// Run the registry-declared SCIP indexer for a language in `root`, then
+    /// load the produced index (ADR-0032 R4-4). 15-minute budget; stderr tail
+    /// surfaces on failure for actionable diagnostics.
+    pub async fn index_run(
+        &self,
+        language: &LspLanguageId,
+        root: &std::path::Path,
+    ) -> Result<usize, LspError> {
+        let Some(indexer) = registry::Registry::get().indexer(language) else {
+            return Err(LspError::NotAvailable(format!(
+                "no SCIP indexer declared for {language} in the registry"
+            )));
+        };
+        if !super::detector::is_in_path(&indexer.command) {
+            return Err(LspError::NotAvailable(format!(
+                "{} not found on PATH — install the {} SCIP indexer, then retry",
+                indexer.command, language
+            )));
+        }
+
+        let mut cmd = tokio::process::Command::new(&indexer.command);
+        cmd.args(&indexer.args).current_dir(root);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+        let output = tokio::time::timeout(std::time::Duration::from_secs(900), cmd.output())
+            .await
+            .map_err(|_| LspError::ProcessSpawn("scip indexer timed out after 15 minutes".into()))?
+            .map_err(|e| LspError::ProcessSpawn(format!("indexer spawn failed: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail = stderr.lines().last().unwrap_or("").to_string();
+            return Err(LspError::ProcessSpawn(format!(
+                "scip indexer failed: {tail}"
+            )));
+        }
+
+        self.load_scip_index(root).await
+    }
+
+    /// Load `{root}/index.scip` as the offline SCIP index for a workspace
+    /// (idempotent; replaces any previously loaded index for that root).
+    /// Language-agnostic: every language's queries see the mounted index.
+    pub async fn load_scip_index(&self, root: &std::path::Path) -> Result<usize, LspError> {
+        let path = scip_mod::index_path_for_root(root);
+        let bytes = std::fs::read(&path)
+            .map_err(|e| LspError::NotAvailable(format!("index.scip not found at {}: {e}", path.display())))?;
+        let index = Arc::new(ScipIndex::parse(&bytes, root, path)?);
+        let docs = index.document_count();
+        *self.scip.lock().await = Some((index, root.to_path_buf()));
+        Ok(docs)
     }
 
     /// Hover across all supporting providers (merged, source-annotated).

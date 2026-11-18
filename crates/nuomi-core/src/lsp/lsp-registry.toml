@@ -89,3 +89,27 @@ command = "vscode-json-language-server"
 args = ["--stdio"]
 requires_runtime = "node"
 install = { source = "npm", package = "vscode-langservers-extracted" }
+
+# Offline SCIP indexers (ADR-0032 R4-4): `lsp_index(language)` spawns the
+# declared command in the workspace root, then loads `{root}/{output}` as the
+# offline index. Indexer binaries come from the ecosystem (pip/npm/go install)
+# — the installer covers servers, not indexers.
+[indexers.typescript]
+command = "npx"
+args = ["-y", "@sourcegraph/scip-typescript", "index", "--output", "index.scip"]
+output = "index.scip"
+
+[indexers.python]
+command = "scip-python"
+args = ["index", "."]
+output = "index.scip"
+
+[indexers.rust]
+command = "rust-analyzer"
+args = ["scip"]
+output = "index.scip"
+
+[indexers.go]
+command = "scip-go"
+args = []
+output = "index.scip"

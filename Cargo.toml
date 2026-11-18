@@ -45,6 +45,9 @@ notify = "7"
 globset = "0.4"
 # gzip member extraction for github-release server assets (ADR-0032 R4-c).
 flate2 = "1"
+# SCIP offline index parsing (ADR-0032 R4-4): rust-protobuf aligned with scip 0.10.
+protobuf = "=3.7.2"
+scip = "0.10"
 base64 = "0.22"
 
 # steward attachment text extraction (steward_workbench_v2 4.3)

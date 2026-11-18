@@ -35,6 +35,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 notify.workspace = true
 globset.workspace = true
 flate2.workspace = true
+protobuf.workspace = true
+scip.workspace = true
 # Regex for steward data cleansing redaction patterns (K-Steward-5).
 regex = "1"
 # Steward attachment text extraction (steward_workbench_v2 4.3): PDF via
