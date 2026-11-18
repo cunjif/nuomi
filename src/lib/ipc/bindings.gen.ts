@@ -1814,121 +1814,154 @@ async lspStop(language: string) : Promise<Result<null, IpcError>> {
     else return { status: "error", error: e  as any };
 }
 },
-async lspCompletion(language: string, rootUri: string, uri: string, line: number, character: number) : Promise<Result<JsonValue, IpcError>> {
+/**
+ * Restart a language server (ADR-0032 R1): stop + lazy start + initialize.
+ */
+async lspRestart(language: string, rootUri: string) : Promise<Result<null, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_completion", { language, rootUri, uri, line, character }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_restart", { language, rootUri }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspHover(language: string, rootUri: string, uri: string, line: number, character: number) : Promise<Result<JsonValue, IpcError>> {
+/**
+ * Tail of the LSP log ring buffer (stderr lines, oldest last).
+ */
+async lspLogTail(n: number) : Promise<Result<string[], IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_hover", { language, rootUri, uri, line, character }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_log_tail", { n }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspDefinition(language: string, rootUri: string, uri: string, line: number, character: number) : Promise<Result<JsonValue, IpcError>> {
+/**
+ * Cancel an in-flight LSP request by its frontend-issued id (ADR-0032 R1).
+ */
+async lspCancel(id: number) : Promise<Result<null, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_definition", { language, rootUri, uri, line, character }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_cancel", { id }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspReferences(language: string, rootUri: string, uri: string, line: number, character: number) : Promise<Result<JsonValue, IpcError>> {
+async lspCompletion(language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) : Promise<Result<JsonValue, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_references", { language, rootUri, uri, line, character }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_completion", { language, rootUri, uri, line, character, id, seq }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspSignatureHelp(language: string, rootUri: string, uri: string, line: number, character: number) : Promise<Result<JsonValue, IpcError>> {
+async lspHover(language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) : Promise<Result<JsonValue, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_signature_help", { language, rootUri, uri, line, character }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_hover", { language, rootUri, uri, line, character, id, seq }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspFormatting(language: string, rootUri: string, uri: string) : Promise<Result<JsonValue, IpcError>> {
+async lspDefinition(language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) : Promise<Result<JsonValue, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_formatting", { language, rootUri, uri }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_definition", { language, rootUri, uri, line, character, id, seq }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspDocumentSymbols(language: string, rootUri: string, uri: string) : Promise<Result<JsonValue, IpcError>> {
+async lspReferences(language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) : Promise<Result<JsonValue, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_document_symbols", { language, rootUri, uri }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_references", { language, rootUri, uri, line, character, id, seq }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspPrepareRename(language: string, rootUri: string, uri: string, line: number, character: number) : Promise<Result<JsonValue, IpcError>> {
+async lspSignatureHelp(language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) : Promise<Result<JsonValue, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_prepare_rename", { language, rootUri, uri, line, character }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_signature_help", { language, rootUri, uri, line, character, id, seq }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspRename(language: string, rootUri: string, uri: string, line: number, character: number, newName: string) : Promise<Result<JsonValue, IpcError>> {
+async lspFormatting(language: string, rootUri: string, uri: string, id: number, seq: number) : Promise<Result<JsonValue, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_rename", { language, rootUri, uri, line, character, newName }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_formatting", { language, rootUri, uri, id, seq }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspWorkspaceSymbols(language: string, rootUri: string, query: string) : Promise<Result<JsonValue, IpcError>> {
+async lspDocumentSymbols(language: string, rootUri: string, uri: string, id: number, seq: number) : Promise<Result<JsonValue, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_workspace_symbols", { language, rootUri, query }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_document_symbols", { language, rootUri, uri, id, seq }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspTypeDefinition(language: string, rootUri: string, uri: string, line: number, character: number) : Promise<Result<JsonValue, IpcError>> {
+async lspPrepareRename(language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) : Promise<Result<JsonValue, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_type_definition", { language, rootUri, uri, line, character }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_prepare_rename", { language, rootUri, uri, line, character, id, seq }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspImplementation(language: string, rootUri: string, uri: string, line: number, character: number) : Promise<Result<JsonValue, IpcError>> {
+async lspRename(language: string, rootUri: string, uri: string, line: number, character: number, newName: string, id: number, seq: number) : Promise<Result<JsonValue, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_implementation", { language, rootUri, uri, line, character }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_rename", { language, rootUri, uri, line, character, newName, id, seq }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspCodeAction(language: string, rootUri: string, uri: string, line: number, character: number, diagnostics: JsonValue) : Promise<Result<JsonValue, IpcError>> {
+async lspWorkspaceSymbols(language: string, rootUri: string, query: string, id: number) : Promise<Result<JsonValue, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_code_action", { language, rootUri, uri, line, character, diagnostics }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_workspace_symbols", { language, rootUri, query, id }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspDidOpen(language: string, rootUri: string, uri: string, languageId: string, text: string) : Promise<Result<null, IpcError>> {
+async lspTypeDefinition(language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) : Promise<Result<JsonValue, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_did_open", { language, rootUri, uri, languageId, text }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_type_definition", { language, rootUri, uri, line, character, id, seq }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async lspDidChange(language: string, rootUri: string, uri: string, version: number, text: string) : Promise<Result<null, IpcError>> {
+async lspImplementation(language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) : Promise<Result<JsonValue, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("lsp_did_change", { language, rootUri, uri, version, text }) };
+    return { status: "ok", data: await TAURI_INVOKE("lsp_implementation", { language, rootUri, uri, line, character, id, seq }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async lspCodeAction(language: string, rootUri: string, uri: string, line: number, character: number, diagnostics: JsonValue, id: number, seq: number) : Promise<Result<JsonValue, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_code_action", { language, rootUri, uri, line, character, diagnostics, id, seq }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async lspDidOpen(language: string, rootUri: string, uri: string, languageId: string, seq: number, text: string) : Promise<Result<null, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_did_open", { language, rootUri, uri, languageId, seq, text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async lspDidChange(language: string, rootUri: string, uri: string, seq: number, changes: LspContentChangeDto[]) : Promise<Result<null, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_did_change", { language, rootUri, uri, seq, changes }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2238,6 +2271,12 @@ providerId: string | null; protocol: ProviderProtocolDto; baseUrl: string; apiKe
  * Overrides the stored per-provider proxy when non-empty.
  */
 proxy: string | null }
+/**
+ * One incremental content change. `range = [startLine, startCharacter,
+ * endLine, endCharacter]` (0-based, UTF-16); `null` range = full-text
+ * replacement.
+ */
+export type LspContentChangeDto = { range?: [number, number, number, number] | null; text: string }
 export type LspServerConfigDto = { language: string; command: string; args?: string[]; enabled?: boolean; env?: ([string, string])[]; working_dir?: string | null; init_timeout_secs?: number }
 export type LspServerStatusDto = { language: string; status: string }
 export type MemoryEntryDto = { id: string; content: string; sourceSessionId: string | null; tags: string[]; kind: string; userProfile: boolean; createdAt: number; updatedAt: number; roleId: string | null }

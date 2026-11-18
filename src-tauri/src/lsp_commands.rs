@@ -1,14 +1,25 @@
-//! LSP IPC commands (ADR-0027 L2): thin validation + forwarding to LspManager.
+//! LSP IPC commands (ADR-0027 L2 / ADR-0032 R1): thin validation + forwarding
+//! to LspManager.
 //!
 //! All commands follow the same pattern as commands.rs: `impl_*` free functions
 //! testable without a Tauri runtime, returning `Result<T, IpcError>`.
+//!
+//! ADR-0032 R1 contract:
+//! - Every query carries `id` (frontend-generated, drives `lsp_cancel`) and
+//!   `seq` (the document sync the frontend has last sent). Queries wait up to
+//!   500ms for `seq` to be applied before hitting the server (`ContentModified`
+//!   on timeout), and can be cancelled via the manager's token table.
+//! - `did_change` carries incremental `contentChanges` + `seq`; the DocStore
+//!   applies them in seq order and mirrors the text (reorder-safe).
 
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::sync::Arc;
 
 use nuomi_core::lsp::{
+    docstore::ContentChange,
     types::{LspLanguageId, LspServerConfig, LspServerStatus},
-    ConfigSource, LspClient,
+    ConfigSource, LspClient, LspError, LspManager,
 };
 
 use crate::ipc_error::IpcError;
@@ -79,6 +90,25 @@ impl From<(LspLanguageId, LspServerStatus)> for LspServerStatusDto {
         Self {
             language: lang.as_str().to_string(),
             status: status.to_string(),
+        }
+    }
+}
+
+/// One incremental content change. `range = [startLine, startCharacter,
+/// endLine, endCharacter]` (0-based, UTF-16); `null` range = full-text
+/// replacement.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+pub struct LspContentChangeDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<[u32; 4]>,
+    pub text: String,
+}
+
+impl From<LspContentChangeDto> for ContentChange {
+    fn from(dto: LspContentChangeDto) -> Self {
+        ContentChange {
+            range: dto.range.map(|[sl, sc, el, ec]| (sl, sc, el, ec)),
+            text: dto.text,
         }
     }
 }
@@ -175,6 +205,34 @@ pub async fn impl_lsp_stop(state: &AppState, language: String) -> Result<(), Ipc
     Ok(())
 }
 
+/// Restart a language server: graceful stop, then lazy start + initialize
+/// (with DocStore replay for still-open documents).
+pub async fn impl_lsp_restart(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+) -> Result<(), IpcError> {
+    let lang = LspLanguageId::new(language);
+    state
+        .lsp_manager
+        .restart(&lang, &root_uri)
+        .await
+        .map_err(IpcError::from)
+}
+
+/// Tail of the LSP log ring buffer (stderr lines, oldest last).
+pub async fn impl_lsp_log_tail(state: &AppState, n: usize) -> Result<Vec<String>, IpcError> {
+    Ok(state.lsp_manager.log_tail(n).await)
+}
+
+// ---------- cancellation ----------
+
+/// Cancel an in-flight request by its frontend-issued id.
+pub async fn impl_lsp_cancel(state: &AppState, id: u64) -> Result<(), IpcError> {
+    state.lsp_manager.cancel_request(id).await;
+    Ok(())
+}
+
 // ---------- request-response commands (forward to LS) ----------
 
 async fn get_client(
@@ -190,6 +248,36 @@ async fn get_client(
         .map_err(IpcError::from)
 }
 
+/// Shared query path: wait for the frontend's document sync to be applied,
+/// then run the request under the cancellation token registered for `id`.
+/// Cancelling the token aborts the task; the server-side computation is
+/// abandoned (its late response is dropped by the client reader).
+async fn run_cancellable<F, T>(
+    state: &AppState,
+    id: u64,
+    uri: &str,
+    seq: u64,
+    make_fut: impl FnOnce(String) -> F,
+) -> Result<T, IpcError>
+where
+    F: Future<Output = Result<T, LspError>>,
+{
+    let normalized = LspManager::normalize_doc_uri(uri)?;
+    state
+        .lsp_manager
+        .wait_doc_applied(&normalized, seq)
+        .await
+        .map_err(IpcError::from)?;
+    let token = state.lsp_manager.register_cancel(id).await;
+    let result = tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(LspError::Cancelled),
+        r = make_fut(normalized.clone()) => r,
+    };
+    state.lsp_manager.unregister_cancel(id).await;
+    result.map_err(IpcError::from)
+}
+
 pub async fn impl_lsp_completion(
     state: &AppState,
     language: String,
@@ -197,12 +285,14 @@ pub async fn impl_lsp_completion(
     uri: String,
     line: u32,
     character: u32,
+    id: u64,
+    seq: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client
-        .completion(&uri, line, character)
-        .await
-        .map_err(IpcError::from)
+    run_cancellable(state, id, &uri, seq, |uri| async move {
+        client.completion(&uri, line, character).await
+    })
+    .await
 }
 
 pub async fn impl_lsp_hover(
@@ -212,12 +302,14 @@ pub async fn impl_lsp_hover(
     uri: String,
     line: u32,
     character: u32,
+    id: u64,
+    seq: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client
-        .hover(&uri, line, character)
-        .await
-        .map_err(IpcError::from)
+    run_cancellable(state, id, &uri, seq, |uri| async move {
+        client.hover(&uri, line, character).await
+    })
+    .await
 }
 
 pub async fn impl_lsp_definition(
@@ -227,12 +319,14 @@ pub async fn impl_lsp_definition(
     uri: String,
     line: u32,
     character: u32,
+    id: u64,
+    seq: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client
-        .definition(&uri, line, character)
-        .await
-        .map_err(IpcError::from)
+    run_cancellable(state, id, &uri, seq, |uri| async move {
+        client.definition(&uri, line, character).await
+    })
+    .await
 }
 
 pub async fn impl_lsp_references(
@@ -242,12 +336,14 @@ pub async fn impl_lsp_references(
     uri: String,
     line: u32,
     character: u32,
+    id: u64,
+    seq: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client
-        .references(&uri, line, character)
-        .await
-        .map_err(IpcError::from)
+    run_cancellable(state, id, &uri, seq, |uri| async move {
+        client.references(&uri, line, character).await
+    })
+    .await
 }
 
 pub async fn impl_lsp_signature_help(
@@ -257,12 +353,14 @@ pub async fn impl_lsp_signature_help(
     uri: String,
     line: u32,
     character: u32,
+    id: u64,
+    seq: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client
-        .signature_help(&uri, line, character)
-        .await
-        .map_err(IpcError::from)
+    run_cancellable(state, id, &uri, seq, |uri| async move {
+        client.signature_help(&uri, line, character).await
+    })
+    .await
 }
 
 pub async fn impl_lsp_formatting(
@@ -270,9 +368,14 @@ pub async fn impl_lsp_formatting(
     language: String,
     root_uri: String,
     uri: String,
+    id: u64,
+    seq: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client.formatting(&uri).await.map_err(IpcError::from)
+    run_cancellable(state, id, &uri, seq, |uri| async move {
+        client.formatting(&uri).await
+    })
+    .await
 }
 
 pub async fn impl_lsp_document_symbols(
@@ -280,9 +383,14 @@ pub async fn impl_lsp_document_symbols(
     language: String,
     root_uri: String,
     uri: String,
+    id: u64,
+    seq: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client.document_symbols(&uri).await.map_err(IpcError::from)
+    run_cancellable(state, id, &uri, seq, |uri| async move {
+        client.document_symbols(&uri).await
+    })
+    .await
 }
 
 pub async fn impl_lsp_prepare_rename(
@@ -292,12 +400,14 @@ pub async fn impl_lsp_prepare_rename(
     uri: String,
     line: u32,
     character: u32,
+    id: u64,
+    seq: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client
-        .prepare_rename(&uri, line, character)
-        .await
-        .map_err(IpcError::from)
+    run_cancellable(state, id, &uri, seq, |uri| async move {
+        client.prepare_rename(&uri, line, character).await
+    })
+    .await
 }
 
 pub async fn impl_lsp_rename(
@@ -308,12 +418,14 @@ pub async fn impl_lsp_rename(
     line: u32,
     character: u32,
     new_name: String,
+    id: u64,
+    seq: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client
-        .rename(&uri, line, character, &new_name)
-        .await
-        .map_err(IpcError::from)
+    run_cancellable(state, id, &uri, seq, |uri| async move {
+        client.rename(&uri, line, character, &new_name).await
+    })
+    .await
 }
 
 pub async fn impl_lsp_workspace_symbols(
@@ -321,9 +433,14 @@ pub async fn impl_lsp_workspace_symbols(
     language: String,
     root_uri: String,
     query: String,
+    id: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client.workspace_symbol(&query).await.map_err(IpcError::from)
+    // Workspace-level query: no document seq to wait for.
+    state.lsp_manager.register_cancel(id).await;
+    let result = client.workspace_symbol(&query).await;
+    state.lsp_manager.unregister_cancel(id).await;
+    result.map_err(IpcError::from)
 }
 
 pub async fn impl_lsp_type_definition(
@@ -333,12 +450,14 @@ pub async fn impl_lsp_type_definition(
     uri: String,
     line: u32,
     character: u32,
+    id: u64,
+    seq: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client
-        .type_definition(&uri, line, character)
-        .await
-        .map_err(IpcError::from)
+    run_cancellable(state, id, &uri, seq, |uri| async move {
+        client.type_definition(&uri, line, character).await
+    })
+    .await
 }
 
 pub async fn impl_lsp_implementation(
@@ -348,12 +467,14 @@ pub async fn impl_lsp_implementation(
     uri: String,
     line: u32,
     character: u32,
+    id: u64,
+    seq: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client
-        .implementation(&uri, line, character)
-        .await
-        .map_err(IpcError::from)
+    run_cancellable(state, id, &uri, seq, |uri| async move {
+        client.implementation(&uri, line, character).await
+    })
+    .await
 }
 
 pub async fn impl_lsp_code_action(
@@ -364,12 +485,14 @@ pub async fn impl_lsp_code_action(
     line: u32,
     character: u32,
     diagnostics: serde_json::Value,
+    id: u64,
+    seq: u64,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    client
-        .code_action(&uri, line, character, diagnostics)
-        .await
-        .map_err(IpcError::from)
+    run_cancellable(state, id, &uri, seq, |uri| async move {
+        client.code_action(&uri, line, character, diagnostics).await
+    })
+    .await
 }
 
 // ---------- notification commands (fire-and-forget to LS) ----------
@@ -380,11 +503,13 @@ pub async fn impl_lsp_did_open(
     root_uri: String,
     uri: String,
     language_id: String,
+    seq: u64,
     text: String,
 ) -> Result<(), IpcError> {
-    let client = get_client(state, &language, &root_uri).await?;
-    client
-        .did_open(&uri, &language_id, &text)
+    let lang = LspLanguageId::new(language);
+    state
+        .lsp_manager
+        .doc_open(&lang, &root_uri, &uri, seq, &language_id, &text)
         .await
         .map_err(IpcError::from)
 }
@@ -394,12 +519,14 @@ pub async fn impl_lsp_did_change(
     language: String,
     root_uri: String,
     uri: String,
-    version: i32,
-    text: String,
+    seq: u64,
+    changes: Vec<LspContentChangeDto>,
 ) -> Result<(), IpcError> {
-    let client = get_client(state, &language, &root_uri).await?;
-    client
-        .did_change(&uri, version, &text)
+    let lang = LspLanguageId::new(language);
+    let content_changes: Vec<ContentChange> = changes.into_iter().map(Into::into).collect();
+    state
+        .lsp_manager
+        .doc_change(&lang, &root_uri, &uri, seq, content_changes)
         .await
         .map_err(IpcError::from)
 }
@@ -410,8 +537,12 @@ pub async fn impl_lsp_did_close(
     root_uri: String,
     uri: String,
 ) -> Result<(), IpcError> {
-    let client = get_client(state, &language, &root_uri).await?;
-    client.did_close(&uri).await.map_err(IpcError::from)
+    let lang = LspLanguageId::new(language);
+    state
+        .lsp_manager
+        .doc_close(&lang, &root_uri, &uri)
+        .await
+        .map_err(IpcError::from)
 }
 
 pub async fn impl_lsp_did_save(
@@ -421,6 +552,10 @@ pub async fn impl_lsp_did_save(
     uri: String,
     text: String,
 ) -> Result<(), IpcError> {
-    let client = get_client(state, &language, &root_uri).await?;
-    client.did_save(&uri, &text).await.map_err(IpcError::from)
+    let lang = LspLanguageId::new(language);
+    state
+        .lsp_manager
+        .doc_save(&lang, &root_uri, &uri, &text)
+        .await
+        .map_err(IpcError::from)
 }

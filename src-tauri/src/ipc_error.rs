@@ -266,6 +266,8 @@ impl From<nuomi_core::lsp::LspError> for IpcError {
             E::Transport(_) => "lsp.transport",
             E::Protocol(_) => "lsp.protocol",
             E::Timeout(_) => "lsp.timeout",
+            E::Cancelled => "lsp.cancelled",
+            E::ContentModified(_) => "lsp.content_modified",
             E::ServerError { .. } => "lsp.server_error",
             E::NotAvailable(_) => "lsp.not_available",
             E::InitializeFailed(_) => "lsp.initialize_failed",

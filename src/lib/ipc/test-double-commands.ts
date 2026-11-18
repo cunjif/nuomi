@@ -2134,49 +2134,58 @@ export function testDoubleCommands(): CommandSet {
     async lspStop(_language: string) {
       return ok(null);
     },
-    async lspCompletion(_language: string, _rootUri: string, _uri: string, _line: number, _character: number) {
+    async lspRestart(_language: string, _rootUri: string) {
       return ok(null);
     },
-    async lspHover(_language: string, _rootUri: string, _uri: string, _line: number, _character: number) {
+    async lspLogTail(_n: number) {
+      return ok([] as string[]);
+    },
+    async lspCancel(_id: number) {
       return ok(null);
     },
-    async lspDefinition(_language: string, _rootUri: string, _uri: string, _line: number, _character: number) {
+    async lspCompletion(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
       return ok(null);
     },
-    async lspReferences(_language: string, _rootUri: string, _uri: string, _line: number, _character: number) {
+    async lspHover(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
       return ok(null);
     },
-    async lspSignatureHelp(_language: string, _rootUri: string, _uri: string, _line: number, _character: number) {
+    async lspDefinition(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
       return ok(null);
     },
-    async lspFormatting(_language: string, _rootUri: string, _uri: string) {
+    async lspReferences(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
       return ok(null);
     },
-    async lspDocumentSymbols(_language: string, _rootUri: string, _uri: string) {
+    async lspSignatureHelp(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
       return ok(null);
     },
-    async lspPrepareRename(_language: string, _rootUri: string, _uri: string, _line: number, _character: number) {
+    async lspFormatting(_language: string, _rootUri: string, _uri: string, _id: number, _seq: number) {
       return ok(null);
     },
-    async lspRename(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _newName: string) {
+    async lspDocumentSymbols(_language: string, _rootUri: string, _uri: string, _id: number, _seq: number) {
       return ok(null);
     },
-    async lspWorkspaceSymbols(_language: string, _rootUri: string, _query: string) {
+    async lspPrepareRename(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
+      return ok(null);
+    },
+    async lspRename(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _newName: string, _id: number, _seq: number) {
+      return ok(null);
+    },
+    async lspWorkspaceSymbols(_language: string, _rootUri: string, _query: string, _id: number) {
       return ok([]);
     },
-    async lspTypeDefinition(_language: string, _rootUri: string, _uri: string, _line: number, _character: number) {
+    async lspTypeDefinition(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
       return ok(null);
     },
-    async lspImplementation(_language: string, _rootUri: string, _uri: string, _line: number, _character: number) {
+    async lspImplementation(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
       return ok(null);
     },
-    async lspCodeAction(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _diagnostics: unknown) {
+    async lspCodeAction(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _diagnostics: unknown, _id: number, _seq: number) {
       return ok([]);
     },
-    async lspDidOpen(_language: string, _rootUri: string, _uri: string, _languageId: string, _text: string) {
+    async lspDidOpen(_language: string, _rootUri: string, _uri: string, _languageId: string, _seq: number, _text: string) {
       return ok(null);
     },
-    async lspDidChange(_language: string, _rootUri: string, _uri: string, _version: number, _text: string) {
+    async lspDidChange(_language: string, _rootUri: string, _uri: string, _seq: number, _changes: { range?: [number, number, number, number] | null; text: string }[]) {
       return ok(null);
     },
     async lspDidClose(_language: string, _rootUri: string, _uri: string) {

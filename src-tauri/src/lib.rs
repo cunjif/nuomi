@@ -9,11 +9,16 @@
 pub mod commands;
 mod events;
 mod ipc_error;
+// LSP IPC shells keep flat per-field command parameters (Tauri contract form,
+// ADR-0032 R1 adds id/seq to every query); the parameter-count lint is waived
+// module-wide and collapses back when R2 DTO-ifies these signatures.
+#[allow(clippy::too_many_arguments)]
 pub mod lsp_commands;
 pub mod notifier;
 pub mod schedule_dispatcher;
 pub mod shell_resilience;
 pub mod state;
+#[allow(clippy::too_many_arguments)]
 mod tauri_cmds;
 
 pub use ipc_error::{codes, IpcError};
@@ -265,6 +270,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         tauri_cmds::lsp_config_source,
         tauri_cmds::lsp_start,
         tauri_cmds::lsp_stop,
+        tauri_cmds::lsp_restart,
+        tauri_cmds::lsp_log_tail,
+        tauri_cmds::lsp_cancel,
         tauri_cmds::lsp_completion,
         tauri_cmds::lsp_hover,
         tauri_cmds::lsp_definition,
@@ -613,7 +621,7 @@ pub fn run() {
         eprintln!("bindings export failed: {e}");
     }
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // OS folder picker for the 切换工作区 dialog (WorkspaceDialog.tsx).
         .plugin(tauri_plugin_dialog::init())
         // System-browser opening for source links (chat_rich_bind spec 5.2.3).
@@ -690,7 +698,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .map_err(|err| {
             // A window that disappears along with the process is usually this
             // path: the event loop surfaced a fatal error (most often the
@@ -708,5 +716,15 @@ pub fn run() {
             }
             err
         })
-        .expect("error while running nuomi shell");
+        .expect("error while building nuomi shell");
+
+    // LSP graceful shutdown (ADR-0032 R1): on app exit send shutdown/exit to
+    // every running server (each bounded by 2s) instead of leaking children.
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let state = app_handle.state::<AppState>();
+            let manager = Arc::clone(&state.lsp_manager);
+            tauri::async_runtime::block_on(manager.stop_all());
+        }
+    });
 }
