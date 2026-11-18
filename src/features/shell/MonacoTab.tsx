@@ -16,8 +16,8 @@ import {
 } from "../../lib/editor-ext";
 import type { DocumentSymbol, EditorWysiwygApi } from "../../lib/editor-ext";
 import { WysiwygMarkdownEditor } from "../../lib/editor-ext/builtin/wysiwyg-markdown";
-import { extractSymbols } from "../../lib/editor-ext/builtin/outline-symbols";
-import { notifyDocSaved } from "../../lib/editor-ext/builtin/lsp-bridge";
+import { extractSymbols, lspDocSymbolsToOutline } from "../../lib/editor-ext/builtin/outline-symbols";
+import { LSP_LANGUAGES, lspBlocked, nextReqId, seqOfDoc, notifyDocSaved } from "../../lib/editor-ext/builtin/lsp-bridge";
 import { ipc } from "../../lib/ipc/client";
 import { monoFontStack } from "../../lib/theme/monoFont";
 import { useTheme } from "../../lib/store/useTheme";
@@ -156,7 +156,7 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
   // Plugin symbol providers fill their cache asynchronously (ADR 0010); the
   // version bump on cache fill re-runs this memo so the outline populates.
   const extVersion = useEditorExtVersion();
-  const symbols = useMemo<DocumentSymbol[]>(() => {
+  const regexSymbols = useMemo<DocumentSymbol[]>(() => {
     if (fileQuery.isLoading || fileQuery.isError) return [];
     const providers = getOutlineProviders().filter(
       (p) => p.languages.includes("*") || p.languages.includes(language),
@@ -168,6 +168,40 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
     // imported extractor so the outline panel still populates.
     return extractSymbols(language, value);
   }, [fileQuery.isLoading, fileQuery.isError, language, path, value, extVersion]);
+
+  // LSP outline (ADR-0032 R3): exact documentSymbol tree, debounced 300ms,
+  // refreshed while typing (seq-waited server-side, so results match text).
+  // Regex outline keeps showing until the LSP tree lands — never blank.
+  const [debouncedOutlineValue, setDebouncedOutlineValue] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedOutlineValue(value), 300);
+    return () => clearTimeout(t);
+  }, [value]);
+  const useLspOutline = LSP_LANGUAGES.includes(language) && !lspBlocked(language);
+  const lspOutlineQuery = useQuery({
+    queryKey: ["lsp-outline", language, path, debouncedOutlineValue],
+    queryFn: async (): Promise<DocumentSymbol[] | null> => {
+      const model = editorRef.current?.getModel();
+      if (model == null) return null;
+      const ws = await ipc.getWorkspace();
+      const root = ws.root ?? "";
+      if (root === "") return null;
+      const docUri = model.uri.toString();
+      const nav = await ipc.lspDocumentSymbols(language, `file:///${root.replaceAll("\\", "/")}`, docUri, {
+        id: nextReqId(),
+        seq: seqOfDoc(docUri),
+      });
+      return lspDocSymbolsToOutline(nav.items);
+    },
+    enabled: useLspOutline,
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  });
+  const symbols: DocumentSymbol[] =
+    useLspOutline && lspOutlineQuery.data !== undefined && lspOutlineQuery.data !== null && lspOutlineQuery.data.length > 0
+      ? lspOutlineQuery.data
+      : regexSymbols;
 
   const saveMut = useMutation({
     mutationFn: () => ipc.writeFile(effectivePath, value, effectiveWsId),
