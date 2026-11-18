@@ -7,19 +7,25 @@
 //! Architecture:
 //! - `transport`: stdio read/write + LSP message framing (Content-Length headers)
 //! - `types`: configuration types (LspServerConfig, LspLanguageId)
-//! - `client`: LspClient — JSON-RPC 2.0 over stdio, request/response/notification
+//! - `client`: LspClient — JSON-RPC 2.0 over stdio, request/response/notification,
+//!   server→client request handling and cancellation (ADR-0032 R1)
 //! - `manager`: LspManager — multi-language LS registry + process lifecycle
+//! - `docstore`: seq-ordered document mirror + reorder buffer (ADR-0032 R1)
+//! - `uri`: the single URI <-> path conversion entry point (ADR-0032 R1)
 //! - `defaults`: per-language default LS command mapping
 //! - `detector`: PATH + SDK auto-detection (ADR-0028)
 
 pub mod client;
 pub mod defaults;
 pub mod detector;
+pub mod docstore;
 pub mod manager;
 pub mod transport;
 pub mod types;
+pub mod uri;
 
 pub use client::LspClient;
+pub use docstore::DocStore;
 pub use manager::{ConfigSource, LspManager};
 pub use types::{LspLanguageId, LspServerConfig, LspServerStatus};
 
@@ -48,6 +54,12 @@ pub enum LspError {
 
     #[error("language server request timed out after {0:?}")]
     Timeout(std::time::Duration),
+
+    #[error("request cancelled")]
+    Cancelled,
+
+    #[error("document modified while request was in flight (seq mismatch)")]
+    ContentModified(String),
 
     #[error("language server returned error: code={code} message={message}")]
     ServerError { code: i32, message: String },

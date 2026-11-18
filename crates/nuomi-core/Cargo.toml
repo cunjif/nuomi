@@ -38,6 +38,10 @@ regex = "1"
 pdf-extract.workspace = true
 # Strip \\?\ verbatim prefix from canonicalized Windows paths (K-display fix).
 dunce.workspace = true
+# URI <-> path conversion for LSP (ADR-0032): single normalize entry point.
+url = "2"
+# Rope text mirror for the LSP DocStore seq-ordered sync (ADR-0032 R1).
+ropey = "1"
 lsp-types.workspace = true
 
 [dev-dependencies]

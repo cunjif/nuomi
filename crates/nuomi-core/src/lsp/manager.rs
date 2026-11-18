@@ -5,22 +5,35 @@
 //! handles discovery (user config → persisted autodetect → live detect →
 //! default), health checks, and graceful shutdown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde::Serialize;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use super::client::LspClient;
 use super::defaults;
 use super::detector;
+use super::docstore::{self, ContentChange, DocStore};
 use super::types::{LspLanguageId, LspServerConfig, LspServerStatus};
 use super::LspError;
 
 /// Maximum number of concurrent LS processes.
 const MAX_CONCURRENT_LS: usize = 8;
+
+/// Consecutive spawn failures before the backoff gate refuses new attempts.
+const MAX_SPAWN_FAILURES: u32 = 5;
+
+/// LSP stderr/log ring buffer capacity (lines).
+const LOG_BUFFER_CAPACITY: usize = 500;
+
+/// Budget a query waits for the frontend's document sync to catch up
+/// (ADR-0032 R1 §3.2; exceeded → ContentModified).
+const APPLIED_SEQ_WAIT_BUDGET: Duration = Duration::from_millis(500);
 
 /// app_settings key prefix for user-edited configs.
 const KEY_USER_CONFIG: &str = "lsp_config.";
@@ -41,6 +54,19 @@ pub enum ConfigSource {
     None,
 }
 
+/// Exponential backoff state for repeated spawn failures.
+#[derive(Debug)]
+struct BackoffState {
+    failures: u32,
+    next_retry: Instant,
+}
+
+fn backoff_delay(failures: u32) -> Duration {
+    let exp = failures.saturating_sub(1).min(5);
+    let secs: u64 = 1 << exp;
+    Duration::from_secs(secs).min(Duration::from_secs(30))
+}
+
 /// Entry in the manager's registry.
 struct RegistryEntry {
     client: Option<Arc<LspClient>>,
@@ -55,6 +81,14 @@ pub struct LspManager {
     user_configs: Mutex<HashMap<LspLanguageId, LspServerConfig>>,
     /// Auto-detected configs persisted across restarts.
     autodetected_configs: Mutex<HashMap<LspLanguageId, LspServerConfig>>,
+    /// Seq-ordered document mirror shared by every server (ADR-0032 R1).
+    docs: Arc<Mutex<DocStore>>,
+    /// Frontend-visible log ring buffer (stderr lines, `[lang]` prefixed).
+    log_buffer: Arc<Mutex<VecDeque<String>>>,
+    /// In-flight request cancellation tokens, keyed by frontend request id.
+    cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    /// Spawn failure backoff per language.
+    backoff: Mutex<HashMap<LspLanguageId, BackoffState>>,
     /// Database path for config persistence. `None` = in-memory only (tests).
     db_path: Option<PathBuf>,
 }
@@ -65,6 +99,10 @@ impl LspManager {
             registry: Mutex::new(HashMap::new()),
             user_configs: Mutex::new(HashMap::new()),
             autodetected_configs: Mutex::new(HashMap::new()),
+            docs: Arc::new(Mutex::new(DocStore::new())),
+            log_buffer: Arc::new(Mutex::new(VecDeque::new())),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            backoff: Mutex::new(HashMap::new()),
             db_path: None,
         }
     }
@@ -73,16 +111,20 @@ impl LspManager {
     /// Loads previously saved user and auto-detected configs from `app_settings`.
     pub fn with_db(db_path: PathBuf) -> Self {
         let mut user_configs = HashMap::new();
-        let mut autodetected_configs = HashMap::new();
+        let mut autodetected = HashMap::new();
         if let Ok(conn) = Connection::open(&db_path) {
             let _ = crate::store::migrations::run(&conn);
             load_configs(&conn, KEY_USER_CONFIG, &mut user_configs);
-            load_configs(&conn, KEY_AUTODETECT, &mut autodetected_configs);
+            load_configs(&conn, KEY_AUTODETECT, &mut autodetected);
         }
         Self {
             registry: Mutex::new(HashMap::new()),
             user_configs: Mutex::new(user_configs),
-            autodetected_configs: Mutex::new(autodetected_configs),
+            autodetected_configs: Mutex::new(autodetected),
+            docs: Arc::new(Mutex::new(DocStore::new())),
+            log_buffer: Arc::new(Mutex::new(VecDeque::new())),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+            backoff: Mutex::new(HashMap::new()),
             db_path: Some(db_path),
         }
     }
@@ -258,6 +300,23 @@ impl LspManager {
             )));
         }
 
+        // Exponential backoff gate: after repeated spawn failures, refuse
+        // attempts until the next retry time (ADR-0032 R1 crash recovery).
+        {
+            let backoff = self.backoff.lock().await;
+            if let Some(state) = backoff.get(language) {
+                if state.failures >= MAX_SPAWN_FAILURES && Instant::now() < state.next_retry {
+                    return Err(LspError::ProcessSpawn(format!(
+                        "{language}: repeated spawn failures, cooldown {:.0}s",
+                        state
+                            .next_retry
+                            .duration_since(Instant::now())
+                            .as_secs_f64()
+                    )));
+                }
+            }
+        }
+
         let mut registry = self.registry.lock().await;
 
         if let Some(entry) = registry.get_mut(language) {
@@ -298,9 +357,17 @@ impl LspManager {
                 let client = Arc::new(client);
                 entry.client = Some(Arc::clone(&client));
                 entry.status = LspServerStatus::Ready;
+                self.backoff.lock().await.remove(language);
                 Ok(client)
             }
             Err(e) => {
+                let mut backoff = self.backoff.lock().await;
+                let state = backoff.entry(language.clone()).or_insert(BackoffState {
+                    failures: 0,
+                    next_retry: Instant::now(),
+                });
+                state.failures += 1;
+                state.next_retry = Instant::now() + backoff_delay(state.failures);
                 entry.status = LspServerStatus::Failed(e.to_string());
                 Err(e)
             }
@@ -308,6 +375,9 @@ impl LspManager {
     }
 
     /// Ensure a Language Server is started and initialized for the given language.
+    /// After a successful (re)initialize handshake, every document still open in
+    /// the DocStore is replayed as a fresh `didOpen` so a crash-restarted server
+    /// sees consistent state (frontend never notices).
     pub async fn ensure_started(
         &self,
         language: &LspLanguageId,
@@ -320,18 +390,33 @@ impl LspManager {
                 .initialize(root_uri)
                 .await
                 .map_err(|e| LspError::InitializeFailed(e.to_string()))?;
+            self.replay_open_docs(&client).await;
         }
 
         Ok(client)
     }
 
-    /// Stop a Language Server for the given language.
+    /// Re-send `didOpen` for every open document (crash recovery).
+    async fn replay_open_docs(&self, client: &LspClient) {
+        let docs = self.docs.lock().await.open_docs();
+        let count = docs.len();
+        for (uri, seq, language_id, text) in &docs {
+            if let Err(e) = client.did_open(uri, language_id, *seq as i64, text).await {
+                tracing::warn!("LSP replay didOpen failed for {uri}: {e}");
+            }
+        }
+        if count > 0 {
+            tracing::info!(target: "nuomi::lsp", "replayed {count} open document(s) after (re)start");
+        }
+    }
+
+    /// Stop a Language Server for the given language (bounded by 2s).
     pub async fn stop(&self, language: &LspLanguageId) -> Result<(), LspError> {
         let mut registry = self.registry.lock().await;
         if let Some(entry) = registry.get_mut(language) {
             if let Some(client) = entry.client.take() {
                 if let Some(client) = Arc::into_inner(client) {
-                    client.shutdown().await?;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), client.shutdown()).await;
                 }
             }
             entry.status = LspServerStatus::NotStarted;
@@ -339,13 +424,14 @@ impl LspManager {
         Ok(())
     }
 
-    /// Stop all running Language Servers.
+    /// Stop all running Language Servers. Each shutdown is bounded by 2s so
+    /// app exit never waits out a hung server.
     pub async fn stop_all(&self) {
         let mut registry = self.registry.lock().await;
         for (_, entry) in registry.iter_mut() {
             if let Some(client) = entry.client.take() {
                 if let Some(client) = Arc::into_inner(client) {
-                    let _ = client.shutdown().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), client.shutdown()).await;
                 }
             }
             entry.status = LspServerStatus::NotStarted;
@@ -421,6 +507,7 @@ impl LspManager {
 
     /// Drain all pending server notifications from every running client.
     /// Called by the shell's diagnostic forwarder task (ADR-0027 L5).
+    /// Stderr lines are drained into the log ring buffer as a side effect.
     pub async fn drain_notifications(
         &self,
     ) -> Vec<(LspLanguageId, super::client::ServerNotification)> {
@@ -431,9 +518,142 @@ impl LspManager {
                 while let Some(notif) = client.try_recv_notification().await {
                     result.push((lang.clone(), notif));
                 }
+                let mut stderr_lines = Vec::new();
+                while let Some(line) = client.try_recv_stderr().await {
+                    stderr_lines.push(format!("[{lang}] {line}"));
+                }
+                if !stderr_lines.is_empty() {
+                    let mut buf = self.log_buffer.lock().await;
+                    for line in stderr_lines {
+                        if buf.len() >= LOG_BUFFER_CAPACITY {
+                            buf.pop_front();
+                        }
+                        buf.push_back(line);
+                    }
+                }
             }
         }
         result
+    }
+
+    /// Normalize a URI through the single conversion entry point.
+    pub fn normalize_doc_uri(uri: &str) -> Result<String, LspError> {
+        super::uri::normalize_uri(uri)
+    }
+
+    // ---------- document sync (ADR-0032 R1) ----------
+
+    /// Record an opened document and forward `didOpen` (seq becomes version).
+    pub async fn doc_open(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        uri: &str,
+        seq: u64,
+        language_id: &str,
+        text: &str,
+    ) -> Result<(), LspError> {
+        let normalized = super::uri::normalize_uri(uri)?;
+        let client = self.ensure_started(language, root_uri).await?;
+        self.docs
+            .lock()
+            .await
+            .did_open(&normalized, seq, language_id, text);
+        client
+            .did_open(&normalized, language_id, seq as i64, text)
+            .await
+    }
+
+    /// Apply an incremental change batch in seq order, mirroring the rope and
+    /// forwarding every newly applicable batch to the server (in seq order).
+    pub async fn doc_change(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        uri: &str,
+        seq: u64,
+        changes: Vec<ContentChange>,
+    ) -> Result<(), LspError> {
+        let normalized = super::uri::normalize_uri(uri)?;
+        let client = self.ensure_started(language, root_uri).await?;
+        let batches = self.docs.lock().await.did_change(&normalized, seq, changes);
+        for batch in batches {
+            client
+                .did_change_incremental(&normalized, batch.seq as i64, &batch.changes)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Remove an open document and forward `didClose`.
+    pub async fn doc_close(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        uri: &str,
+    ) -> Result<(), LspError> {
+        let normalized = super::uri::normalize_uri(uri)?;
+        let client = self.ensure_started(language, root_uri).await?;
+        self.docs.lock().await.did_close(&normalized);
+        client.did_close(&normalized).await
+    }
+
+    /// Forward `didSave` (text comes from the frontend's saved buffer).
+    pub async fn doc_save(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        uri: &str,
+        text: &str,
+    ) -> Result<(), LspError> {
+        let normalized = super::uri::normalize_uri(uri)?;
+        let client = self.ensure_started(language, root_uri).await?;
+        client.did_save(&normalized, text).await
+    }
+
+    /// Wait until the document has applied `seq` (500ms budget), so queries
+    /// that raced ahead of their document sync never answer from stale text.
+    pub async fn wait_doc_applied(&self, uri: &str, seq: u64) -> Result<(), LspError> {
+        let normalized = super::uri::normalize_uri(uri)?;
+        docstore::wait_applied(&self.docs, &normalized, seq, APPLIED_SEQ_WAIT_BUDGET).await
+    }
+
+    // ---------- cancellation (ADR-0032 R1) ----------
+
+    /// Register a cancellation token under the frontend request id.
+    pub async fn register_cancel(&self, id: u64) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.cancels.lock().await.insert(id, token.clone());
+        token
+    }
+
+    /// Unregister after the request completes (success, error or cancel).
+    pub async fn unregister_cancel(&self, id: u64) {
+        self.cancels.lock().await.remove(&id);
+    }
+
+    /// Cancel an in-flight request: fires the token (the shell-side select
+    /// aborts) — the shell then informs the client if needed.
+    pub async fn cancel_request(&self, id: u64) {
+        if let Some(token) = self.cancels.lock().await.get(&id).cloned() {
+            token.cancel();
+        }
+    }
+
+    // ---------- ops ----------
+
+    /// Restart the server for a language (stop, then lazily start+initialize).
+    pub async fn restart(&self, language: &LspLanguageId, root_uri: &str) -> Result<(), LspError> {
+        self.stop(language).await?;
+        self.ensure_started(language, root_uri).await?;
+        Ok(())
+    }
+
+    /// Tail of the LSP log ring buffer (stderr lines, oldest last).
+    pub async fn log_tail(&self, n: usize) -> Vec<String> {
+        let buf = self.log_buffer.lock().await;
+        let start = buf.len().saturating_sub(n);
+        buf.iter().skip(start).cloned().collect()
     }
 }
 
@@ -725,5 +945,52 @@ mod tests {
         assert!(value.is_none());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn spawn_backoff_gates_after_repeated_failures() {
+        let mgr = LspManager::new();
+        mgr.set_user_config(
+            LspServerConfig::new("python", "definitely-not-a-real-lsp-binary-xyz")
+                .with_args(vec!["--stdio".into()]),
+        )
+        .await;
+
+        // Five consecutive spawn failures (fast: the binary does not exist).
+        for attempt in 0..5 {
+            let result = mgr.start(&LspLanguageId::new("python")).await;
+            assert!(result.is_err(), "attempt {attempt} should fail to spawn");
+        }
+
+        // The 6th attempt is refused by the cooldown gate, not another spawn.
+        let err = mgr
+            .start(&LspLanguageId::new("python"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cooldown"),
+            "expected cooldown gate, got: {err}"
+        );
+
+        // A successful stop clears the entry status but not the backoff; an
+        // explicit config change is the way out (already covered by the gate
+        // reading from a fresh BackoffState on success).
+        let statuses = mgr.all_statuses().await;
+        assert!(statuses
+            .iter()
+            .any(|(l, s)| l.as_str() == "python" && s.is_failed()));
+    }
+
+    #[tokio::test]
+    async fn cancel_table_registers_and_unregisters() {
+        let mgr = LspManager::new();
+        let token = mgr.register_cancel(42).await;
+        assert!(!token.is_cancelled());
+        mgr.cancel_request(42).await;
+        assert!(token.is_cancelled());
+        mgr.unregister_cancel(42).await;
+        // Cancelling an unknown id is a no-op.
+        mgr.cancel_request(999).await;
     }
 }

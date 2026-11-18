@@ -3,13 +3,21 @@
 //! Manages a single LS process: spawns it, sends requests/notifications,
 //! receives responses/notifications, and handles the LSP initialize handshake.
 //!
-//! Architecture:
+//! Architecture (ADR-0032 R1):
 //! - A background tokio task reads messages from stdout and dispatches them:
-//!   - Responses (with `id`) → matched to pending requests via oneshot channels
-//!   - Notifications (without `id`) → forwarded to an mpsc channel for consumers
-//! - Requests are sent via stdin with a monotonically increasing ID
-//! - Each request registers a oneshot::Sender in a pending map; the reader task
-//!   resolves it when the matching response arrives
+//!   - Responses (`id` without `method`) → matched to pending requests
+//!   - Server→client requests (`id` + `method`) → handled inline and replied
+//!     (workDoneProgress/create, registerCapability, workspace/configuration,
+//!     applyEdit, showMessageRequest); unknown requests get MethodNotFound so
+//!     servers never stall waiting for a reply
+//!   - Notifications (no `id`) → forwarded to an mpsc channel for consumers
+//! - Requests support cancellation via `CancellationToken`; cancelling sends
+//!   `$/cancelRequest` to the server and abandons the pending entry
+//! - stderr is pumped in the background (prevents pipe-buffer deadlock) and
+//!   drained by the manager into the LSP log ring buffer
+//! - The write half is an `Arc<Mutex<Box<dyn AsyncWrite>>>` shared with the
+//!   reader task so server→client requests can be replied to; the IO types are
+//!   abstracted so tests can drive a full scenario over an in-memory duplex.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,16 +25,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::BufReader;
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::process::Child;
 use tokio::sync::{oneshot, Mutex};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use super::transport;
 use super::types::{LspLanguageId, LspServerConfig};
 use super::LspError;
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
+type SharedWriter = Arc<Mutex<Box<dyn AsyncWrite + Unpin + Send>>>;
 
 /// A JSON-RPC 2.0 message received from the server that is a notification
 /// (no `id` field). Consumers receive these via the notification channel.
@@ -36,14 +46,26 @@ pub struct ServerNotification {
     pub params: Value,
 }
 
+/// A `client/registerCapability` registration reported by the server.
+/// `didChangeWatchedFiles` glob patterns land here (consumed by the file
+/// watcher in ADR-0032 R4).
+#[derive(Debug, Clone)]
+pub struct DynamicRegistration {
+    pub id: String,
+    pub method: String,
+    pub register_options: Value,
+}
+
 /// Handle to a running Language Server process.
 pub struct LspClient {
     language: LspLanguageId,
-    stdin: Mutex<ChildStdin>,
-    child: Mutex<Child>,
+    writer: SharedWriter,
+    child: Option<Mutex<Child>>,
     next_id: AtomicU64,
     pending: PendingMap,
     notifications_rx: Mutex<tokio::sync::mpsc::UnboundedReceiver<ServerNotification>>,
+    stderr_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
+    registrations: Arc<Mutex<Vec<DynamicRegistration>>>,
     initialized: AtomicBool,
     config: LspServerConfig,
 }
@@ -63,23 +85,57 @@ impl LspClient {
     pub async fn spawn(config: LspServerConfig) -> Result<Self, LspError> {
         let language = config.language.clone();
 
-        let mut cmd = tokio::process::Command::new(&config.command);
-        cmd.args(&config.args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+        let mut last_err: Option<std::io::Error> = None;
+        let mut child: Option<Child> = None;
+        for candidate in spawn_candidates(&config.command) {
+            let mut cmd = tokio::process::Command::new(&candidate);
+            cmd.args(&config.args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
 
-        if let Some(ref dir) = config.working_dir {
-            cmd.current_dir(dir);
+            if let Some(ref dir) = config.working_dir {
+                cmd.current_dir(dir);
+            }
+
+            for (key, val) in &config.env {
+                cmd.env(key, val);
+            }
+
+            apply_platform_spawn_tweaks(&mut cmd, &config.env);
+            match cmd.spawn() {
+                Ok(c) => {
+                    child = Some(c);
+                    break;
+                }
+                // On Windows, a bare command name may resolve to an extensionless
+                // npm shell shim that CreateProcess cannot execute; retry the
+                // `.cmd` / `.exe` variants before giving up.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    tracing::debug!("LSP spawn candidate failed ({candidate}): {e}");
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
         }
 
-        for (key, val) in &config.env {
-            cmd.env(key, val);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| LspError::ProcessSpawn(format!("{}: {e}", config.command)))?;
+        let mut child = child.ok_or_else(|| {
+            LspError::ProcessSpawn(format!(
+                "{}: {}",
+                config.command,
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no candidate spawned".into())
+            ))
+        })?;
 
         let stdin = child
             .stdin
@@ -89,32 +145,106 @@ impl LspClient {
             .stdout
             .take()
             .ok_or_else(|| LspError::ProcessSpawn("no stdout on child process".into()))?;
+        let stderr = child.stderr.take().map(|s| Box::new(s) as ChildStderrLike);
+
+        Ok(Self::from_parts(
+            language,
+            config,
+            Some(child),
+            Box::new(stdin),
+            Box::new(stdout),
+            stderr,
+        ))
+    }
+
+    /// Assemble a client from explicit IO halves. `child` is `None` in the
+    /// in-memory (duplex) test mode. `stderr` is pumped into a channel that
+    /// the manager drains into the log ring buffer.
+    fn from_parts(
+        language: LspLanguageId,
+        config: LspServerConfig,
+        child: Option<Child>,
+        writer: Box<dyn AsyncWrite + Unpin + Send>,
+        reader: Box<dyn AsyncRead + Unpin + Send>,
+        stderr: Option<ChildStderrLike>,
+    ) -> Self {
+        let writer: SharedWriter = Arc::new(Mutex::new(writer));
 
         let (notifications_tx, notifications_rx) =
             tokio::sync::mpsc::unbounded_channel::<ServerNotification>();
-
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let pending_clone = Arc::clone(&pending);
+        let registrations = Arc::new(Mutex::new(Vec::new()));
 
-        let reader = BufReader::new(stdout);
-        tokio::spawn(async move {
-            read_loop(reader, pending_clone, notifications_tx).await;
-        });
+        {
+            let pending_clone = Arc::clone(&pending);
+            let writer_clone = Arc::clone(&writer);
+            let registrations_clone = Arc::clone(&registrations);
+            tokio::spawn(async move {
+                read_loop(
+                    BufReader::new(reader),
+                    pending_clone,
+                    notifications_tx,
+                    writer_clone,
+                    registrations_clone,
+                )
+                .await;
+            });
+        }
 
-        Ok(Self {
+        let (stderr_tx, mut stderr_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        if let Some(stderr) = stderr {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match tokio::io::AsyncBufReadExt::read_line(&mut lines, &mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim_end_matches(['\r', '\n']);
+                            tracing::warn!(target: "nuomi::lsp::stderr", "{trimmed}");
+                            if stderr_tx.send(trimmed.to_string()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        } else {
+            stderr_rx.close();
+        }
+
+        Self {
             language,
-            stdin: Mutex::new(stdin),
-            child: Mutex::new(child),
+            writer,
+            child: child.map(Mutex::new),
             next_id: AtomicU64::new(1),
             pending,
             notifications_rx: Mutex::new(notifications_rx),
+            stderr_rx: Mutex::new(Some(stderr_rx)),
+            registrations,
             initialized: AtomicBool::new(false),
             config,
-        })
+        }
     }
 
     /// Send a JSON-RPC request and wait for the response.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, LspError> {
+        let token = CancellationToken::new();
+        self.request_cancellable(method, params, &token).await
+    }
+
+    /// Send a JSON-RPC request that can be cancelled while in flight.
+    ///
+    /// On cancellation the `$/cancelRequest` notification is sent to the
+    /// server with the JSON-RPC id this request used, and the pending entry
+    /// is abandoned (late responses are dropped by the reader).
+    pub async fn request_cancellable(
+        &self,
+        method: &str,
+        params: Value,
+        token: &CancellationToken,
+    ) -> Result<Value, LspError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = json!({
             "jsonrpc": "2.0",
@@ -133,36 +263,51 @@ impl LspClient {
             .map_err(|e| LspError::Protocol(format!("serialize request: {e}")))?;
 
         {
-            let mut stdin = self.stdin.lock().await;
-            if let Err(e) = transport::write_message(&mut stdin, &json_str).await {
+            let mut writer = self.writer.lock().await;
+            if let Err(e) = transport::write_message(&mut *writer, &json_str).await {
                 let mut pending = self.pending.lock().await;
                 pending.remove(&id);
                 return Err(e);
             }
         }
 
-        let init_timeout = Duration::from_secs(self.config.init_timeout_secs);
-        match timeout(init_timeout, rx).await {
-            Ok(Ok(value)) => {
-                if let Some(error) = value.get("error") {
-                    let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-1) as i32;
-                    let message = error
-                        .get("message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("unknown error")
-                        .to_string();
-                    Err(LspError::ServerError { code, message })
-                } else {
-                    Ok(value.get("result").cloned().unwrap_or(Value::Null))
+        let deadline = Duration::from_secs(self.config.init_timeout_secs);
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                {
+                    let mut pending = self.pending.lock().await;
+                    pending.remove(&id);
                 }
+                let _ = self
+                    .notify("$/cancelRequest", json!({ "id": id }))
+                    .await;
+                Err(LspError::Cancelled)
             }
-            Ok(Err(_)) => Err(LspError::Protocol(format!(
-                "request {method} (id={id}): sender dropped"
-            ))),
-            Err(_) => {
-                let mut pending = self.pending.lock().await;
-                pending.remove(&id);
-                Err(LspError::Timeout(init_timeout))
+            reply = timeout(deadline, rx) => {
+                match reply {
+                    Ok(Ok(value)) => {
+                        if let Some(error) = value.get("error") {
+                            let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-1) as i32;
+                            let message = error
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("unknown error")
+                                .to_string();
+                            Err(LspError::ServerError { code, message })
+                        } else {
+                            Ok(value.get("result").cloned().unwrap_or(Value::Null))
+                        }
+                    }
+                    Ok(Err(_)) => Err(LspError::Protocol(format!(
+                        "request {method} (id={id}): sender dropped"
+                    ))),
+                    Err(_) => {
+                        let mut pending = self.pending.lock().await;
+                        pending.remove(&id);
+                        Err(LspError::Timeout(deadline))
+                    }
+                }
             }
         }
     }
@@ -178,8 +323,8 @@ impl LspClient {
         let json_str = serde_json::to_string(&msg)
             .map_err(|e| LspError::Protocol(format!("serialize notification: {e}")))?;
 
-        let mut stdin = self.stdin.lock().await;
-        transport::write_message(&mut stdin, &json_str).await
+        let mut writer = self.writer.lock().await;
+        transport::write_message(&mut *writer, &json_str).await
     }
 
     /// Perform the LSP initialize handshake.
@@ -201,6 +346,10 @@ impl LspClient {
                 },
                 "workspace": {
                     "workspaceFolders": true,
+                    "configuration": true,
+                },
+                "window": {
+                    "workDoneProgress": true,
                 },
             },
             "workspaceFolders": [{
@@ -218,14 +367,20 @@ impl LspClient {
     }
 
     /// Send `textDocument/didOpen` notification.
-    pub async fn did_open(&self, uri: &str, language_id: &str, text: &str) -> Result<(), LspError> {
+    pub async fn did_open(
+        &self,
+        uri: &str,
+        language_id: &str,
+        version: i64,
+        text: &str,
+    ) -> Result<(), LspError> {
         self.notify(
             "textDocument/didOpen",
             json!({
                 "textDocument": {
                     "uri": uri,
                     "languageId": language_id,
-                    "version": 1,
+                    "version": version,
                     "text": text,
                 }
             }),
@@ -233,13 +388,33 @@ impl LspClient {
         .await
     }
 
-    /// Send `textDocument/didChange` notification (full content sync).
-    pub async fn did_change(&self, uri: &str, version: i32, text: &str) -> Result<(), LspError> {
+    /// Send `textDocument/didChange` notification (full content sync; the
+    /// incremental shape arrives together with the DocStore, ADR-0032 R1).
+    pub async fn did_change(&self, uri: &str, version: i64, text: &str) -> Result<(), LspError> {
         self.notify(
             "textDocument/didChange",
             json!({
                 "textDocument": { "uri": uri, "version": version },
                 "contentChanges": [{ "text": text }],
+            }),
+        )
+        .await
+    }
+
+    /// Send `textDocument/didChange` with incremental content changes
+    /// (DocStore-applied batches, forwarded in seq order).
+    pub async fn did_change_incremental(
+        &self,
+        uri: &str,
+        version: i64,
+        changes: &[super::docstore::ContentChange],
+    ) -> Result<(), LspError> {
+        let content_changes: Vec<Value> = changes.iter().map(|c| c.to_lsp_json()).collect();
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": content_changes,
             }),
         )
         .await
@@ -486,6 +661,18 @@ impl LspClient {
         timeout(dur, rx.recv()).await.ok().flatten()
     }
 
+    /// Try to receive the next stderr line (non-blocking). The manager drains
+    /// this into the LSP log ring buffer.
+    pub async fn try_recv_stderr(&self) -> Option<String> {
+        let mut rx = self.stderr_rx.lock().await;
+        rx.as_mut().and_then(|rx| rx.try_recv().ok())
+    }
+
+    /// Snapshot of dynamic registrations reported via `client/registerCapability`.
+    pub async fn dynamic_registrations(&self) -> Vec<DynamicRegistration> {
+        self.registrations.lock().await.clone()
+    }
+
     /// Whether the initialize handshake has completed.
     pub fn is_initialized(&self) -> bool {
         self.initialized.load(Ordering::Relaxed)
@@ -502,18 +689,18 @@ impl LspClient {
             let _ = self.request("shutdown", json!({})).await;
             self.notify("exit", json!({})).await.ok();
         }
-        let mut child = self.child.lock().await;
-        let _ = child.kill().await;
+        if let Some(ref child) = self.child {
+            let mut child = child.lock().await;
+            let _ = child.kill().await;
+        }
         Ok(())
     }
 
-    /// Check if the child process is still running.
+    /// Check if the child process is still running (always true in duplex mode).
     pub async fn is_alive(&self) -> bool {
-        let mut child = self.child.lock().await;
-        match child.try_wait() {
-            Ok(None) => true,
-            Ok(Some(_)) => false,
-            Err(_) => false,
+        match &self.child {
+            None => true,
+            Some(child) => matches!(child.lock().await.try_wait(), Ok(None)),
         }
     }
 }
@@ -521,17 +708,214 @@ impl LspClient {
 impl Drop for LspClient {
     fn drop(&mut self) {
         // Best-effort kill; async shutdown should have been called already.
-        if let Ok(mut child) = self.child.try_lock() {
-            let _ = child.start_kill();
+        if let Some(child) = &self.child {
+            if let Ok(mut child) = child.try_lock() {
+                let _ = child.start_kill();
+            }
+        }
+    }
+}
+
+/// stderr half: a real child pipe in process mode, `None` in duplex mode.
+type ChildStderrLike = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+
+/// Spawn command candidates: on Windows a bare command name may resolve to an
+/// extensionless npm shim, so retry the `.cmd` and `.exe` variants.
+fn spawn_candidates(command: &str) -> Vec<String> {
+    let has_ext = std::path::Path::new(command)
+        .extension()
+        .is_some_and(|e| !e.is_empty());
+    if has_ext {
+        return vec![command.to_string()];
+    }
+    #[cfg(windows)]
+    {
+        vec![
+            command.to_string(),
+            format!("{command}.cmd"),
+            format!("{command}.exe"),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        vec![command.to_string()]
+    }
+}
+
+/// Platform-specific spawn adjustments:
+/// - Windows: `CREATE_NO_WINDOW` so console servers don't flash a terminal.
+/// - macOS: GUI apps launched from Finder/Dock lack the login-shell PATH;
+///   augment from `/etc/paths` + `/etc/paths.d/*` unless the caller set PATH.
+#[cfg(target_os = "macos")]
+fn apply_platform_spawn_tweaks(cmd: &mut tokio::process::Command, env: &[(String, String)]) {
+    let caller_set_path = env.iter().any(|(k, _)| k == "PATH");
+    if !caller_set_path {
+        if let Some(augmented) = augment_macos_path(std::env::var_os("PATH")) {
+            cmd.env("PATH", augmented);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn apply_platform_spawn_tweaks(cmd: &mut tokio::process::Command, _env: &[(String, String)]) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn apply_platform_spawn_tweaks(_cmd: &mut tokio::process::Command, _env: &[(String, String)]) {}
+
+/// Read `/etc/paths` and `/etc/paths.d/*`, returning the existing PATH with
+/// missing entries prepended (extra-first, matching login-shell precedence).
+#[cfg(target_os = "macos")]
+fn augment_macos_path(existing: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    fn read_lines(path: &std::path::Path) -> Vec<String> {
+        match std::fs::read_to_string(path) {
+            Ok(content) => content
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    let mut extras: Vec<String> = read_lines(std::path::Path::new("/etc/paths"));
+    if let Ok(entries) = std::fs::read_dir("/etc/paths.d") {
+        let mut files: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for file in files {
+            extras.extend(read_lines(&file));
+        }
+    }
+    if extras.is_empty() {
+        return None;
+    }
+
+    let current: Vec<String> = existing
+        .as_ref()
+        .map(|p| {
+            p.to_string_lossy()
+                .split(':')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut parts: Vec<String> = Vec::new();
+    for entry in extras.into_iter().chain(current) {
+        if !parts.contains(&entry) {
+            parts.push(entry);
+        }
+    }
+    Some(std::ffi::OsString::from(parts.join(":")))
+}
+
+/// Reply to a server→client request with a result.
+async fn reply_result(writer: &SharedWriter, id: &Value, result: Value) {
+    let msg = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    send_raw(writer, &msg).await;
+}
+
+/// Reply to a server→client request with a JSON-RPC error.
+async fn reply_error(writer: &SharedWriter, id: &Value, code: i64, message: &str) {
+    let msg = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    });
+    send_raw(writer, &msg).await;
+}
+
+async fn send_raw(writer: &SharedWriter, msg: &Value) {
+    let Ok(json_str) = serde_json::to_string(msg) else {
+        return;
+    };
+    let mut writer = writer.lock().await;
+    if let Err(e) = transport::write_message(&mut *writer, &json_str).await {
+        tracing::warn!("LSP: failed to send message to server: {e}");
+    }
+}
+
+/// The LSP "method not found" error code.
+const METHOD_NOT_FOUND: i64 = -32601;
+
+/// Handle a server→client request. Each handler replies inline; unknown
+/// methods get `MethodNotFound` so servers that expect an answer never stall.
+async fn handle_server_request(
+    method: &str,
+    params: &Value,
+    id: &Value,
+    writer: &SharedWriter,
+    registrations: &Arc<Mutex<Vec<DynamicRegistration>>>,
+) {
+    match method {
+        "window/workDoneProgress/create" => {
+            reply_result(writer, id, Value::Null).await;
+        }
+        "client/registerCapability" => {
+            if let Some(list) = params.get("registrations").and_then(|r| r.as_array()) {
+                let mut regs = registrations.lock().await;
+                for reg in list {
+                    let entry = DynamicRegistration {
+                        id: reg
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        method: reg
+                            .get("method")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        register_options: reg
+                            .get("registerOptions")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    };
+                    tracing::debug!(target: "nuomi::lsp", "dynamic registration: {}", entry.method);
+                    regs.push(entry);
+                }
+            }
+            reply_result(writer, id, Value::Null).await;
+        }
+        "workspace/configuration" => {
+            // v1: no user-facing LSP settings yet — answer `null` per item
+            // (the VS Code convention for "section not configured").
+            let count = params
+                .get("items")
+                .and_then(|i| i.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            reply_result(writer, id, json!(vec![Value::Null; count])).await;
+        }
+        "workspace/applyEdit" => {
+            reply_result(writer, id, json!({ "applied": false })).await;
+        }
+        "window/showMessageRequest" => {
+            // Pick no action.
+            reply_result(writer, id, Value::Null).await;
+        }
+        _ => {
+            reply_error(
+                writer,
+                id,
+                METHOD_NOT_FOUND,
+                &format!("method not supported: {method}"),
+            )
+            .await;
         }
     }
 }
 
 /// Background reader loop: reads messages from stdout and dispatches them.
 async fn read_loop(
-    mut reader: BufReader<ChildStdout>,
+    mut reader: BufReader<Box<dyn AsyncRead + Unpin + Send>>,
     pending: PendingMap,
     notifications_tx: tokio::sync::mpsc::UnboundedSender<ServerNotification>,
+    writer: SharedWriter,
+    registrations: Arc<Mutex<Vec<DynamicRegistration>>>,
 ) {
     loop {
         match transport::read_message(&mut reader).await {
@@ -544,17 +928,36 @@ async fn read_loop(
                     }
                 };
 
-                if let Some(id) = value.get("id").and_then(|i| i.as_u64()) {
-                    let mut map = pending.lock().await;
-                    if let Some(sender) = map.remove(&id) {
-                        let _ = sender.send(value);
+                let has_id = value.get("id").is_some_and(|i| !i.is_null());
+                let method = value.get("method").and_then(|m| m.as_str());
+
+                match (has_id, method) {
+                    // Response to one of our requests.
+                    (true, None) => {
+                        if let Some(id) = value.get("id").and_then(|i| i.as_u64()) {
+                            let mut map = pending.lock().await;
+                            if let Some(sender) = map.remove(&id) {
+                                let _ = sender.send(value);
+                            }
+                        }
                     }
-                } else if let Some(method) = value.get("method").and_then(|m| m.as_str()) {
-                    let params = value.get("params").cloned().unwrap_or(Value::Null);
-                    let _ = notifications_tx.send(ServerNotification {
-                        method: method.to_string(),
-                        params,
-                    });
+                    // Server→client request: must be answered.
+                    (true, Some(method)) => {
+                        let id = value.get("id").cloned().unwrap_or(Value::Null);
+                        let params = value.get("params").cloned().unwrap_or(Value::Null);
+                        handle_server_request(method, &params, &id, &writer, &registrations).await;
+                    }
+                    // Notification.
+                    (false, Some(method)) => {
+                        let params = value.get("params").cloned().unwrap_or(Value::Null);
+                        let _ = notifications_tx.send(ServerNotification {
+                            method: method.to_string(),
+                            params,
+                        });
+                    }
+                    (false, None) => {
+                        tracing::warn!("LSP: message without id and method from server");
+                    }
                 }
             }
             Err(e) => {
@@ -568,7 +971,11 @@ async fn read_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsp::transport::encode_frame;
     use crate::lsp::types::LspServerStatus;
+    use tokio::io::DuplexStream;
+
+    // ---------- unit fixtures ----------
 
     #[test]
     fn lsp_language_id_display() {
@@ -603,5 +1010,278 @@ mod tests {
             params: json!({"uri": "file:///test.py"}),
         };
         assert_eq!(n.method, "textDocument/publishDiagnostics");
+    }
+
+    #[test]
+    fn spawn_candidates_variants() {
+        assert_eq!(spawn_candidates("rust-analyzer"), {
+            let mut v = vec!["rust-analyzer".to_string()];
+            #[cfg(windows)]
+            {
+                v.push("rust-analyzer.cmd".to_string());
+                v.push("rust-analyzer.exe".to_string());
+            }
+            v
+        });
+        assert_eq!(
+            spawn_candidates("python.exe"),
+            vec!["python.exe".to_string()]
+        );
+    }
+
+    // ---------- duplex scenario helpers ----------
+
+    /// A fake language server speaking LSP over the other end of a duplex.
+    /// Each scenario drives frames manually for full control over ordering.
+    struct MockServer {
+        stream: DuplexStream,
+    }
+
+    impl MockServer {
+        fn new(duplex: DuplexStream) -> Self {
+            Self { stream: duplex }
+        }
+
+        async fn send(&mut self, json: &str) {
+            use tokio::io::AsyncWriteExt;
+            let frame = encode_frame(json);
+            self.stream.write_all(frame.as_bytes()).await.unwrap();
+            self.stream.flush().await.unwrap();
+        }
+
+        /// Read the next frame sent by the client, returning the parsed JSON.
+        async fn recv(&mut self) -> Value {
+            use tokio::io::AsyncReadExt;
+            let mut header = Vec::new();
+            // Read until \r\n\r\n
+            let mut byte = [0u8; 1];
+            loop {
+                let n = self.stream.read(&mut byte).await.unwrap();
+                assert!(n > 0, "mock server hit EOF while reading header");
+                header.push(byte[0]);
+                if header.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let header_str = String::from_utf8(header).unwrap();
+            let len: usize = header_str
+                .strip_prefix("Content-Length: ")
+                .expect("frame header")
+                .trim()
+                .parse()
+                .expect("content length");
+            let mut body = vec![0u8; len];
+            self.stream.read_exact(&mut body).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        /// Read the next client→server *response/request* frame, skipping
+        /// notifications (e.g. the trailing `initialized` handshake frame).
+        async fn recv_request(&mut self) -> Value {
+            loop {
+                let msg = self.recv().await;
+                if !msg["id"].is_null() {
+                    return msg;
+                }
+            }
+        }
+    }
+
+    /// Build a client/server pair connected over an in-memory duplex.
+    async fn make_pair(buffer: usize) -> (LspClient, MockServer) {
+        let (client_side, server_side) = tokio::io::duplex(buffer);
+        let (client_reader, client_writer) = tokio::io::split(client_side);
+        let config = LspServerConfig::new("python", "mock-ls");
+        let client = LspClient::from_parts(
+            LspLanguageId::new("python"),
+            config,
+            None,
+            Box::new(client_writer),
+            Box::new(client_reader),
+            None,
+        );
+        (client, MockServer::new(server_side))
+    }
+
+    // ---------- duplex scenarios ----------
+
+    #[tokio::test]
+    async fn duplex_initialize_roundtrip() {
+        let (client, mut server) = make_pair(4096).await;
+        let client = Arc::new(client);
+
+        // Drive the client in the background: a plain future would never be
+        // polled while `server.recv()` occupies the single-threaded executor.
+        let c2 = Arc::clone(&client);
+        let init_fut = tokio::spawn(async move { c2.initialize("file:///proj").await });
+
+        // Client sends initialize request.
+        let req = server.recv().await;
+        assert_eq!(req["method"], "initialize");
+        assert_eq!(
+            req["params"]["capabilities"]["window"]["workDoneProgress"],
+            true
+        );
+        assert_eq!(
+            req["params"]["capabilities"]["workspace"]["configuration"],
+            true
+        );
+        let req_id = req["id"].as_u64().unwrap();
+
+        // Server answers, then client sends `initialized` notification.
+        server
+            .send(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": { "capabilities": {} }
+                })
+                .to_string(),
+            )
+            .await;
+
+        let result = init_fut.await.unwrap().unwrap();
+        assert_eq!(result["capabilities"], json!({}));
+
+        let notif = server.recv().await;
+        assert_eq!(notif["method"], "initialized");
+        assert!(client.is_initialized());
+    }
+
+    #[tokio::test]
+    async fn duplex_server_request_gets_replied() {
+        let (client, mut server) = make_pair(4096).await;
+        let client = Arc::new(client);
+        let c2 = Arc::clone(&client);
+        let init_fut = tokio::spawn(async move { c2.initialize("file:///proj").await });
+
+        let req = server.recv().await;
+        let req_id = req["id"].as_u64().unwrap();
+        server
+            .send(&json!({"jsonrpc": "2.0", "id": req_id, "result": {}}).to_string())
+            .await;
+        init_fut.await.unwrap().unwrap();
+
+        // Server pushes a server→client request; client must answer, otherwise
+        // many servers stall (ADR-0032 R1 反向请求处理).
+        server
+            .send(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "srv-1",
+                    "method": "client/registerCapability",
+                    "params": { "registrations": [{ "id": "r1", "method": "workspace/didChangeWatchedFiles", "registerOptions": { "watchers": [{ "globPattern": "**/*.py" }] } }] }
+                })
+                .to_string(),
+            )
+            .await;
+
+        let reply = server.recv_request().await;
+        assert_eq!(reply["id"], "srv-1");
+        assert!(reply["result"].is_null());
+        assert!(!reply.as_object().unwrap().contains_key("error"));
+
+        // Registration was recorded for the watcher (R4).
+        let regs = client.dynamic_registrations().await;
+        assert_eq!(regs.len(), 1);
+        assert_eq!(regs[0].method, "workspace/didChangeWatchedFiles");
+
+        // Unknown method → MethodNotFound so the server never stalls.
+        server
+            .send(
+                &json!({"jsonrpc": "2.0", "id": 42, "method": "some/futureMethod", "params": {}})
+                    .to_string(),
+            )
+            .await;
+        let reply = server.recv_request().await;
+        assert_eq!(reply["id"], 42);
+        assert_eq!(reply["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn duplex_configuration_reply_per_item() {
+        let (client, mut server) = make_pair(4096).await;
+        let client = Arc::new(client);
+        let c2 = Arc::clone(&client);
+        let init_fut = tokio::spawn(async move { c2.initialize("file:///proj").await });
+
+        let req = server.recv().await;
+        let req_id = req["id"].as_u64().unwrap();
+        server
+            .send(&json!({"jsonrpc": "2.0", "id": req_id, "result": {}}).to_string())
+            .await;
+        init_fut.await.unwrap().unwrap();
+
+        server
+            .send(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "workspace/configuration",
+                    "params": { "items": [{ "section": "python" }, { "section": "editor" }] }
+                })
+                .to_string(),
+            )
+            .await;
+
+        let reply = server.recv_request().await;
+        let items = reply["result"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|v| v.is_null()));
+    }
+
+    #[tokio::test]
+    async fn duplex_cancel_sends_cancel_request() {
+        let (client, mut server) = make_pair(4096).await;
+
+        let token = CancellationToken::new();
+        let request_token = token.clone();
+        let req_fut = tokio::spawn(async move {
+            client
+                .request_cancellable("workspace/symbol", json!({"query": "x"}), &request_token)
+                .await
+        });
+
+        // Read the outgoing request so the server has "seen" it.
+        let req = server.recv().await;
+        let req_id = req["id"].as_u64().unwrap();
+
+        // Cancel while in flight.
+        token.cancel();
+        let err = req_fut.await.unwrap().unwrap_err();
+        assert!(matches!(err, LspError::Cancelled));
+
+        // The server receives $/cancelRequest for that id.
+        let cancel = server.recv().await;
+        assert_eq!(cancel["method"], "$/cancelRequest");
+        assert_eq!(cancel["params"]["id"], req_id);
+
+        // A late response for the abandoned id is dropped silently.
+        server
+            .send(&json!({"jsonrpc": "2.0", "id": req_id, "result": []}).to_string())
+            .await;
+        // Give the reader a beat; no pending entry remains.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    #[tokio::test]
+    async fn duplex_notifications_forwarded() {
+        let (client, mut server) = make_pair(4096).await;
+
+        server
+            .send(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": { "uri": "file:///a.py", "diagnostics": [] }
+                })
+                .to_string(),
+            )
+            .await;
+
+        let notif = client.recv_notification(Duration::from_secs(2)).await;
+        let notif = notif.expect("notification forwarded");
+        assert_eq!(notif.method, "textDocument/publishDiagnostics");
+        assert_eq!(notif.params["uri"], "file:///a.py");
     }
 }

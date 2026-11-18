@@ -10,7 +10,6 @@
 //! async stdin/stdout pipes.
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout};
 
 use super::LspError;
 
@@ -18,7 +17,13 @@ use super::LspError;
 ///
 /// Parses the `Content-Length` header, then reads exactly that many bytes
 /// as the JSON body. Returns the raw JSON string (not yet parsed).
-pub async fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<String, LspError> {
+///
+/// Generic over the underlying reader so tests can drive the client through
+/// an in-memory duplex instead of a child process (ADR-0032 R1).
+pub async fn read_message<R>(reader: &mut BufReader<R>) -> Result<String, LspError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let mut content_length: Option<usize> = None;
     let mut header_line = String::new();
 
@@ -64,22 +69,25 @@ pub async fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<String,
 /// Write a single LSP message frame to the server's stdin.
 ///
 /// Prepends `Content-Length` header and `\r\n\r\n` separator before the
-/// JSON body.
-pub async fn write_message(stdin: &mut ChildStdin, json: &str) -> Result<(), LspError> {
+/// JSON body. Generic over the writer (child stdin or in-memory duplex).
+pub async fn write_message<W>(writer: &mut W, json: &str) -> Result<(), LspError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let bytes = json.as_bytes();
     let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
 
-    stdin
+    writer
         .write_all(header.as_bytes())
         .await
         .map_err(|e| LspError::Transport(format!("write header: {e}")))?;
 
-    stdin
+    writer
         .write_all(bytes)
         .await
         .map_err(|e| LspError::Transport(format!("write body: {e}")))?;
 
-    stdin
+    writer
         .flush()
         .await
         .map_err(|e| LspError::Transport(format!("flush: {e}")))?;
