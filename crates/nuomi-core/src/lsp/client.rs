@@ -449,25 +449,34 @@ impl LspClient {
         uri: &str,
         line: u32,
         character: u32,
+        token: &CancellationToken,
     ) -> Result<Value, LspError> {
-        self.request(
+        self.request_cancellable(
             "textDocument/completion",
             json!({
                 "textDocument": { "uri": uri },
                 "position": { "line": line, "character": character },
             }),
+            token,
         )
         .await
     }
 
     /// Request `textDocument/hover`.
-    pub async fn hover(&self, uri: &str, line: u32, character: u32) -> Result<Value, LspError> {
-        self.request(
+    pub async fn hover(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+        token: &CancellationToken,
+    ) -> Result<Value, LspError> {
+        self.request_cancellable(
             "textDocument/hover",
             json!({
                 "textDocument": { "uri": uri },
                 "position": { "line": line, "character": character },
             }),
+            token,
         )
         .await
     }
@@ -478,13 +487,15 @@ impl LspClient {
         uri: &str,
         line: u32,
         character: u32,
+        token: &CancellationToken,
     ) -> Result<Value, LspError> {
-        self.request(
+        self.request_cancellable(
             "textDocument/definition",
             json!({
                 "textDocument": { "uri": uri },
                 "position": { "line": line, "character": character },
             }),
+            token,
         )
         .await
     }
@@ -495,14 +506,16 @@ impl LspClient {
         uri: &str,
         line: u32,
         character: u32,
+        token: &CancellationToken,
     ) -> Result<Value, LspError> {
-        self.request(
+        self.request_cancellable(
             "textDocument/references",
             json!({
                 "textDocument": { "uri": uri },
                 "position": { "line": line, "character": character },
                 "context": { "includeDeclaration": true },
             }),
+            token,
         )
         .await
     }
@@ -513,36 +526,48 @@ impl LspClient {
         uri: &str,
         line: u32,
         character: u32,
+        token: &CancellationToken,
     ) -> Result<Value, LspError> {
-        self.request(
+        self.request_cancellable(
             "textDocument/signatureHelp",
             json!({
                 "textDocument": { "uri": uri },
                 "position": { "line": line, "character": character },
             }),
+            token,
         )
         .await
     }
 
     /// Request `textDocument/formatting`.
-    pub async fn formatting(&self, uri: &str) -> Result<Value, LspError> {
-        self.request(
+    pub async fn formatting(
+        &self,
+        uri: &str,
+        token: &CancellationToken,
+    ) -> Result<Value, LspError> {
+        self.request_cancellable(
             "textDocument/formatting",
             json!({
                 "textDocument": { "uri": uri },
                 "options": { "tabSize": 4, "insertSpaces": true },
             }),
+            token,
         )
         .await
     }
 
     /// Request `textDocument/documentSymbol`.
-    pub async fn document_symbols(&self, uri: &str) -> Result<Value, LspError> {
-        self.request(
+    pub async fn document_symbols(
+        &self,
+        uri: &str,
+        token: &CancellationToken,
+    ) -> Result<Value, LspError> {
+        self.request_cancellable(
             "textDocument/documentSymbol",
             json!({
                 "textDocument": { "uri": uri },
             }),
+            token,
         )
         .await
     }
@@ -553,13 +578,15 @@ impl LspClient {
         uri: &str,
         line: u32,
         character: u32,
+        token: &CancellationToken,
     ) -> Result<Value, LspError> {
-        self.request(
+        self.request_cancellable(
             "textDocument/prepareRename",
             json!({
                 "textDocument": { "uri": uri },
                 "position": { "line": line, "character": character },
             }),
+            token,
         )
         .await
     }
@@ -571,25 +598,32 @@ impl LspClient {
         line: u32,
         character: u32,
         new_name: &str,
+        token: &CancellationToken,
     ) -> Result<Value, LspError> {
-        self.request(
+        self.request_cancellable(
             "textDocument/rename",
             json!({
                 "textDocument": { "uri": uri },
                 "position": { "line": line, "character": character },
                 "newName": new_name,
             }),
+            token,
         )
         .await
     }
 
     /// Request `workspace/symbol` (ADR-0031 M2).
-    pub async fn workspace_symbol(&self, query: &str) -> Result<Value, LspError> {
-        self.request(
+    pub async fn workspace_symbol(
+        &self,
+        query: &str,
+        token: &CancellationToken,
+    ) -> Result<Value, LspError> {
+        self.request_cancellable(
             "workspace/symbol",
             json!({
                 "query": query,
             }),
+            token,
         )
         .await
     }
@@ -600,13 +634,15 @@ impl LspClient {
         uri: &str,
         line: u32,
         character: u32,
+        token: &CancellationToken,
     ) -> Result<Value, LspError> {
-        self.request(
+        self.request_cancellable(
             "textDocument/typeDefinition",
             json!({
                 "textDocument": { "uri": uri },
                 "position": { "line": line, "character": character },
             }),
+            token,
         )
         .await
     }
@@ -617,13 +653,15 @@ impl LspClient {
         uri: &str,
         line: u32,
         character: u32,
+        token: &CancellationToken,
     ) -> Result<Value, LspError> {
-        self.request(
+        self.request_cancellable(
             "textDocument/implementation",
             json!({
                 "textDocument": { "uri": uri },
                 "position": { "line": line, "character": character },
             }),
+            token,
         )
         .await
     }
@@ -637,14 +675,16 @@ impl LspClient {
         line: u32,
         character: u32,
         diagnostics: Value,
+        token: &CancellationToken,
     ) -> Result<Value, LspError> {
-        self.request(
+        self.request_cancellable(
             "textDocument/codeAction",
             json!({
                 "textDocument": { "uri": uri },
                 "range": { "start": { "line": line, "character": character }, "end": { "line": line, "character": character } },
                 "context": { "diagnostics": diagnostics },
             }),
+            token,
         )
         .await
     }

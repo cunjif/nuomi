@@ -45,9 +45,7 @@ pub fn detect_config(language: &LspLanguageId) -> Option<LspServerConfig> {
 /// `--stdio`).
 fn detect_langserver(language: &str, command: &str) -> Option<LspServerConfig> {
     if is_in_path(command) {
-        return Some(
-            LspServerConfig::new(language, command).with_args(vec!["--stdio".into()]),
-        );
+        return Some(LspServerConfig::new(language, command).with_args(vec!["--stdio".into()]));
     }
     None
 }
@@ -95,7 +93,12 @@ fn detect_java() -> Option<LspServerConfig> {
 fn detect_python() -> Option<LspServerConfig> {
     // Tier 1: PATH. basedpyright first (ADR-0032 R4-a: registry default), then
     // the legacy candidates.
-    for cmd in ["basedpyright-langserver", "pyright-langserver", "pylsp", "ruff-lsp"] {
+    for cmd in [
+        "basedpyright-langserver",
+        "pyright-langserver",
+        "pylsp",
+        "ruff-lsp",
+    ] {
         if is_in_path(cmd) {
             return Some(python_config(cmd));
         }
@@ -143,7 +146,12 @@ fn python_config_with_path(bare_name: &str, full_path: &std::path::Path) -> LspS
 /// command name (e.g. "pyright-langserver") and the resolved full path of the
 /// first match, respecting the same candidate priority as PATH detection.
 fn find_python_ls_in_dir(bin_dir: &std::path::Path) -> Option<(&'static str, PathBuf)> {
-    for cmd in ["basedpyright-langserver", "pyright-langserver", "pylsp", "ruff-lsp"] {
+    for cmd in [
+        "basedpyright-langserver",
+        "pyright-langserver",
+        "pylsp",
+        "ruff-lsp",
+    ] {
         for candidate in spawn_candidates(cmd) {
             let full = bin_dir.join(&candidate);
             if full.is_file() {

@@ -35,7 +35,10 @@ pub struct StackDecision {
 /// Entry point used by the manager for `typescript`/`javascript`: returns the
 /// overridden config when the TS7 stack applies, `None` to fall through to the
 /// registry default.
-pub async fn override_config(language: &LspLanguageId, root_path: Option<&Path>) -> Option<LspServerConfig> {
+pub async fn override_config(
+    language: &LspLanguageId,
+    root_path: Option<&Path>,
+) -> Option<LspServerConfig> {
     if !matches!(language.as_str(), "typescript" | "javascript") {
         return None;
     }
@@ -57,7 +60,12 @@ pub async fn override_config(language: &LspLanguageId, root_path: Option<&Path>)
 pub async fn decide(root: &Path, tsgo_probe: fn(&str) -> bool) -> StackDecision {
     let package_json = match read_json(root.join("package.json")).await {
         Some(v) => v,
-        None => return StackDecision { stack: TsStack::Ts6Classic, reason: "no package.json" },
+        None => {
+            return StackDecision {
+                stack: TsStack::Ts6Classic,
+                reason: "no package.json",
+            }
+        }
     };
 
     let ts_version = typescript_version(&package_json);
@@ -71,20 +79,34 @@ pub async fn decide(root: &Path, tsgo_probe: fn(&str) -> bool) -> StackDecision 
         };
     }
 
-    let has_marker = TS7_MARKER_PACKAGES.iter().any(|pkg| dependency_present(&package_json, pkg));
+    let has_marker = TS7_MARKER_PACKAGES
+        .iter()
+        .any(|pkg| dependency_present(&package_json, pkg));
     if has_marker {
-        return StackDecision { stack: TsStack::Ts6Classic, reason: "framework marker package present" };
+        return StackDecision {
+            stack: TsStack::Ts6Classic,
+            reason: "framework marker package present",
+        };
     }
 
     if !tsconfig_plugins_empty(root).await {
-        return StackDecision { stack: TsStack::Ts6Classic, reason: "tsconfig compilerOptions.plugins present" };
+        return StackDecision {
+            stack: TsStack::Ts6Classic,
+            reason: "tsconfig compilerOptions.plugins present",
+        };
     }
 
     if !tsgo_probe("tsgo") {
-        return StackDecision { stack: TsStack::Ts6Classic, reason: "tsgo not on PATH" };
+        return StackDecision {
+            stack: TsStack::Ts6Classic,
+            reason: "tsgo not on PATH",
+        };
     }
 
-    StackDecision { stack: TsStack::Ts7Native, reason: "typescript 7 workspace" }
+    StackDecision {
+        stack: TsStack::Ts7Native,
+        reason: "typescript 7 workspace",
+    }
 }
 
 /// Best-effort JSON read (missing/invalid file → None).
@@ -97,7 +119,10 @@ async fn read_json(path: std::path::PathBuf) -> Option<serde_json::Value> {
 /// tolerating ranges: "7", "7.x", "^7.0.0", "~7.1.2", ">=7".
 fn typescript_version(package_json: &serde_json::Value) -> Option<u64> {
     for section in ["devDependencies", "dependencies"] {
-        if let Some(deps) = package_json.get(section).and_then(serde_json::Value::as_object) {
+        if let Some(deps) = package_json
+            .get(section)
+            .and_then(serde_json::Value::as_object)
+        {
             if let Some(spec) = deps.get("typescript").and_then(serde_json::Value::as_str) {
                 let digits: String = spec
                     .chars()
@@ -194,7 +219,11 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("package.json"), r#"{"dependencies": {"typescript": "7.0.1"}}"#).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"dependencies": {"typescript": "7.0.1"}}"#,
+        )
+        .unwrap();
         let d = decide(&dir, probe_missing).await;
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(d.stack, TsStack::Ts6Classic);
@@ -204,7 +233,10 @@ mod tests {
     #[tokio::test]
     async fn typescript_7_clean_workspace_goes_native() {
         let d = decide_in_dir(&[
-            ("package.json", r#"{"devDependencies": {"typescript": "^7.1.0"}}"#),
+            (
+                "package.json",
+                r#"{"devDependencies": {"typescript": "^7.1.0"}}"#,
+            ),
             ("tsconfig.json", r#"{"compilerOptions": {"strict": true}}"#),
         ])
         .await;
@@ -213,12 +245,10 @@ mod tests {
 
     #[tokio::test]
     async fn vue_marker_forces_classic() {
-        let d = decide_in_dir(&[
-            (
-                "package.json",
-                r#"{"dependencies": {"typescript": "7.x", "vue": "^3.5.0"}}"#,
-            ),
-        ])
+        let d = decide_in_dir(&[(
+            "package.json",
+            r#"{"dependencies": {"typescript": "7.x", "vue": "^3.5.0"}}"#,
+        )])
         .await;
         assert_eq!(d.stack, TsStack::Ts6Classic);
         assert_eq!(d.reason, "framework marker package present");
@@ -227,7 +257,10 @@ mod tests {
     #[tokio::test]
     async fn tsconfig_plugins_force_classic() {
         let d = decide_in_dir(&[
-            ("package.json", r#"{"devDependencies": {"typescript": "7.0.0"}}"#),
+            (
+                "package.json",
+                r#"{"devDependencies": {"typescript": "7.0.0"}}"#,
+            ),
             (
                 "tsconfig.json",
                 r#"{"compilerOptions": {"plugins": [{"name": "ts-graphql-plugin"}]}}"#,
@@ -251,7 +284,8 @@ mod tests {
     fn override_config_ignores_non_ts_languages() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let none = override_config(&LspLanguageId::new("python"), Some(Path::new("C:/ws"))).await;
+            let none =
+                override_config(&LspLanguageId::new("python"), Some(Path::new("C:/ws"))).await;
             assert!(none.is_none());
             let no_root = override_config(&LspLanguageId::new("typescript"), None).await;
             assert!(no_root.is_none());

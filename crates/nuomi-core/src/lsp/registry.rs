@@ -76,13 +76,16 @@ pub struct Registry {
     default_configs: Vec<LspServerConfig>,
 }
 
-static REGISTRY: LazyLock<Registry> = LazyLock::new(|| Registry::parse(REGISTRY_TOML).expect("embedded lsp-registry.toml must parse"));
+static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
+    Registry::parse(REGISTRY_TOML).expect("embedded lsp-registry.toml must parse")
+});
 
 impl Registry {
     fn parse(toml_str: &str) -> Result<Self, String> {
         let raw: RegistryToml =
             toml::from_str(toml_str).map_err(|e| format!("registry toml invalid: {e}"))?;
-        let mut servers: std::collections::HashMap<String, RegistryServer> = std::collections::HashMap::new();
+        let mut servers: std::collections::HashMap<String, RegistryServer> =
+            std::collections::HashMap::new();
         for (id, s) in raw.servers {
             servers.insert(
                 id.clone(),
@@ -99,16 +102,16 @@ impl Registry {
         // Every language default must point at a declared server.
         for (lang, id) in &raw.language_defaults {
             if !servers.contains_key(id) {
-                return Err(format!("language_defaults.{lang} references unknown server `{id}`"));
+                return Err(format!(
+                    "language_defaults.{lang} references unknown server `{id}`"
+                ));
             }
         }
         // Build default configs sorted by language for stable listings.
         let mut default_configs: Vec<(String, LspServerConfig)> = Vec::new();
         for (lang, id) in &raw.language_defaults {
             let server = &servers[id];
-            let cfg = server
-                .clone()
-                .into_config(LspLanguageId::new(lang.clone()));
+            let cfg = server.clone().into_config(LspLanguageId::new(lang.clone()));
             default_configs.push((lang.clone(), cfg));
         }
         default_configs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -169,7 +172,10 @@ mod tests {
     #[test]
     fn python_default_is_basedpyright() {
         let r = Registry::get();
-        assert_eq!(r.default_server_id(&LspLanguageId::new("python")), Some("basedpyright"));
+        assert_eq!(
+            r.default_server_id(&LspLanguageId::new("python")),
+            Some("basedpyright")
+        );
         let cfg = r.default_config(&LspLanguageId::new("python")).unwrap();
         assert_eq!(cfg.command, "basedpyright-langserver");
         assert_eq!(cfg.args, vec!["--stdio"]);
@@ -200,8 +206,14 @@ mod tests {
     #[test]
     fn tsgo_is_not_a_language_default() {
         let r = Registry::get();
-        assert_eq!(r.default_server_id(&LspLanguageId::new("typescript")), Some("typescript-language-server"));
-        assert!(r.server("tsgo").is_some(), "tsgo reachable for the stack picker");
+        assert_eq!(
+            r.default_server_id(&LspLanguageId::new("typescript")),
+            Some("typescript-language-server")
+        );
+        assert!(
+            r.server("tsgo").is_some(),
+            "tsgo reachable for the stack picker"
+        );
     }
 
     #[test]
@@ -210,7 +222,10 @@ mod tests {
         let all = r.all_default_configs();
         assert_eq!(all.len(), r.known_languages().len());
         // Sorted by language id for stable UI listings.
-        let langs: Vec<String> = all.iter().map(|c| c.language.as_str().to_string()).collect();
+        let langs: Vec<String> = all
+            .iter()
+            .map(|c| c.language.as_str().to_string())
+            .collect();
         let mut sorted = langs.clone();
         sorted.sort();
         assert_eq!(langs, sorted);

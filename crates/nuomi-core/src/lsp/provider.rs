@@ -1,13 +1,18 @@
-//! LanguageProvider trait + LSP implementation (ADR-0032 R2).
+//! LanguageProvider trait + LSP implementation (ADR-0032 R2/R4-3).
 //!
 //! Every capability source (LSP server, SCIP index, tree-sitter, WASM plugin)
 //! implements this trait; the mux (`super::mux`) composes them per request
 //! type. The LSP implementation wraps an existing `LspClient` and normalizes
 //! the raw JSON-RPC responses into the semantic DTOs (`super::dto`).
+//!
+//! All methods take a `CancellationToken` (ADR-0032 R4-3): cancelling mid-
+//! request aborts the in-flight JSON-RPC call **and** notifies the server via
+//! `$/cancelRequest`, so server-side computation stops too.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 
 use super::client::LspClient;
 use super::dto::{
@@ -45,13 +50,41 @@ pub trait LanguageProvider: Send + Sync {
     /// SCIP index stale). Cheap and synchronous.
     fn supports(&self) -> bool;
 
-    async fn hover(&self, req: &NavRequest) -> Result<Option<HoverDto>, LspError>;
-    async fn definition(&self, req: &NavRequest) -> Result<Vec<LocationDto>, LspError>;
-    async fn type_definition(&self, req: &NavRequest) -> Result<Vec<LocationDto>, LspError>;
-    async fn implementation(&self, req: &NavRequest) -> Result<Vec<LocationDto>, LspError>;
-    async fn references(&self, req: &NavRequest) -> Result<Vec<LocationDto>, LspError>;
-    async fn document_symbols(&self, req: &NavRequest) -> Result<Vec<DocSymbolDto>, LspError>;
-    async fn workspace_symbols(&self, req: &WsSymbolRequest) -> Result<Vec<WsSymbolDto>, LspError>;
+    async fn hover(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Option<HoverDto>, LspError>;
+    async fn definition(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError>;
+    async fn type_definition(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError>;
+    async fn implementation(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError>;
+    async fn references(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError>;
+    async fn document_symbols(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<DocSymbolDto>, LspError>;
+    async fn workspace_symbols(
+        &self,
+        req: &WsSymbolRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<WsSymbolDto>, LspError>;
 }
 
 /// The LSP-backed provider: one running server process.
@@ -84,50 +117,81 @@ impl LanguageProvider for LspProvider {
         self.client.is_initialized()
     }
 
-    async fn hover(&self, req: &NavRequest) -> Result<Option<HoverDto>, LspError> {
-        let raw = self.client.hover(&req.uri, req.line, req.character).await?;
+    async fn hover(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Option<HoverDto>, LspError> {
+        let raw = self
+            .client
+            .hover(&req.uri, req.line, req.character, token)
+            .await?;
         Ok(parse_hover(&raw, self.id(), self.precision()))
     }
 
-    async fn definition(&self, req: &NavRequest) -> Result<Vec<LocationDto>, LspError> {
+    async fn definition(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError> {
         let raw = self
             .client
-            .definition(&req.uri, req.line, req.character)
+            .definition(&req.uri, req.line, req.character, token)
             .await?;
         Ok(parse_locations(&raw))
     }
 
-    async fn type_definition(&self, req: &NavRequest) -> Result<Vec<LocationDto>, LspError> {
+    async fn type_definition(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError> {
         let raw = self
             .client
-            .type_definition(&req.uri, req.line, req.character)
+            .type_definition(&req.uri, req.line, req.character, token)
             .await?;
         Ok(parse_locations(&raw))
     }
 
-    async fn implementation(&self, req: &NavRequest) -> Result<Vec<LocationDto>, LspError> {
+    async fn implementation(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError> {
         let raw = self
             .client
-            .implementation(&req.uri, req.line, req.character)
+            .implementation(&req.uri, req.line, req.character, token)
             .await?;
         Ok(parse_locations(&raw))
     }
 
-    async fn references(&self, req: &NavRequest) -> Result<Vec<LocationDto>, LspError> {
+    async fn references(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError> {
         let raw = self
             .client
-            .references(&req.uri, req.line, req.character)
+            .references(&req.uri, req.line, req.character, token)
             .await?;
         Ok(parse_locations(&raw))
     }
 
-    async fn document_symbols(&self, req: &NavRequest) -> Result<Vec<DocSymbolDto>, LspError> {
-        let raw = self.client.document_symbols(&req.uri).await?;
+    async fn document_symbols(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<DocSymbolDto>, LspError> {
+        let raw = self.client.document_symbols(&req.uri, token).await?;
         Ok(parse_doc_symbols(&raw))
     }
 
-    async fn workspace_symbols(&self, req: &WsSymbolRequest) -> Result<Vec<WsSymbolDto>, LspError> {
-        let raw = self.client.workspace_symbol(&req.query).await?;
+    async fn workspace_symbols(
+        &self,
+        req: &WsSymbolRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<WsSymbolDto>, LspError> {
+        let raw = self.client.workspace_symbol(&req.query, token).await?;
         Ok(parse_workspace_symbols(&raw))
     }
 }

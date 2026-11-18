@@ -430,9 +430,7 @@ impl LspManager {
         let root_path = super::uri::normalize_uri(root_uri)
             .ok()
             .and_then(|normalized| super::uri::uri_to_path(&normalized).ok());
-        let client = self
-            .start_with_root(language, root_path.as_deref())
-            .await?;
+        let client = self.start_with_root(language, root_path.as_deref()).await?;
 
         if !client.is_initialized() {
             client
@@ -450,7 +448,12 @@ impl LspManager {
     /// after initialize, servers that dynamically registered watchers get a
     /// notify-based file watcher on the workspace root. Re-setup happens per
     /// initialize (crash restart → fresh registrations); unchanged roots skip.
-    async fn setup_watchers(&self, language: &LspLanguageId, client: &Arc<LspClient>, root_uri: &str) {
+    async fn setup_watchers(
+        &self,
+        language: &LspLanguageId,
+        client: &Arc<LspClient>,
+        root_uri: &str,
+    ) {
         let registrations = client.dynamic_registrations().await;
         let globs = watcher::watcher_globs(&registrations);
         let mut watchers = self.watchers.lock().await;
@@ -493,7 +496,9 @@ impl LspManager {
         let Some(server_id) = reg.default_server_id(language) else {
             return Err(LspError::NotAvailable(language.to_string()));
         };
-        let server = reg.server(server_id).ok_or_else(|| LspError::NotAvailable(server_id.to_string()))?;
+        let server = reg
+            .server(server_id)
+            .ok_or_else(|| LspError::NotAvailable(server_id.to_string()))?;
         let report = super::installer::install(server, dest_root).await?;
         if report.install_dir.is_some() {
             // Extracted binary outside PATH: register it as the user config.
@@ -797,9 +802,10 @@ impl LspManager {
         language: &LspLanguageId,
         root_uri: &str,
         req: &NavRequest,
+        token: &CancellationToken,
     ) -> Result<Vec<HoverDto>, LspError> {
         let providers = self.providers_for(language, root_uri).await?;
-        Ok(mux::hover_all(&providers, req).await)
+        Ok(mux::hover_all(&providers, req, token).await)
     }
 
     /// First non-empty location result in priority order.
@@ -809,9 +815,10 @@ impl LspManager {
         root_uri: &str,
         kind: mux::LocationKind,
         req: &NavRequest,
+        token: &CancellationToken,
     ) -> Result<Option<NavResult<LocationDto>>, LspError> {
         let providers = self.providers_for(language, root_uri).await?;
-        mux::first_non_empty_locations(&providers, req, kind).await
+        mux::first_non_empty_locations(&providers, req, kind, token).await
     }
 
     /// References union (deduped, exact sources first).
@@ -820,9 +827,24 @@ impl LspManager {
         language: &LspLanguageId,
         root_uri: &str,
         req: &NavRequest,
+        token: &CancellationToken,
     ) -> Result<NavResult<LocationDto>, LspError> {
         let providers = self.providers_for(language, root_uri).await?;
-        Ok(mux::references_union(&providers, req).await)
+        Ok(mux::references_union(&providers, req, token).await)
+    }
+
+    /// Streaming references (ADR-0032 R4-3e): per-provider batches pushed via
+    /// the callback, cross-batch dedup, priority order. Returns deduped total.
+    pub async fn nav_references_streaming(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        req: &NavRequest,
+        token: &CancellationToken,
+        on_batch: impl FnMut(&str, super::dto::Precision, Vec<LocationDto>) + Send,
+    ) -> Result<usize, LspError> {
+        let providers = self.providers_for(language, root_uri).await?;
+        Ok(mux::references_streaming(&providers, req, token, on_batch).await)
     }
 
     /// Document symbols (main source, fall through on empty).
@@ -831,9 +853,10 @@ impl LspManager {
         language: &LspLanguageId,
         root_uri: &str,
         req: &NavRequest,
+        token: &CancellationToken,
     ) -> Result<NavResult<DocSymbolDto>, LspError> {
         let providers = self.providers_for(language, root_uri).await?;
-        Ok(mux::document_symbols_main(&providers, req).await)
+        Ok(mux::document_symbols_main(&providers, req, token).await)
     }
 
     /// Workspace symbols union (deduped).
@@ -842,9 +865,10 @@ impl LspManager {
         language: &LspLanguageId,
         root_uri: &str,
         req: &WsSymbolRequest,
+        token: &CancellationToken,
     ) -> Result<NavResult<WsSymbolDto>, LspError> {
         let providers = self.providers_for(language, root_uri).await?;
-        Ok(mux::workspace_symbols_union(&providers, req).await)
+        Ok(mux::workspace_symbols_union(&providers, req, token).await)
     }
 }
 

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use super::dto::{DocSymbolDto, HoverDto, LocationDto, NavResult, Precision, WsSymbolDto};
 use super::provider::{LanguageProvider, NavRequest, WsSymbolRequest};
 use super::LspError;
+use tokio_util::sync::CancellationToken;
 
 /// Providers ordered by priority descending (stable within equal priority).
 fn sorted(providers: &[Arc<dyn LanguageProvider>]) -> Vec<Arc<dyn LanguageProvider>> {
@@ -44,16 +45,21 @@ fn location_key(loc: &LocationDto) -> (String, u32, u32, u32, u32) {
 /// keep provider order (priority descending), annotate each result with its
 /// source. Returns one DTO per provider that answered — the frontend groups
 /// them by `source`.
-pub async fn hover_all(providers: &[Arc<dyn LanguageProvider>], req: &NavRequest) -> Vec<HoverDto> {
+pub async fn hover_all(
+    providers: &[Arc<dyn LanguageProvider>],
+    req: &NavRequest,
+    token: &CancellationToken,
+) -> Vec<HoverDto> {
     let list = sorted(providers);
     let mut futs = Vec::new();
     for p in supporting(&list) {
         let p = Arc::clone(p);
         let req = req.clone();
+        let token = token.clone();
         futs.push(tokio::spawn(async move {
             (
                 Arc::clone(&p) as Arc<dyn LanguageProvider>,
-                p.hover(&req).await,
+                p.hover(&req, &token).await,
             )
         }));
     }
@@ -96,13 +102,14 @@ pub async fn first_non_empty_locations(
     providers: &[Arc<dyn LanguageProvider>],
     req: &NavRequest,
     kind: LocationKind,
+    token: &CancellationToken,
 ) -> Result<Option<NavResult<LocationDto>>, LspError> {
     let list = sorted(providers);
     for p in supporting(&list) {
         let result = match kind {
-            LocationKind::Definition => p.definition(req).await,
-            LocationKind::TypeDefinition => p.type_definition(req).await,
-            LocationKind::Implementation => p.implementation(req).await,
+            LocationKind::Definition => p.definition(req, token).await,
+            LocationKind::TypeDefinition => p.type_definition(req, token).await,
+            LocationKind::Implementation => p.implementation(req, token).await,
         };
         match result {
             Ok(items) if !items.is_empty() => {
@@ -129,6 +136,7 @@ pub enum LocationKind {
 pub async fn references_union(
     providers: &[Arc<dyn LanguageProvider>],
     req: &NavRequest,
+    token: &CancellationToken,
 ) -> NavResult<LocationDto> {
     let list = sorted(providers);
     let mut items: Vec<LocationDto> = Vec::new();
@@ -136,7 +144,7 @@ pub async fn references_union(
     let mut primary = ("lsp", Precision::Precise);
     let mut first = true;
     for p in supporting(&list) {
-        match p.references(req).await {
+        match p.references(req, token).await {
             Ok(batch) => {
                 if first {
                     primary = (p.id(), p.precision());
@@ -157,10 +165,47 @@ pub async fn references_union(
     NavResult::new(primary.0, primary.1, items)
 }
 
+/// Streaming references (ADR-0032 R4-3e): each provider's result is pushed
+/// as its own batch (priority order) with cross-batch dedup, so a slow
+/// provider never delays an earlier one's results on the wire. Returns the
+/// total number of deduped locations emitted.
+pub async fn references_streaming(
+    providers: &[Arc<dyn LanguageProvider>],
+    req: &NavRequest,
+    token: &CancellationToken,
+    mut on_batch: impl FnMut(&str, Precision, Vec<LocationDto>) + Send,
+) -> usize {
+    let list = sorted(providers);
+    let mut seen: HashSet<(String, u32, u32, u32, u32)> = HashSet::new();
+    let mut total = 0usize;
+    for p in supporting(&list) {
+        if token.is_cancelled() {
+            break;
+        }
+        match p.references(req, token).await {
+            Ok(batch) => {
+                let fresh: Vec<LocationDto> = batch
+                    .into_iter()
+                    .filter(|loc| seen.insert(location_key(loc)))
+                    .collect();
+                if !fresh.is_empty() {
+                    total += fresh.len();
+                    on_batch(p.id(), p.precision(), fresh);
+                }
+            }
+            Err(e) => {
+                tracing::debug!(target: "nuomi::lsp::mux", "references provider {} failed: {e}", p.id());
+            }
+        }
+    }
+    total
+}
+
 /// Union of workspace symbols across providers, deduped by name+uri+range.
 pub async fn workspace_symbols_union(
     providers: &[Arc<dyn LanguageProvider>],
     req: &WsSymbolRequest,
+    token: &CancellationToken,
 ) -> NavResult<WsSymbolDto> {
     let list = sorted(providers);
     let mut items: Vec<WsSymbolDto> = Vec::new();
@@ -168,7 +213,7 @@ pub async fn workspace_symbols_union(
     let mut primary = ("lsp", Precision::Precise);
     let mut first = true;
     for p in supporting(&list) {
-        match p.workspace_symbols(req).await {
+        match p.workspace_symbols(req, token).await {
             Ok(batch) => {
                 if first {
                     primary = (p.id(), p.precision());
@@ -199,10 +244,11 @@ pub async fn workspace_symbols_union(
 pub async fn document_symbols_main(
     providers: &[Arc<dyn LanguageProvider>],
     req: &NavRequest,
+    token: &CancellationToken,
 ) -> NavResult<DocSymbolDto> {
     let list = sorted(providers);
     for p in supporting(&list) {
-        match p.document_symbols(req).await {
+        match p.document_symbols(req, token).await {
             Ok(items) if !items.is_empty() => {
                 return NavResult::new(p.id(), p.precision(), items);
             }
@@ -221,6 +267,7 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_util::sync::CancellationToken;
 
     /// Fake provider with configurable answers; records call counts.
     struct FakeProvider {
@@ -262,7 +309,11 @@ mod tests {
         fn supports(&self) -> bool {
             self.ready
         }
-        async fn hover(&self, _req: &NavRequest) -> Result<Option<HoverDto>, LspError> {
+        async fn hover(
+            &self,
+            _req: &NavRequest,
+            _token: &CancellationToken,
+        ) -> Result<Option<HoverDto>, LspError> {
             self.hover_calls.fetch_add(1, Ordering::Relaxed);
             Ok(self.hover.clone().map(|contents| HoverDto {
                 source: self.id.clone(),
@@ -271,24 +322,45 @@ mod tests {
                 range: None,
             }))
         }
-        async fn definition(&self, _req: &NavRequest) -> Result<Vec<LocationDto>, LspError> {
+        async fn definition(
+            &self,
+            _req: &NavRequest,
+            _token: &CancellationToken,
+        ) -> Result<Vec<LocationDto>, LspError> {
             Ok(self.locations.clone())
         }
-        async fn type_definition(&self, _req: &NavRequest) -> Result<Vec<LocationDto>, LspError> {
+        async fn type_definition(
+            &self,
+            _req: &NavRequest,
+            _token: &CancellationToken,
+        ) -> Result<Vec<LocationDto>, LspError> {
             Ok(self.locations.clone())
         }
-        async fn implementation(&self, _req: &NavRequest) -> Result<Vec<LocationDto>, LspError> {
+        async fn implementation(
+            &self,
+            _req: &NavRequest,
+            _token: &CancellationToken,
+        ) -> Result<Vec<LocationDto>, LspError> {
             Ok(self.locations.clone())
         }
-        async fn references(&self, _req: &NavRequest) -> Result<Vec<LocationDto>, LspError> {
+        async fn references(
+            &self,
+            _req: &NavRequest,
+            _token: &CancellationToken,
+        ) -> Result<Vec<LocationDto>, LspError> {
             Ok(self.locations.clone())
         }
-        async fn document_symbols(&self, _req: &NavRequest) -> Result<Vec<DocSymbolDto>, LspError> {
+        async fn document_symbols(
+            &self,
+            _req: &NavRequest,
+            _token: &CancellationToken,
+        ) -> Result<Vec<DocSymbolDto>, LspError> {
             Ok(self.symbols.clone())
         }
         async fn workspace_symbols(
             &self,
             _req: &WsSymbolRequest,
+            _token: &CancellationToken,
         ) -> Result<Vec<WsSymbolDto>, LspError> {
             Ok(self.ws_symbols.clone())
         }
@@ -321,9 +393,14 @@ mod tests {
         // High-priority provider is empty; the mux falls through to the low one.
         let high = provider("scip", 200, Vec::new());
         let low = provider("lsp", 100, vec![FakeProvider::loc("file:///C:/b.rs", 1)]);
-        let result = first_non_empty_locations(&[low, high], &req(), LocationKind::Definition)
-            .await
-            .unwrap();
+        let result = first_non_empty_locations(
+            &[low, high],
+            &req(),
+            LocationKind::Definition,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let result = result.expect("should fall through to lsp");
         assert_eq!(result.source, "lsp");
         assert_eq!(result.items.len(), 1);
@@ -333,10 +410,15 @@ mod tests {
     async fn definition_high_priority_wins_when_non_empty() {
         let high = provider("scip", 200, vec![FakeProvider::loc("file:///C:/idx.rs", 5)]);
         let low = provider("lsp", 100, vec![FakeProvider::loc("file:///C:/b.rs", 1)]);
-        let result = first_non_empty_locations(&[low, high], &req(), LocationKind::Definition)
-            .await
-            .unwrap()
-            .unwrap();
+        let result = first_non_empty_locations(
+            &[low, high],
+            &req(),
+            LocationKind::Definition,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(result.source, "scip");
         assert_eq!(result.items[0].uri, "file:///C:/idx.rs");
     }
@@ -365,7 +447,7 @@ mod tests {
             ws_symbols: Vec::new(),
             hover_calls: AtomicUsize::new(0),
         });
-        let out = hover_all(&[a, b], &req()).await;
+        let out = hover_all(&[a, b], &req(), &CancellationToken::new()).await;
         assert_eq!(out.len(), 2);
         // Priority order: lsp first.
         assert_eq!(out[0].source, "lsp");
@@ -385,7 +467,7 @@ mod tests {
             ],
         );
         let b = provider("scip", 200, vec![FakeProvider::loc("file:///C:/x.rs", 1)]);
-        let result = references_union(&[a, b], &req()).await;
+        let result = references_union(&[a, b], &req(), &CancellationToken::new()).await;
         // x.rs duplicated across providers → deduped; primary = highest
         // priority provider that answered (scip).
         assert_eq!(result.source, "scip");
@@ -431,7 +513,8 @@ mod tests {
             ws_symbols: Vec::new(),
             hover_calls: AtomicUsize::new(0),
         });
-        let result = document_symbols_main(&[fallback, empty_main], &req()).await;
+        let result =
+            document_symbols_main(&[fallback, empty_main], &req(), &CancellationToken::new()).await;
         assert_eq!(result.source, "lsp");
         assert_eq!(result.items.len(), 1);
     }
@@ -449,9 +532,14 @@ mod tests {
             ws_symbols: Vec::new(),
             hover_calls: AtomicUsize::new(0),
         });
-        let result = first_non_empty_locations(&[not_ready], &req(), LocationKind::Definition)
-            .await
-            .unwrap();
+        let result = first_non_empty_locations(
+            &[not_ready],
+            &req(),
+            LocationKind::Definition,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(result.is_none(), "unsupported provider must be skipped");
     }
 
@@ -490,10 +578,52 @@ mod tests {
             &WsSymbolRequest {
                 query: "Foo".into(),
             },
+            &CancellationToken::new(),
         )
         .await;
         assert_eq!(result.items.len(), 2, "dup a.rs entry deduped");
         assert_eq!(result.source, "lsp");
+    }
+
+    #[tokio::test]
+    async fn references_streaming_pushes_per_provider_batches_with_dedup() {
+        let high = provider("scip", 200, vec![FakeProvider::loc("file:///C:/idx.rs", 5)]);
+        let low = Arc::new(FakeProvider {
+            id: "lsp".into(),
+            priority: 100,
+            precision: Precision::Precise,
+            ready: true,
+            hover: None,
+            locations: vec![
+                FakeProvider::loc("file:///C:/idx.rs", 5), // dup across providers
+                FakeProvider::loc("file:///C:/b.rs", 1),
+            ],
+            symbols: Vec::new(),
+            ws_symbols: Vec::new(),
+            hover_calls: AtomicUsize::new(0),
+        });
+        let mut batches: Vec<(String, Vec<String>)> = Vec::new();
+        let total = references_streaming(
+            &[low, high],
+            &req(),
+            &CancellationToken::new(),
+            |source, _precision, items| {
+                batches.push((
+                    source.to_string(),
+                    items.iter().map(|l| l.uri.clone()).collect(),
+                ));
+            },
+        )
+        .await;
+        // Priority order: scip's batch lands first despite being listed second.
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].0, "scip");
+        assert_eq!(batches[1].0, "lsp");
+        assert_eq!(total, 2, "cross-batch dup (idx.rs) counted once");
+        assert!(batches
+            .iter()
+            .all(|(_, uris)| uris.iter().all(|u| u != "file:///C:/idx.rs")
+                || batches[0].1.contains(&"file:///C:/idx.rs".to_string())));
     }
 
     #[test]

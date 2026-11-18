@@ -149,7 +149,10 @@ async fn install_from_github(
     dest_root: &Path,
 ) -> Result<InstallReport, LspError> {
     let repo = install.repo.clone().ok_or_else(|| {
-        LspError::NotAvailable(format!("`{}` declares github-release install without a repo", server.id))
+        LspError::NotAvailable(format!(
+            "`{}` declares github-release install without a repo",
+            server.id
+        ))
     })?;
     let tag = fetch_latest_tag(&repo).await?;
     let assets = fetch_release_assets(&repo, &tag).await?;
@@ -182,7 +185,10 @@ async fn install_from_github(
         .unwrap_or(&asset)
         .to_string();
     #[cfg(windows)]
-    let command = install_dir.join(format!("{base}.exe")).to_string_lossy().into_owned();
+    let command = install_dir
+        .join(format!("{base}.exe"))
+        .to_string_lossy()
+        .into_owned();
     #[cfg(not(windows))]
     let command = install_dir.join(&base).to_string_lossy().into_owned();
 
@@ -231,15 +237,12 @@ async fn github_client() -> reqwest::Client {
 async fn fetch_latest_tag(repo: &str) -> Result<String, LspError> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let client = github_client().await;
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| LspError::Protocol(format!("github release query failed for `{repo}`: {e}")))?;
-    let value: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| LspError::Protocol(format!("github release response invalid for `{repo}`: {e}")))?;
+    let resp = client.get(&url).send().await.map_err(|e| {
+        LspError::Protocol(format!("github release query failed for `{repo}`: {e}"))
+    })?;
+    let value: serde_json::Value = resp.json().await.map_err(|e| {
+        LspError::Protocol(format!("github release response invalid for `{repo}`: {e}"))
+    })?;
     value
         .get("tag_name")
         .and_then(|t| t.as_str())
@@ -250,15 +253,13 @@ async fn fetch_latest_tag(repo: &str) -> Result<String, LspError> {
 async fn fetch_release_assets(repo: &str, tag: &str) -> Result<Vec<String>, LspError> {
     let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
     let client = github_client().await;
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| LspError::Protocol(format!("github assets query failed for `{repo}`: {e}")))?;
-    let value: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| LspError::Protocol(format!("github assets response invalid for `{repo}`: {e}")))?;
+    let resp =
+        client.get(&url).send().await.map_err(|e| {
+            LspError::Protocol(format!("github assets query failed for `{repo}`: {e}"))
+        })?;
+    let value: serde_json::Value = resp.json().await.map_err(|e| {
+        LspError::Protocol(format!("github assets response invalid for `{repo}`: {e}"))
+    })?;
     let names = value
         .get("assets")
         .and_then(serde_json::Value::as_array)
@@ -270,7 +271,9 @@ async fn fetch_release_assets(repo: &str, tag: &str) -> Result<Vec<String>, LspE
         })
         .unwrap_or_default();
     if names.is_empty() {
-        return Err(LspError::Protocol(format!("github release `{repo}` {tag} lists no assets")));
+        return Err(LspError::Protocol(format!(
+            "github release `{repo}` {tag} lists no assets"
+        )));
     }
     Ok(names)
 }
@@ -296,7 +299,9 @@ fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
     hasher.update(bytes);
     let actual = format!("{:x}", hasher.finalize());
     if !actual.eq_ignore_ascii_case(expected_hex) {
-        return Err(format!("sha256 mismatch: expected {expected_hex}, got {actual}"));
+        return Err(format!(
+            "sha256 mismatch: expected {expected_hex}, got {actual}"
+        ));
     }
     Ok(())
 }
@@ -313,8 +318,9 @@ async fn extract_asset(bytes: &[u8], asset: &str, dest: &Path) -> Result<(), Lsp
         let base = asset.trim_end_matches(".gz");
         let mut decoder = flate2::read::GzDecoder::new(bytes);
         let mut out = Vec::new();
-        std::io::Read::read_to_end(&mut decoder, &mut out)
-            .map_err(|e| LspError::Protocol(format!("gzip decompress failed for `{asset}`: {e}")))?;
+        std::io::Read::read_to_end(&mut decoder, &mut out).map_err(|e| {
+            LspError::Protocol(format!("gzip decompress failed for `{asset}`: {e}"))
+        })?;
         let target = dest.join(base);
         tokio::fs::write(&target, &out)
             .await
@@ -328,8 +334,10 @@ async fn extract_asset(bytes: &[u8], asset: &str, dest: &Path) -> Result<(), Lsp
         let bytes_owned = bytes.to_vec();
         let dest_owned = dest.to_path_buf();
         let entries: Vec<(PathBuf, Vec<u8>, bool)> = tokio::task::spawn_blocking(move || {
-            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes_owned))
-                .map_err(|e| LspError::Protocol(format!("zip open failed for `{asset_owned}`: {e}")))?;
+            let mut archive =
+                zip::ZipArchive::new(std::io::Cursor::new(bytes_owned)).map_err(|e| {
+                    LspError::Protocol(format!("zip open failed for `{asset_owned}`: {e}"))
+                })?;
             let mut out: Vec<(PathBuf, Vec<u8>, bool)> = Vec::new();
             for i in 0..archive.len() {
                 let mut entry = archive
@@ -508,8 +516,12 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        extract_asset(buf.get_ref(), "tool-bundle.zip", &dir).await.unwrap();
-        let content = tokio::fs::read(dir.join("bin").join("tool.exe")).await.unwrap();
+        extract_asset(buf.get_ref(), "tool-bundle.zip", &dir)
+            .await
+            .unwrap();
+        let content = tokio::fs::read(dir.join("bin").join("tool.exe"))
+            .await
+            .unwrap();
         assert_eq!(content, b"zipped tool");
         std::fs::remove_dir_all(&dir).ok();
     }
