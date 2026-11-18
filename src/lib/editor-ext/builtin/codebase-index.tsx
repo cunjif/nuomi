@@ -55,22 +55,6 @@ const NAV_LANGUAGES = [
  * with an explicit notice instead of freezing the DOM. */
 const REFERENCES_PANEL_CAP = 500;
 
-/** `file://` LSP location URI → workspace-relative path (or null outside root). */
-async function lspUriToRelative(uri: string): Promise<string | null> {
-  try {
-    const ws = await ipc.getWorkspace();
-    const root = ws.root ?? "";
-    if (root === "") return null;
-    const { Uri } = await import("monaco-editor");
-    const fsPath = Uri.parse(uri).fsPath.replaceAll("\\", "/");
-    const normRoot = root.replaceAll("\\", "/").replace(/\/+$/, "");
-    if (!fsPath.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)) return null;
-    return fsPath.slice(normRoot.length + 1);
-  } catch {
-    return null;
-  }
-}
-
 function wordAt(model: Monaco.editor.ITextModel, position: Monaco.Position): string | null {
   const word = model.getWordAtPosition(position);
   return word === null ? null : word.word;
@@ -146,6 +130,12 @@ interface NavHit {
   text: string;
 }
 
+/** Wire shape of `lsp_references_stream` channel messages (ADR-0032 R4-3f;
+ * structural mirror of the bindings' LspRefStreamMessageDto). */
+type NavStreamMessage =
+  | { kind: "batch"; source: string; items: Array<{ uri: string; range: { start: { line: number } } }> }
+  | { kind: "done"; total: number };
+
 export interface NavPanelOptions {
   /** Result provenance shown as a badge: "lsp" (exact) vs "index" (local). */
   source?: string | null;
@@ -164,6 +154,10 @@ interface NavPanelState {
   /** Immediate display of a query still in flight (loading=true). */
   showLoading: (word: string) => void;
   show: (word: string, hits: NavHit[], opts?: NavPanelOptions) => void;
+  /** Stream mode (R4-3f): append a batch if the panel is still on this word. */
+  appendHits: (word: string, hits: NavHit[], source: string) => void;
+  /** Stream mode: close the stream with the server-side deduped total. */
+  finalize: (total: number, emitted: number) => void;
   /** Backfills a line snippet once fetched from disk. */
   updateHitText: (path: string, line: number, text: string) => void;
 }
@@ -186,6 +180,9 @@ export const useNavPanelStore = create<NavPanelState>((set) => ({
       loading: false,
       truncated: opts?.truncated ?? 0,
     }),
+  appendHits: (word, hits, source) =>
+    set((s) => (s.open && s.word === word ? { hits: [...s.hits, ...hits], source } : {})),
+  finalize: (total, emitted) => set({ loading: false, truncated: Math.max(0, total - emitted) }),
   updateHitText: (path, line, text) =>
     set((s) => ({
       hits: s.hits.map((h) => (h.path === path && h.line === line && h.text === "" ? { ...h, text } : h)),
@@ -358,10 +355,11 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
     void findReferencesAsync(word, model, position);
   };
 
-  /** Alt+F1 semantics (ADR-0032 R3): the exact LSP references result wins
+  /** Alt+F1 semantics (ADR-0032 R3/R4-3): the exact LSP references result wins
    * whenever the LS is usable (empty result = symbol genuinely has no
    * references); the local index is the fallback when LSP is blocked,
-   * unconfigured, or fails. Results beyond the panel cap are truncated. */
+   * unconfigured, or fails. Results stream in per-provider batches through a
+   * Tauri channel (R4-3f) — earlier providers land before slower ones. */
   async function findReferencesAsync(
     word: string,
     model: Monaco.editor.ITextModel | null,
@@ -374,28 +372,58 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
         const ws = await ipc.getWorkspace();
         const root = ws.root ?? "";
         if (root !== "") {
-          const nav = await ipc.lspReferences(language, `file:///${root.replaceAll("\\", "/")}`, model.uri.toString(), {
-            id: nextReqId(),
-            seq: seqOfDoc(model.uri.toString()),
-            line: position.lineNumber - 1,
-            character: position.column - 1,
-          });
-          const total = nav.items.length;
-          const capped = nav.items.slice(0, REFERENCES_PANEL_CAP);
-          const hits: NavHit[] = [];
-          for (const loc of capped) {
-            const relative = await lspUriToRelative(loc.uri);
-            if (relative === null) continue;
-            hits.push({ path: relative, line: loc.range.start.line, text: "" });
-          }
-          useNavPanelStore.getState().show(word, hits, {
-            source: nav.source,
-            truncated: Math.max(0, total - hits.length),
-          });
+          const rootUri = `file:///${root.replaceAll("\\", "/")}`;
+          const [{ Channel }, { Uri }] = await Promise.all([
+            import("@tauri-apps/api/core"),
+            import("monaco-editor"),
+          ]);
+          const normRoot = root.replaceAll("\\", "/").replace(/\/+$/, "");
+          const relativeOf = (uri: string): string | null => {
+            const fsPath = Uri.parse(uri).fsPath.replaceAll("\\", "/");
+            if (!fsPath.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)) return null;
+            return fsPath.slice(normRoot.length + 1);
+          };
+
+          const channel = new Channel<NavStreamMessage>();
+          let shown = 0;
+          let emitted = 0;
+          channel.onmessage = (msg) => {
+            if (msg.kind === "batch") {
+              const hits: NavHit[] = [];
+              for (const loc of msg.items) {
+                if (shown >= REFERENCES_PANEL_CAP) break;
+                const relative = relativeOf(loc.uri);
+                if (relative === null) continue;
+                hits.push({ path: relative, line: loc.range.start.line, text: "" });
+                shown += 1;
+                emitted += 1;
+              }
+              if (hits.length > 0) {
+                useNavPanelStore.getState().appendHits(word, hits, msg.source);
+              }
+            } else if (msg.kind === "done") {
+              const { finalize } = useNavPanelStore.getState();
+              finalize(msg.total, emitted);
+            }
+          };
+
+          await ipc.lspReferencesStream(
+            language,
+            rootUri,
+            model.uri.toString(),
+            {
+              id: nextReqId(),
+              seq: seqOfDoc(model.uri.toString()),
+              line: position.lineNumber - 1,
+              character: position.column - 1,
+            },
+            channel,
+          );
           return;
         }
       } catch {
         // LSP failed — fall through to the local index.
+        useNavPanelStore.getState().close();
       }
     }
     useNavPanelStore.getState().show(word, toNavHits(getWorkspaceIndex().data?.references.get(word) ?? []), {
