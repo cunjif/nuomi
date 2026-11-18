@@ -1,16 +1,17 @@
-//! LSP IPC commands (ADR-0027 L2 / ADR-0032 R1): thin validation + forwarding
-//! to LspManager.
+//! LSP IPC commands (ADR-0027 L2 / ADR-0032 R1+R2): thin validation +
+//! forwarding to LspManager.
 //!
-//! All commands follow the same pattern as commands.rs: `impl_*` free functions
-//! testable without a Tauri runtime, returning `Result<T, IpcError>`.
-//!
-//! ADR-0032 R1 contract:
-//! - Every query carries `id` (frontend-generated, drives `lsp_cancel`) and
-//!   `seq` (the document sync the frontend has last sent). Queries wait up to
-//!   500ms for `seq` to be applied before hitting the server (`ContentModified`
-//!   on timeout), and can be cancelled via the manager's token table.
-//! - `did_change` carries incremental `contentChanges` + `seq`; the DocStore
-//!   applies them in seq order and mirrors the text (reorder-safe).
+//! ADR-0032 R2 contract:
+//! - Query parameters collapse into request structs (`LspPosReq` & co), so
+//!   the flat-parameter era (and its `too_many_arguments` waivers) is over.
+//! - The seven hover/navigation commands return semantic DTOs normalized in
+//!   core (`HoverDto` Markdown blocks, `LocationDto`, `DocSymbolDto`,
+//!   `WsSymbolDto`) wrapped in `NavResult` (`source` + `precision`) — IPC
+//!   consumers never see LSP union shapes.
+//! - Every query carries `id` (drives `lsp_cancel`) and `seq` (the document
+//!   sync the frontend last sent; 500ms wait → ContentModified on timeout).
+//! - completion/signatureHelp/formatting/codeAction/rename/prepareRename
+//!   still return the raw LSP JSON value (DTO-ification deferred).
 
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -18,14 +19,252 @@ use std::sync::Arc;
 
 use nuomi_core::lsp::{
     docstore::ContentChange,
+    mux::LocationKind,
+    provider::{NavRequest, WsSymbolRequest},
     types::{LspLanguageId, LspServerConfig, LspServerStatus},
-    ConfigSource, LspClient, LspError, LspManager,
+    ConfigSource, DocSymbolDto, HoverDto, LocationDto, LspClient, LspError, LspManager, NavResult,
+    Precision, WsSymbolDto,
 };
 
 use crate::ipc_error::IpcError;
 use crate::state::AppState;
 
-// ---------- DTOs ----------
+// ---------- request DTOs ----------
+
+/// Position query: `hover` / `definition` / `references` / `signatureHelp` /
+/// `prepareRename` / `typeDefinition` / `implementation` / `completion`.
+#[derive(Debug, Clone, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspPosReq {
+    pub id: u64,
+    pub seq: u64,
+    pub line: u32,
+    pub character: u32,
+}
+
+/// Whole-document query: `formatting` / `documentSymbols` (the latter is a
+/// navigation command and goes through the mux).
+#[derive(Debug, Clone, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspDocReq {
+    pub id: u64,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspRenameReq {
+    pub id: u64,
+    pub seq: u64,
+    pub line: u32,
+    pub character: u32,
+    pub new_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspCodeActionReq {
+    pub id: u64,
+    pub seq: u64,
+    pub line: u32,
+    pub character: u32,
+    pub diagnostics: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspWsSymbolReq {
+    pub id: u64,
+    pub query: String,
+}
+
+// ---------- result DTOs (specta mirrors of core lsp/dto.rs) ----------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, specta::Type, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum LspPrecisionDto {
+    Precise,
+    SearchBased,
+}
+
+impl From<Precision> for LspPrecisionDto {
+    fn from(p: Precision) -> Self {
+        match p {
+            Precision::Precise => Self::Precise,
+            Precision::SearchBased => Self::SearchBased,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspPositionDto {
+    pub line: u32,
+    pub character: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspRangeDto {
+    pub start: LspPositionDto,
+    pub end: LspPositionDto,
+}
+
+impl From<nuomi_core::lsp::dto::RangeDto> for LspRangeDto {
+    fn from(r: nuomi_core::lsp::dto::RangeDto) -> Self {
+        Self {
+            start: LspPositionDto {
+                line: r.start.line,
+                character: r.start.character,
+            },
+            end: LspPositionDto {
+                line: r.end.line,
+                character: r.end.character,
+            },
+        }
+    }
+}
+
+/// Hover normalized to Markdown blocks (design §7.4): the frontend renders
+/// `contents` as-is — no LSP union shapes ever cross the IPC boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspHoverDto {
+    pub source: String,
+    pub precision: LspPrecisionDto,
+    pub contents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<LspRangeDto>,
+}
+
+impl From<HoverDto> for LspHoverDto {
+    fn from(h: HoverDto) -> Self {
+        Self {
+            source: h.source,
+            precision: h.precision.into(),
+            contents: h.contents,
+            range: h.range.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspLocationDto {
+    pub uri: String,
+    pub range: LspRangeDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_selection_range: Option<LspRangeDto>,
+}
+
+impl From<LocationDto> for LspLocationDto {
+    fn from(l: LocationDto) -> Self {
+        Self {
+            uri: l.uri,
+            range: l.range.into(),
+            origin_selection_range: l.origin_selection_range.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspDocSymbolDto {
+    pub name: String,
+    pub kind: i64,
+    pub range: LspRangeDto,
+    pub selection_range: LspRangeDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub children: Vec<LspDocSymbolDto>,
+}
+
+impl From<DocSymbolDto> for LspDocSymbolDto {
+    fn from(s: DocSymbolDto) -> Self {
+        Self {
+            name: s.name,
+            kind: s.kind,
+            range: s.range.into(),
+            selection_range: s.selection_range.into(),
+            detail: s.detail,
+            children: s.children.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspWsSymbolDto {
+    pub name: String,
+    pub kind: i64,
+    pub location: LspLocationDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
+}
+
+impl From<WsSymbolDto> for LspWsSymbolDto {
+    fn from(s: WsSymbolDto) -> Self {
+        Self {
+            name: s.name,
+            kind: s.kind,
+            location: s.location.into(),
+            container_name: s.container_name,
+        }
+    }
+}
+
+/// Navigation wrapper: who produced it (`source`) and how exact it is
+/// (`precision`) — the UI renders an "approximate result" badge for
+/// searchBased sources.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspNavLocationsDto {
+    pub source: String,
+    pub precision: LspPrecisionDto,
+    pub items: Vec<LspLocationDto>,
+}
+
+fn nav_locations(r: NavResult<LocationDto>) -> LspNavLocationsDto {
+    LspNavLocationsDto {
+        source: r.source,
+        precision: r.precision.into(),
+        items: r.items.into_iter().map(Into::into).collect(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspNavDocSymbolsDto {
+    pub source: String,
+    pub precision: LspPrecisionDto,
+    pub items: Vec<LspDocSymbolDto>,
+}
+
+fn nav_doc_symbols(r: NavResult<DocSymbolDto>) -> LspNavDocSymbolsDto {
+    LspNavDocSymbolsDto {
+        source: r.source,
+        precision: r.precision.into(),
+        items: r.items.into_iter().map(Into::into).collect(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspNavWsSymbolsDto {
+    pub source: String,
+    pub precision: LspPrecisionDto,
+    pub items: Vec<LspWsSymbolDto>,
+}
+
+fn nav_ws_symbols(r: NavResult<WsSymbolDto>) -> LspNavWsSymbolsDto {
+    LspNavWsSymbolsDto {
+        source: r.source,
+        precision: r.precision.into(),
+        items: r.items.into_iter().map(Into::into).collect(),
+    }
+}
+
+// ---------- config DTOs (unchanged since ADR-0027) ----------
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 pub struct LspServerConfigDto {
@@ -94,6 +333,27 @@ impl From<(LspLanguageId, LspServerStatus)> for LspServerStatusDto {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+pub struct ConfigSourceDto {
+    pub language: String,
+    pub source: String,
+}
+
+impl From<(LspLanguageId, ConfigSource)> for ConfigSourceDto {
+    fn from((lang, source): (LspLanguageId, ConfigSource)) -> Self {
+        let source = match source {
+            ConfigSource::User => "user",
+            ConfigSource::AutoDetected => "autodetected",
+            ConfigSource::Default => "default",
+            ConfigSource::None => "none",
+        };
+        Self {
+            language: lang.as_str().to_string(),
+            source: source.to_string(),
+        }
+    }
+}
+
 /// One incremental content change. `range = [startLine, startCharacter,
 /// endLine, endCharacter]` (0-based, UTF-16); `null` range = full-text
 /// replacement.
@@ -138,27 +398,6 @@ pub async fn impl_lsp_set_config(
 pub async fn impl_lsp_get_statuses(state: &AppState) -> Result<Vec<LspServerStatusDto>, IpcError> {
     let statuses = state.lsp_manager.all_statuses().await;
     Ok(statuses.into_iter().map(Into::into).collect())
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
-pub struct ConfigSourceDto {
-    pub language: String,
-    pub source: String,
-}
-
-impl From<(LspLanguageId, ConfigSource)> for ConfigSourceDto {
-    fn from((lang, source): (LspLanguageId, ConfigSource)) -> Self {
-        let source = match source {
-            ConfigSource::User => "user",
-            ConfigSource::AutoDetected => "autodetected",
-            ConfigSource::Default => "default",
-            ConfigSource::None => "none",
-        };
-        Self {
-            language: lang.as_str().to_string(),
-            source: source.to_string(),
-        }
-    }
 }
 
 /// Force re-detection for a language, returning the newly detected config.
@@ -225,15 +464,13 @@ pub async fn impl_lsp_log_tail(state: &AppState, n: usize) -> Result<Vec<String>
     Ok(state.lsp_manager.log_tail(n).await)
 }
 
-// ---------- cancellation ----------
-
 /// Cancel an in-flight request by its frontend-issued id.
 pub async fn impl_lsp_cancel(state: &AppState, id: u64) -> Result<(), IpcError> {
     state.lsp_manager.cancel_request(id).await;
     Ok(())
 }
 
-// ---------- request-response commands (forward to LS) ----------
+// ---------- shared query plumbing ----------
 
 async fn get_client(
     state: &AppState,
@@ -249,9 +486,9 @@ async fn get_client(
 }
 
 /// Shared query path: wait for the frontend's document sync to be applied,
-/// then run the request under the cancellation token registered for `id`.
-/// Cancelling the token aborts the task; the server-side computation is
-/// abandoned (its late response is dropped by the client reader).
+/// then run the request under the cancellation token registered for the
+/// request id. Cancelling aborts the task; the server-side computation is
+/// abandoned (late responses are dropped by the client reader).
 async fn run_cancellable<F, T>(
     state: &AppState,
     id: u64,
@@ -278,38 +515,37 @@ where
     result.map_err(IpcError::from)
 }
 
-pub async fn impl_lsp_completion(
-    state: &AppState,
-    language: String,
-    root_uri: String,
-    uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
-) -> Result<serde_json::Value, IpcError> {
-    let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, id, &uri, seq, |uri| async move {
-        client.completion(&uri, line, character).await
-    })
-    .await
+fn nav_request(uri: String, req: &LspPosReq) -> NavRequest {
+    NavRequest {
+        uri,
+        line: req.line,
+        character: req.character,
+    }
 }
+
+// ---------- hover / navigation commands (DTO, through the mux) ----------
 
 pub async fn impl_lsp_hover(
     state: &AppState,
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
-) -> Result<serde_json::Value, IpcError> {
-    let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, id, &uri, seq, |uri| async move {
-        client.hover(&uri, line, character).await
+    req: LspPosReq,
+) -> Result<Vec<LspHoverDto>, IpcError> {
+    let lang = LspLanguageId::new(&language);
+    let root = root_uri.clone();
+    let hovers = run_cancellable(state, req.id, &uri, req.seq, |uri| {
+        let lang = lang.clone();
+        let root = root.clone();
+        async move {
+            state
+                .lsp_manager
+                .nav_hover(&lang, &root, &nav_request(uri, &req))
+                .await
+        }
     })
-    .await
+    .await?;
+    Ok(hovers.into_iter().map(Into::into).collect())
 }
 
 pub async fn impl_lsp_definition(
@@ -317,16 +553,77 @@ pub async fn impl_lsp_definition(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
-) -> Result<serde_json::Value, IpcError> {
-    let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, id, &uri, seq, |uri| async move {
-        client.definition(&uri, line, character).await
-    })
+    req: LspPosReq,
+) -> Result<Option<LspNavLocationsDto>, IpcError> {
+    nav_locations_command(
+        state,
+        language,
+        root_uri,
+        uri,
+        req,
+        LocationKind::Definition,
+    )
     .await
+}
+
+pub async fn impl_lsp_type_definition(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspPosReq,
+) -> Result<Option<LspNavLocationsDto>, IpcError> {
+    nav_locations_command(
+        state,
+        language,
+        root_uri,
+        uri,
+        req,
+        LocationKind::TypeDefinition,
+    )
+    .await
+}
+
+pub async fn impl_lsp_implementation(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspPosReq,
+) -> Result<Option<LspNavLocationsDto>, IpcError> {
+    nav_locations_command(
+        state,
+        language,
+        root_uri,
+        uri,
+        req,
+        LocationKind::Implementation,
+    )
+    .await
+}
+
+async fn nav_locations_command(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspPosReq,
+    kind: LocationKind,
+) -> Result<Option<LspNavLocationsDto>, IpcError> {
+    let lang = LspLanguageId::new(&language);
+    let root = root_uri.clone();
+    let result = run_cancellable(state, req.id, &uri, req.seq, |uri| {
+        let lang = lang.clone();
+        let root = root.clone();
+        async move {
+            state
+                .lsp_manager
+                .nav_locations(&lang, &root, kind, &nav_request(uri, &req))
+                .await
+        }
+    })
+    .await?;
+    Ok(result.map(nav_locations))
 }
 
 pub async fn impl_lsp_references(
@@ -334,14 +631,87 @@ pub async fn impl_lsp_references(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
+    req: LspPosReq,
+) -> Result<LspNavLocationsDto, IpcError> {
+    let lang = LspLanguageId::new(&language);
+    let root = root_uri.clone();
+    let result = run_cancellable(state, req.id, &uri, req.seq, |uri| {
+        let lang = lang.clone();
+        let root = root.clone();
+        async move {
+            state
+                .lsp_manager
+                .nav_references(&lang, &root, &nav_request(uri, &req))
+                .await
+        }
+    })
+    .await?;
+    Ok(nav_locations(result))
+}
+
+pub async fn impl_lsp_document_symbols(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspDocReq,
+) -> Result<LspNavDocSymbolsDto, IpcError> {
+    let lang = LspLanguageId::new(&language);
+    let root = root_uri.clone();
+    let result = run_cancellable(state, req.id, &uri, req.seq, |uri| {
+        let lang = lang.clone();
+        let root = root.clone();
+        async move {
+            state
+                .lsp_manager
+                .nav_document_symbols(
+                    &lang,
+                    &root,
+                    &NavRequest {
+                        uri,
+                        line: 0,
+                        character: 0,
+                    },
+                )
+                .await
+        }
+    })
+    .await?;
+    Ok(nav_doc_symbols(result))
+}
+
+pub async fn impl_lsp_workspace_symbols(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    req: LspWsSymbolReq,
+) -> Result<LspNavWsSymbolsDto, IpcError> {
+    let lang = LspLanguageId::new(&language);
+    let ws_req = WsSymbolRequest {
+        query: req.query.clone(),
+    };
+    let token = state.lsp_manager.register_cancel(req.id).await;
+    let result = tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(LspError::Cancelled),
+        r = state.lsp_manager.nav_workspace_symbols(&lang, &root_uri, &ws_req) => r,
+    };
+    state.lsp_manager.unregister_cancel(req.id).await;
+    result.map(nav_ws_symbols).map_err(IpcError::from)
+}
+
+// ---------- raw-JSON commands (DTO-ification deferred) ----------
+
+pub async fn impl_lsp_completion(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspPosReq,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, id, &uri, seq, |uri| async move {
-        client.references(&uri, line, character).await
+    run_cancellable(state, req.id, &uri, req.seq, |uri| async move {
+        client.completion(&uri, req.line, req.character).await
     })
     .await
 }
@@ -351,14 +721,11 @@ pub async fn impl_lsp_signature_help(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
+    req: LspPosReq,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, id, &uri, seq, |uri| async move {
-        client.signature_help(&uri, line, character).await
+    run_cancellable(state, req.id, &uri, req.seq, |uri| async move {
+        client.signature_help(&uri, req.line, req.character).await
     })
     .await
 }
@@ -368,27 +735,11 @@ pub async fn impl_lsp_formatting(
     language: String,
     root_uri: String,
     uri: String,
-    id: u64,
-    seq: u64,
+    req: LspDocReq,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, id, &uri, seq, |uri| async move {
+    run_cancellable(state, req.id, &uri, req.seq, |uri| async move {
         client.formatting(&uri).await
-    })
-    .await
-}
-
-pub async fn impl_lsp_document_symbols(
-    state: &AppState,
-    language: String,
-    root_uri: String,
-    uri: String,
-    id: u64,
-    seq: u64,
-) -> Result<serde_json::Value, IpcError> {
-    let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, id, &uri, seq, |uri| async move {
-        client.document_symbols(&uri).await
     })
     .await
 }
@@ -398,14 +749,11 @@ pub async fn impl_lsp_prepare_rename(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
+    req: LspPosReq,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, id, &uri, seq, |uri| async move {
-        client.prepare_rename(&uri, line, character).await
+    run_cancellable(state, req.id, &uri, req.seq, |uri| async move {
+        client.prepare_rename(&uri, req.line, req.character).await
     })
     .await
 }
@@ -415,64 +763,13 @@ pub async fn impl_lsp_rename(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    new_name: String,
-    id: u64,
-    seq: u64,
+    req: LspRenameReq,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, id, &uri, seq, |uri| async move {
-        client.rename(&uri, line, character, &new_name).await
-    })
-    .await
-}
-
-pub async fn impl_lsp_workspace_symbols(
-    state: &AppState,
-    language: String,
-    root_uri: String,
-    query: String,
-    id: u64,
-) -> Result<serde_json::Value, IpcError> {
-    let client = get_client(state, &language, &root_uri).await?;
-    // Workspace-level query: no document seq to wait for.
-    state.lsp_manager.register_cancel(id).await;
-    let result = client.workspace_symbol(&query).await;
-    state.lsp_manager.unregister_cancel(id).await;
-    result.map_err(IpcError::from)
-}
-
-pub async fn impl_lsp_type_definition(
-    state: &AppState,
-    language: String,
-    root_uri: String,
-    uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
-) -> Result<serde_json::Value, IpcError> {
-    let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, id, &uri, seq, |uri| async move {
-        client.type_definition(&uri, line, character).await
-    })
-    .await
-}
-
-pub async fn impl_lsp_implementation(
-    state: &AppState,
-    language: String,
-    root_uri: String,
-    uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
-) -> Result<serde_json::Value, IpcError> {
-    let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, id, &uri, seq, |uri| async move {
-        client.implementation(&uri, line, character).await
+    run_cancellable(state, req.id, &uri, req.seq, |uri| async move {
+        client
+            .rename(&uri, req.line, req.character, &req.new_name)
+            .await
     })
     .await
 }
@@ -482,15 +779,13 @@ pub async fn impl_lsp_code_action(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    diagnostics: serde_json::Value,
-    id: u64,
-    seq: u64,
+    req: LspCodeActionReq,
 ) -> Result<serde_json::Value, IpcError> {
     let client = get_client(state, &language, &root_uri).await?;
-    run_cancellable(state, id, &uri, seq, |uri| async move {
-        client.code_action(&uri, line, character, diagnostics).await
+    run_cancellable(state, req.id, &uri, req.seq, |uri| async move {
+        client
+            .code_action(&uri, req.line, req.character, req.diagnostics)
+            .await
     })
     .await
 }

@@ -68,6 +68,10 @@ import type {
   TeamPlanDto,
   WorkDirectoryDto,
   WorkspaceEntryDto,
+  LspHoverDto,
+  LspNavLocationsDto,
+  LspNavDocSymbolsDto,
+  LspNavWsSymbolsDto,
 } from "./bindings.gen";
 import type { commands as Commands } from "./bindings.gen";
 import { listDir, nextId, tdState } from "./test-double-state";
@@ -2143,43 +2147,43 @@ export function testDoubleCommands(): CommandSet {
     async lspCancel(_id: number) {
       return ok(null);
     },
-    async lspCompletion(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
+    async lspCompletion(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
       return ok(null);
     },
-    async lspHover(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
+    async lspHover(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
+      return ok([] as LspHoverDto[]);
+    },
+    async lspDefinition(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
+      return ok(null as LspNavLocationsDto | null);
+    },
+    async lspReferences(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
+      return ok({ source: "lsp", precision: "precise", items: [] } as LspNavLocationsDto);
+    },
+    async lspSignatureHelp(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
       return ok(null);
     },
-    async lspDefinition(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
+    async lspFormatting(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number }) {
       return ok(null);
     },
-    async lspReferences(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
+    async lspDocumentSymbols(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number }) {
+      return ok({ source: "lsp", precision: "precise", items: [] } as LspNavDocSymbolsDto);
+    },
+    async lspPrepareRename(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
       return ok(null);
     },
-    async lspSignatureHelp(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
+    async lspRename(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number; newName: string }) {
       return ok(null);
     },
-    async lspFormatting(_language: string, _rootUri: string, _uri: string, _id: number, _seq: number) {
-      return ok(null);
+    async lspWorkspaceSymbols(_language: string, _rootUri: string, _req: { id: number; query: string }) {
+      return ok({ source: "lsp", precision: "precise", items: [] } as LspNavWsSymbolsDto);
     },
-    async lspDocumentSymbols(_language: string, _rootUri: string, _uri: string, _id: number, _seq: number) {
-      return ok(null);
+    async lspTypeDefinition(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
+      return ok(null as LspNavLocationsDto | null);
     },
-    async lspPrepareRename(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
-      return ok(null);
+    async lspImplementation(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
+      return ok(null as LspNavLocationsDto | null);
     },
-    async lspRename(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _newName: string, _id: number, _seq: number) {
-      return ok(null);
-    },
-    async lspWorkspaceSymbols(_language: string, _rootUri: string, _query: string, _id: number) {
-      return ok([]);
-    },
-    async lspTypeDefinition(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
-      return ok(null);
-    },
-    async lspImplementation(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _id: number, _seq: number) {
-      return ok(null);
-    },
-    async lspCodeAction(_language: string, _rootUri: string, _uri: string, _line: number, _character: number, _diagnostics: unknown, _id: number, _seq: number) {
+    async lspCodeAction(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number; diagnostics: unknown }) {
       return ok([]);
     },
     async lspDidOpen(_language: string, _rootUri: string, _uri: string, _languageId: string, _seq: number, _text: string) {

@@ -2158,13 +2158,9 @@ pub async fn lsp_completion(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
+    req: lsp_commands::LspPosReq,
 ) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_completion(&state, language, root_uri, uri, line, character, id, seq)
-        .await
+    lsp_commands::impl_lsp_completion(&state, language, root_uri, uri, req).await
 }
 
 #[tauri::command]
@@ -2174,12 +2170,9 @@ pub async fn lsp_hover(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
-) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_hover(&state, language, root_uri, uri, line, character, id, seq).await
+    req: lsp_commands::LspPosReq,
+) -> Result<Vec<lsp_commands::LspHoverDto>, IpcError> {
+    lsp_commands::impl_lsp_hover(&state, language, root_uri, uri, req).await
 }
 
 #[tauri::command]
@@ -2189,13 +2182,9 @@ pub async fn lsp_definition(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
-) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_definition(&state, language, root_uri, uri, line, character, id, seq)
-        .await
+    req: lsp_commands::LspPosReq,
+) -> Result<Option<lsp_commands::LspNavLocationsDto>, IpcError> {
+    lsp_commands::impl_lsp_definition(&state, language, root_uri, uri, req).await
 }
 
 #[tauri::command]
@@ -2205,13 +2194,9 @@ pub async fn lsp_references(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
-) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_references(&state, language, root_uri, uri, line, character, id, seq)
-        .await
+    req: lsp_commands::LspPosReq,
+) -> Result<lsp_commands::LspNavLocationsDto, IpcError> {
+    lsp_commands::impl_lsp_references(&state, language, root_uri, uri, req).await
 }
 
 #[tauri::command]
@@ -2221,13 +2206,9 @@ pub async fn lsp_signature_help(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
+    req: lsp_commands::LspPosReq,
 ) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_signature_help(&state, language, root_uri, uri, line, character, id, seq)
-        .await
+    lsp_commands::impl_lsp_signature_help(&state, language, root_uri, uri, req).await
 }
 
 #[tauri::command]
@@ -2237,10 +2218,9 @@ pub async fn lsp_formatting(
     language: String,
     root_uri: String,
     uri: String,
-    id: u64,
-    seq: u64,
+    req: lsp_commands::LspDocReq,
 ) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_formatting(&state, language, root_uri, uri, id, seq).await
+    lsp_commands::impl_lsp_formatting(&state, language, root_uri, uri, req).await
 }
 
 #[tauri::command]
@@ -2250,10 +2230,9 @@ pub async fn lsp_document_symbols(
     language: String,
     root_uri: String,
     uri: String,
-    id: u64,
-    seq: u64,
-) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_document_symbols(&state, language, root_uri, uri, id, seq).await
+    req: lsp_commands::LspDocReq,
+) -> Result<lsp_commands::LspNavDocSymbolsDto, IpcError> {
+    lsp_commands::impl_lsp_document_symbols(&state, language, root_uri, uri, req).await
 }
 
 #[tauri::command]
@@ -2263,13 +2242,9 @@ pub async fn lsp_prepare_rename(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
+    req: lsp_commands::LspPosReq,
 ) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_prepare_rename(&state, language, root_uri, uri, line, character, id, seq)
-        .await
+    lsp_commands::impl_lsp_prepare_rename(&state, language, root_uri, uri, req).await
 }
 
 #[tauri::command]
@@ -2279,16 +2254,9 @@ pub async fn lsp_rename(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    new_name: String,
-    id: u64,
-    seq: u64,
+    req: lsp_commands::LspRenameReq,
 ) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_rename(
-        &state, language, root_uri, uri, line, character, new_name, id, seq,
-    )
-    .await
+    lsp_commands::impl_lsp_rename(&state, language, root_uri, uri, req).await
 }
 
 #[tauri::command]
@@ -2297,10 +2265,9 @@ pub async fn lsp_workspace_symbols(
     state: tauri::State<'_, AppState>,
     language: String,
     root_uri: String,
-    query: String,
-    id: u64,
-) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_workspace_symbols(&state, language, root_uri, query, id).await
+    req: lsp_commands::LspWsSymbolReq,
+) -> Result<lsp_commands::LspNavWsSymbolsDto, IpcError> {
+    lsp_commands::impl_lsp_workspace_symbols(&state, language, root_uri, req).await
 }
 
 #[tauri::command]
@@ -2310,15 +2277,9 @@ pub async fn lsp_type_definition(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
-) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_type_definition(
-        &state, language, root_uri, uri, line, character, id, seq,
-    )
-    .await
+    req: lsp_commands::LspPosReq,
+) -> Result<Option<lsp_commands::LspNavLocationsDto>, IpcError> {
+    lsp_commands::impl_lsp_type_definition(&state, language, root_uri, uri, req).await
 }
 
 #[tauri::command]
@@ -2328,13 +2289,9 @@ pub async fn lsp_implementation(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    id: u64,
-    seq: u64,
-) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_implementation(&state, language, root_uri, uri, line, character, id, seq)
-        .await
+    req: lsp_commands::LspPosReq,
+) -> Result<Option<lsp_commands::LspNavLocationsDto>, IpcError> {
+    lsp_commands::impl_lsp_implementation(&state, language, root_uri, uri, req).await
 }
 
 #[tauri::command]
@@ -2344,24 +2301,9 @@ pub async fn lsp_code_action(
     language: String,
     root_uri: String,
     uri: String,
-    line: u32,
-    character: u32,
-    diagnostics: serde_json::Value,
-    id: u64,
-    seq: u64,
+    req: lsp_commands::LspCodeActionReq,
 ) -> Result<serde_json::Value, IpcError> {
-    lsp_commands::impl_lsp_code_action(
-        &state,
-        language,
-        root_uri,
-        uri,
-        line,
-        character,
-        diagnostics,
-        id,
-        seq,
-    )
-    .await
+    lsp_commands::impl_lsp_code_action(&state, language, root_uri, uri, req).await
 }
 
 #[tauri::command]

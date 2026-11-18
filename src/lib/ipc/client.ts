@@ -58,6 +58,11 @@ import {
   type LspServerConfigDto,
   type LspServerStatusDto,
   type LspContentChangeDto,
+  type LspPosReq,
+  type LspDocReq,
+  type LspRenameReq,
+  type LspCodeActionReq,
+  type LspWsSymbolReq,
   type ConfigSourceDto,
 } from "./bindings.gen";
 
@@ -464,32 +469,32 @@ export const ipc = {
   lspRestart: (language: string, rootUri: string) => unwrap(current.lspRestart(language, rootUri)),
   lspLogTail: (n: number) => unwrap(current.lspLogTail(n)),
   lspCancel: (id: number) => unwrap(current.lspCancel(id)),
-  lspCompletion: (language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) =>
-    unwrap(current.lspCompletion(language, rootUri, uri, line, character, id, seq)),
-  lspHover: (language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) =>
-    unwrap(current.lspHover(language, rootUri, uri, line, character, id, seq)),
-  lspDefinition: (language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) =>
-    unwrap(current.lspDefinition(language, rootUri, uri, line, character, id, seq)),
-  lspReferences: (language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) =>
-    unwrap(current.lspReferences(language, rootUri, uri, line, character, id, seq)),
-  lspSignatureHelp: (language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) =>
-    unwrap(current.lspSignatureHelp(language, rootUri, uri, line, character, id, seq)),
-  lspFormatting: (language: string, rootUri: string, uri: string, id: number, seq: number) =>
-    unwrap(current.lspFormatting(language, rootUri, uri, id, seq)),
-  lspDocumentSymbols: (language: string, rootUri: string, uri: string, id: number, seq: number) =>
-    unwrap(current.lspDocumentSymbols(language, rootUri, uri, id, seq)),
-  lspPrepareRename: (language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) =>
-    unwrap(current.lspPrepareRename(language, rootUri, uri, line, character, id, seq)),
-  lspRename: (language: string, rootUri: string, uri: string, line: number, character: number, newName: string, id: number, seq: number) =>
-    unwrap(current.lspRename(language, rootUri, uri, line, character, newName, id, seq)),
-  lspWorkspaceSymbols: (language: string, rootUri: string, query: string, id: number) =>
-    unwrap(current.lspWorkspaceSymbols(language, rootUri, query, id)),
-  lspTypeDefinition: (language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) =>
-    unwrap(current.lspTypeDefinition(language, rootUri, uri, line, character, id, seq)),
-  lspImplementation: (language: string, rootUri: string, uri: string, line: number, character: number, id: number, seq: number) =>
-    unwrap(current.lspImplementation(language, rootUri, uri, line, character, id, seq)),
-  lspCodeAction: (language: string, rootUri: string, uri: string, line: number, character: number, diagnostics: JsonValue, id: number, seq: number) =>
-    unwrap(current.lspCodeAction(language, rootUri, uri, line, character, diagnostics, id, seq)),
+  lspCompletion: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
+    unwrap(current.lspCompletion(language, rootUri, uri, req)),
+  lspHover: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
+    unwrap(current.lspHover(language, rootUri, uri, req)),
+  lspDefinition: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
+    unwrap(current.lspDefinition(language, rootUri, uri, req)),
+  lspReferences: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
+    unwrap(current.lspReferences(language, rootUri, uri, req)),
+  lspSignatureHelp: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
+    unwrap(current.lspSignatureHelp(language, rootUri, uri, req)),
+  lspFormatting: (language: string, rootUri: string, uri: string, req: LspDocReq) =>
+    unwrap(current.lspFormatting(language, rootUri, uri, req)),
+  lspDocumentSymbols: (language: string, rootUri: string, uri: string, req: LspDocReq) =>
+    unwrap(current.lspDocumentSymbols(language, rootUri, uri, req)),
+  lspPrepareRename: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
+    unwrap(current.lspPrepareRename(language, rootUri, uri, req)),
+  lspRename: (language: string, rootUri: string, uri: string, req: LspRenameReq) =>
+    unwrap(current.lspRename(language, rootUri, uri, req)),
+  lspWorkspaceSymbols: (language: string, rootUri: string, req: LspWsSymbolReq) =>
+    unwrap(current.lspWorkspaceSymbols(language, rootUri, req)),
+  lspTypeDefinition: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
+    unwrap(current.lspTypeDefinition(language, rootUri, uri, req)),
+  lspImplementation: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
+    unwrap(current.lspImplementation(language, rootUri, uri, req)),
+  lspCodeAction: (language: string, rootUri: string, uri: string, req: LspCodeActionReq) =>
+    unwrap(current.lspCodeAction(language, rootUri, uri, req)),
   lspDidOpen: (language: string, rootUri: string, uri: string, languageId: string, seq: number, text: string) =>
     unwrap(current.lspDidOpen(language, rootUri, uri, languageId, seq, text)),
   lspDidChange: (language: string, rootUri: string, uri: string, seq: number, changes: LspContentChangeDto[]) =>

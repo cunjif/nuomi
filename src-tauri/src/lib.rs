@@ -9,16 +9,11 @@
 pub mod commands;
 mod events;
 mod ipc_error;
-// LSP IPC shells keep flat per-field command parameters (Tauri contract form,
-// ADR-0032 R1 adds id/seq to every query); the parameter-count lint is waived
-// module-wide and collapses back when R2 DTO-ifies these signatures.
-#[allow(clippy::too_many_arguments)]
 pub mod lsp_commands;
 pub mod notifier;
 pub mod schedule_dispatcher;
 pub mod shell_resilience;
 pub mod state;
-#[allow(clippy::too_many_arguments)]
 mod tauri_cmds;
 
 pub use ipc_error::{codes, IpcError};
