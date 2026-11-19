@@ -2230,6 +2230,47 @@ pub async fn lsp_incoming_calls(
     lsp_commands::impl_lsp_incoming_calls(&state, language, root_uri, uri, req, item).await
 }
 
+/// Type hierarchy (ADR-0032 R4-12): type item(s) at the cursor.
+#[tauri::command]
+#[specta::specta]
+pub async fn lsp_prepare_type_hierarchy(
+    state: tauri::State<'_, AppState>,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: lsp_commands::LspPosReq,
+) -> Result<Vec<lsp_commands::LspCallHierarchyItemDto>, IpcError> {
+    lsp_commands::impl_lsp_prepare_type_hierarchy(&state, language, root_uri, uri, req).await
+}
+
+/// Type hierarchy: parents of the prepared type item.
+#[tauri::command]
+#[specta::specta]
+pub async fn lsp_supertypes(
+    state: tauri::State<'_, AppState>,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: lsp_commands::LspPosReq,
+    item: lsp_commands::LspCallHierarchyItemDto,
+) -> Result<Vec<lsp_commands::LspCallHierarchyItemDto>, IpcError> {
+    lsp_commands::impl_lsp_supertypes(&state, language, root_uri, uri, req, item).await
+}
+
+/// Type hierarchy: children of the prepared type item.
+#[tauri::command]
+#[specta::specta]
+pub async fn lsp_subtypes(
+    state: tauri::State<'_, AppState>,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: lsp_commands::LspPosReq,
+    item: lsp_commands::LspCallHierarchyItemDto,
+) -> Result<Vec<lsp_commands::LspCallHierarchyItemDto>, IpcError> {
+    lsp_commands::impl_lsp_subtypes(&state, language, root_uri, uri, req, item).await
+}
+
 /// Call hierarchy: callees of the prepared item.
 #[tauri::command]
 #[specta::specta]

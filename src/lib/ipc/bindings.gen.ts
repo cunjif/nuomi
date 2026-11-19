@@ -1907,6 +1907,39 @@ async lspOutgoingCalls(language: string, rootUri: string, uri: string, req: LspP
 }
 },
 /**
+ * Type hierarchy (ADR-0032 R4-12): type item(s) at the cursor.
+ */
+async lspPrepareTypeHierarchy(language: string, rootUri: string, uri: string, req: LspPosReq) : Promise<Result<LspCallHierarchyItemDto[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_prepare_type_hierarchy", { language, rootUri, uri, req }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Type hierarchy: parents of the prepared type item.
+ */
+async lspSupertypes(language: string, rootUri: string, uri: string, req: LspPosReq, item: LspCallHierarchyItemDto) : Promise<Result<LspCallHierarchyItemDto[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_supertypes", { language, rootUri, uri, req, item }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Type hierarchy: children of the prepared type item.
+ */
+async lspSubtypes(language: string, rootUri: string, uri: string, req: LspPosReq, item: LspCallHierarchyItemDto) : Promise<Result<LspCallHierarchyItemDto[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_subtypes", { language, rootUri, uri, req, item }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Attempt a virtual-document open (ADR-0032 R4-6 第四钩子面): plugin answers
  * only for URIs missing on disk; `virtual` carries the content for a
  * read-only model.

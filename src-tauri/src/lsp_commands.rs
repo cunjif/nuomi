@@ -749,13 +749,89 @@ pub async fn impl_lsp_open_virtual(
     uri: String,
 ) -> Result<LspVirtualOpenDto, IpcError> {
     let lang = LspLanguageId::new(language);
-    match state.lsp_manager.doc_open_virtual(&lang, &root_uri, &uri, &lang.to_string()).await? {
+    match state
+        .lsp_manager
+        .doc_open_virtual(&lang, &root_uri, &uri, &lang.to_string())
+        .await?
+    {
         nuomi_core::lsp::manager::VirtualOpen::RealFile => Ok(LspVirtualOpenDto::RealFile),
         nuomi_core::lsp::manager::VirtualOpen::NotResolved => Ok(LspVirtualOpenDto::NotResolved),
         nuomi_core::lsp::manager::VirtualOpen::Virtual { content } => {
             Ok(LspVirtualOpenDto::Virtual { content })
         }
     }
+}
+
+// ---------- type hierarchy (ADR-0032 R4-12, symmetric to call) ----------
+
+pub async fn impl_lsp_prepare_type_hierarchy(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspPosReq,
+) -> Result<Vec<LspCallHierarchyItemDto>, IpcError> {
+    let lang = LspLanguageId::new(&language);
+    let items = run_cancellable(state, req.id, &uri, req.seq, |uri, token| {
+        let lang = lang.clone();
+        let root = root_uri.clone();
+        async move {
+            state
+                .lsp_manager
+                .nav_prepare_type_hierarchy(&lang, &root, &nav_request(uri, &req), &token)
+                .await
+        }
+    })
+    .await?;
+    Ok(items.into_iter().map(Into::into).collect())
+}
+
+pub async fn impl_lsp_supertypes(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspPosReq,
+    item: LspCallHierarchyItemDto,
+) -> Result<Vec<LspCallHierarchyItemDto>, IpcError> {
+    let lang = LspLanguageId::new(&language);
+    let core_item = hierarchy_item_to_core(item);
+    let items = run_cancellable(state, req.id, &uri, req.seq, |uri, token| {
+        let lang = lang.clone();
+        let root = root_uri.clone();
+        async move {
+            state
+                .lsp_manager
+                .nav_supertypes(&lang, &root, &nav_request(uri, &req), &core_item, &token)
+                .await
+        }
+    })
+    .await?;
+    Ok(items.into_iter().map(Into::into).collect())
+}
+
+pub async fn impl_lsp_subtypes(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspPosReq,
+    item: LspCallHierarchyItemDto,
+) -> Result<Vec<LspCallHierarchyItemDto>, IpcError> {
+    let lang = LspLanguageId::new(&language);
+    let core_item = hierarchy_item_to_core(item);
+    let items = run_cancellable(state, req.id, &uri, req.seq, |uri, token| {
+        let lang = lang.clone();
+        let root = root_uri.clone();
+        async move {
+            state
+                .lsp_manager
+                .nav_subtypes(&lang, &root, &nav_request(uri, &req), &core_item, &token)
+                .await
+        }
+    })
+    .await?;
+    Ok(items.into_iter().map(Into::into).collect())
 }
 
 /// Cancel an in-flight request by its frontend-issued id.

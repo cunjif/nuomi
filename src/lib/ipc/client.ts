@@ -481,6 +481,12 @@ export const ipc = {
     unwrap(current.lspIncomingCalls(language, rootUri, uri, req, item)),
   lspOutgoingCalls: (language: string, rootUri: string, uri: string, req: LspPosReq, item: LspCallHierarchyItemDto) =>
     unwrap(current.lspOutgoingCalls(language, rootUri, uri, req, item)),
+  lspPrepareTypeHierarchy: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
+    unwrap(current.lspPrepareTypeHierarchy(language, rootUri, uri, req)),
+  lspSupertypes: (language: string, rootUri: string, uri: string, req: LspPosReq, item: LspCallHierarchyItemDto) =>
+    unwrap(current.lspSupertypes(language, rootUri, uri, req, item)),
+  lspSubtypes: (language: string, rootUri: string, uri: string, req: LspPosReq, item: LspCallHierarchyItemDto) =>
+    unwrap(current.lspSubtypes(language, rootUri, uri, req, item)),
   lspReferencesStream: (
     language: string,
     rootUri: string,
@@ -533,6 +539,7 @@ export type {
   AgentRefInput,
   AsrModelDto,
   AttachmentDto,
+  LspCallHierarchyItemDto,
   StewardAttachmentDto,
   StewardContextUsageDto,
   StewardContextUsageSectionDto,

@@ -2194,6 +2194,15 @@ export function testDoubleCommands(): CommandSet {
     async lspOpenVirtual(_language: string, _rootUri: string, _uri: string) {
       return ok({ outcome: "notResolved" } as LspVirtualOpenDto);
     },
+    async lspPrepareTypeHierarchy(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
+      return ok([] as LspCallHierarchyItemDto[]);
+    },
+    async lspSupertypes(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }, _item: unknown) {
+      return ok([] as LspCallHierarchyItemDto[]);
+    },
+    async lspSubtypes(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }, _item: unknown) {
+      return ok([] as LspCallHierarchyItemDto[]);
+    },
     async lspCancel(_id: number) {
       return ok(null);
     },
