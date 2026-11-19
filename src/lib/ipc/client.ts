@@ -64,6 +64,7 @@ import {
   type LspCodeActionReq,
   type LspWsSymbolReq,
   type LspRefStreamMessageDto,
+  type LspCallHierarchyItemDto,
   type ConfigSourceDto,
 } from "./bindings.gen";
 
@@ -472,6 +473,12 @@ export const ipc = {
   lspInstall: (language: string) => unwrap(current.lspInstall(language)),
   lspIndex: (language: string, rootUri: string) => unwrap(current.lspIndex(language, rootUri)),
   lspPluginsList: () => unwrap(current.lspPluginsList()),
+  lspPrepareCallHierarchy: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
+    unwrap(current.lspPrepareCallHierarchy(language, rootUri, uri, req)),
+  lspIncomingCalls: (language: string, rootUri: string, uri: string, req: LspPosReq, item: LspCallHierarchyItemDto) =>
+    unwrap(current.lspIncomingCalls(language, rootUri, uri, req, item)),
+  lspOutgoingCalls: (language: string, rootUri: string, uri: string, req: LspPosReq, item: LspCallHierarchyItemDto) =>
+    unwrap(current.lspOutgoingCalls(language, rootUri, uri, req, item)),
   lspReferencesStream: (
     language: string,
     rootUri: string,

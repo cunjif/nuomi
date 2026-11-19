@@ -1874,6 +1874,39 @@ async lspPluginsList() : Promise<Result<LspPluginSummaryDto[], IpcError>> {
 }
 },
 /**
+ * Call hierarchy (ADR-0032 R4-10): callable item(s) at the cursor.
+ */
+async lspPrepareCallHierarchy(language: string, rootUri: string, uri: string, req: LspPosReq) : Promise<Result<LspCallHierarchyItemDto[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_prepare_call_hierarchy", { language, rootUri, uri, req }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Call hierarchy: callers of the prepared item.
+ */
+async lspIncomingCalls(language: string, rootUri: string, uri: string, req: LspPosReq, item: LspCallHierarchyItemDto) : Promise<Result<LspIncomingCallDto[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_incoming_calls", { language, rootUri, uri, req, item }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Call hierarchy: callees of the prepared item.
+ */
+async lspOutgoingCalls(language: string, rootUri: string, uri: string, req: LspPosReq, item: LspCallHierarchyItemDto) : Promise<Result<LspOutgoingCallDto[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_outgoing_calls", { language, rootUri, uri, req, item }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Cancel an in-flight LSP request by its frontend-issued id (ADR-0032 R1).
  */
 async lspCancel(id: number) : Promise<Result<null, IpcError>> {
@@ -2320,6 +2353,7 @@ providerId: string | null; protocol: ProviderProtocolDto; baseUrl: string; apiKe
  * Overrides the stored per-provider proxy when non-empty.
  */
 proxy: string | null }
+export type LspCallHierarchyItemDto = { name: string; kind: number; detail?: string | null; uri: string; range: LspRangeDto; selectionRange: LspRangeDto }
 export type LspCodeActionReq = { id: number; seq: number; line: number; character: number; diagnostics: JsonValue }
 /**
  * One incremental content change. `range = [startLine, startCharacter,
@@ -2338,6 +2372,7 @@ export type LspDocSymbolDto = { name: string; kind: number; range: LspRangeDto; 
  * `contents` as-is — no LSP union shapes ever cross the IPC boundary.
  */
 export type LspHoverDto = { source: string; precision: LspPrecisionDto; contents: string[]; range?: LspRangeDto | null }
+export type LspIncomingCallDto = { item: LspCallHierarchyItemDto; fromRanges: LspRangeDto[] }
 /**
  * SCIP index report (ADR-0032 R4-4).
  */
@@ -2355,6 +2390,7 @@ export type LspNavDocSymbolsDto = { source: string; precision: LspPrecisionDto; 
  */
 export type LspNavLocationsDto = { source: string; precision: LspPrecisionDto; items: LspLocationDto[] }
 export type LspNavWsSymbolsDto = { source: string; precision: LspPrecisionDto; items: LspWsSymbolDto[] }
+export type LspOutgoingCallDto = { item: LspCallHierarchyItemDto; fromRanges: LspRangeDto[] }
 /**
  * Loaded editor plugin summary (ADR-0032 R4-6): read-only visibility for
  * the settings UI — hook faces and language scope are the permission model.

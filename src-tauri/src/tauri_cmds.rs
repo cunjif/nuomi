@@ -2189,6 +2189,47 @@ pub async fn lsp_plugins_list(
     lsp_commands::impl_lsp_plugins_list(&state).await
 }
 
+/// Call hierarchy (ADR-0032 R4-10): callable item(s) at the cursor.
+#[tauri::command]
+#[specta::specta]
+pub async fn lsp_prepare_call_hierarchy(
+    state: tauri::State<'_, AppState>,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: lsp_commands::LspPosReq,
+) -> Result<Vec<lsp_commands::LspCallHierarchyItemDto>, IpcError> {
+    lsp_commands::impl_lsp_prepare_call_hierarchy(&state, language, root_uri, uri, req).await
+}
+
+/// Call hierarchy: callers of the prepared item.
+#[tauri::command]
+#[specta::specta]
+pub async fn lsp_incoming_calls(
+    state: tauri::State<'_, AppState>,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: lsp_commands::LspPosReq,
+    item: lsp_commands::LspCallHierarchyItemDto,
+) -> Result<Vec<lsp_commands::LspIncomingCallDto>, IpcError> {
+    lsp_commands::impl_lsp_incoming_calls(&state, language, root_uri, uri, req, item).await
+}
+
+/// Call hierarchy: callees of the prepared item.
+#[tauri::command]
+#[specta::specta]
+pub async fn lsp_outgoing_calls(
+    state: tauri::State<'_, AppState>,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: lsp_commands::LspPosReq,
+    item: lsp_commands::LspCallHierarchyItemDto,
+) -> Result<Vec<lsp_commands::LspOutgoingCallDto>, IpcError> {
+    lsp_commands::impl_lsp_outgoing_calls(&state, language, root_uri, uri, req, item).await
+}
+
 /// Cancel an in-flight LSP request by its frontend-issued id (ADR-0032 R1).
 #[tauri::command]
 #[specta::specta]

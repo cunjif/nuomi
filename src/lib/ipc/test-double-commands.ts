@@ -74,6 +74,9 @@ import type {
   LspNavWsSymbolsDto,
   LspRefStreamMessageDto,
   LspPluginSummaryDto,
+  LspCallHierarchyItemDto,
+  LspIncomingCallDto,
+  LspOutgoingCallDto,
 } from "./bindings.gen";
 import type { commands as Commands } from "./bindings.gen";
 import { listDir, nextId, tdState } from "./test-double-state";
@@ -2177,6 +2180,15 @@ export function testDoubleCommands(): CommandSet {
     },
     async lspPluginsList() {
       return ok([] as LspPluginSummaryDto[]);
+    },
+    async lspPrepareCallHierarchy(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
+      return ok([] as LspCallHierarchyItemDto[]);
+    },
+    async lspIncomingCalls(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }, _item: unknown) {
+      return ok([] as LspIncomingCallDto[]);
+    },
+    async lspOutgoingCalls(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }, _item: unknown) {
+      return ok([] as LspOutgoingCallDto[]);
     },
     async lspCancel(_id: number) {
       return ok(null);

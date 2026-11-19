@@ -566,6 +566,166 @@ pub async fn impl_lsp_plugins_list(state: &AppState) -> Result<Vec<LspPluginSumm
         .collect())
 }
 
+// ---------- call hierarchy (ADR-0032 R4-10) ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspCallHierarchyItemDto {
+    pub name: String,
+    pub kind: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub uri: String,
+    pub range: LspRangeDto,
+    pub selection_range: LspRangeDto,
+}
+
+impl From<nuomi_core::lsp::dto::CallHierarchyItemDto> for LspCallHierarchyItemDto {
+    fn from(i: nuomi_core::lsp::dto::CallHierarchyItemDto) -> Self {
+        Self {
+            name: i.name,
+            kind: i.kind,
+            detail: i.detail,
+            uri: i.uri,
+            range: i.range.into(),
+            selection_range: i.selection_range.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspIncomingCallDto {
+    pub item: LspCallHierarchyItemDto,
+    pub from_ranges: Vec<LspRangeDto>,
+}
+
+impl From<nuomi_core::lsp::dto::IncomingCallDto> for LspIncomingCallDto {
+    fn from(c: nuomi_core::lsp::dto::IncomingCallDto) -> Self {
+        Self {
+            item: c.item.into(),
+            from_ranges: c.from_ranges.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspOutgoingCallDto {
+    pub item: LspCallHierarchyItemDto,
+    pub from_ranges: Vec<LspRangeDto>,
+}
+
+impl From<nuomi_core::lsp::dto::OutgoingCallDto> for LspOutgoingCallDto {
+    fn from(c: nuomi_core::lsp::dto::OutgoingCallDto) -> Self {
+        Self {
+            item: c.item.into(),
+            from_ranges: c.from_ranges.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+fn hierarchy_item_to_core(
+    dto: LspCallHierarchyItemDto,
+) -> nuomi_core::lsp::dto::CallHierarchyItemDto {
+    nuomi_core::lsp::dto::CallHierarchyItemDto {
+        name: dto.name,
+        kind: dto.kind,
+        detail: dto.detail,
+        uri: dto.uri,
+        range: dto.range.into(),
+        selection_range: dto.selection_range.into(),
+    }
+}
+
+impl From<LspRangeDto> for nuomi_core::lsp::dto::RangeDto {
+    fn from(r: LspRangeDto) -> Self {
+        Self {
+            start: r.start.into(),
+            end: r.end.into(),
+        }
+    }
+}
+
+impl From<LspPositionDto> for nuomi_core::lsp::dto::PositionDto {
+    fn from(p: LspPositionDto) -> Self {
+        Self {
+            line: p.line,
+            character: p.character,
+        }
+    }
+}
+
+pub async fn impl_lsp_prepare_call_hierarchy(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspPosReq,
+) -> Result<Vec<LspCallHierarchyItemDto>, IpcError> {
+    let lang = LspLanguageId::new(&language);
+    let items = run_cancellable(state, req.id, &uri, req.seq, |uri, token| {
+        let lang = lang.clone();
+        let root = root_uri.clone();
+        async move {
+            state
+                .lsp_manager
+                .nav_prepare_call_hierarchy(&lang, &root, &nav_request(uri, &req), &token)
+                .await
+        }
+    })
+    .await?;
+    Ok(items.into_iter().map(Into::into).collect())
+}
+
+pub async fn impl_lsp_incoming_calls(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspPosReq,
+    item: LspCallHierarchyItemDto,
+) -> Result<Vec<LspIncomingCallDto>, IpcError> {
+    let lang = LspLanguageId::new(&language);
+    let core_item = hierarchy_item_to_core(item);
+    let calls = run_cancellable(state, req.id, &uri, req.seq, |uri, token| {
+        let lang = lang.clone();
+        let root = root_uri.clone();
+        async move {
+            state
+                .lsp_manager
+                .nav_incoming_calls(&lang, &root, &nav_request(uri, &req), &core_item, &token)
+                .await
+        }
+    })
+    .await?;
+    Ok(calls.into_iter().map(Into::into).collect())
+}
+
+pub async fn impl_lsp_outgoing_calls(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspPosReq,
+    item: LspCallHierarchyItemDto,
+) -> Result<Vec<LspOutgoingCallDto>, IpcError> {
+    let lang = LspLanguageId::new(&language);
+    let core_item = hierarchy_item_to_core(item);
+    let calls = run_cancellable(state, req.id, &uri, req.seq, |uri, token| {
+        let lang = lang.clone();
+        let root = root_uri.clone();
+        async move {
+            state
+                .lsp_manager
+                .nav_outgoing_calls(&lang, &root, &nav_request(uri, &req), &core_item, &token)
+                .await
+        }
+    })
+    .await?;
+    Ok(calls.into_iter().map(Into::into).collect())
+}
+
 /// Cancel an in-flight request by its frontend-issued id.
 pub async fn impl_lsp_cancel(state: &AppState, id: u64) -> Result<(), IpcError> {
     state.lsp_manager.cancel_request(id).await;
