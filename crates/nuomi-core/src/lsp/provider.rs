@@ -17,8 +17,10 @@ use tokio_util::sync::CancellationToken;
 use super::client::LspClient;
 use super::dto::{
     parse_call_hierarchy_items, parse_doc_symbols, parse_hover, parse_incoming_calls,
-    parse_locations, parse_outgoing_calls, parse_workspace_symbols, CallHierarchyItemDto,
-    DocSymbolDto, HoverDto, IncomingCallDto, LocationDto, OutgoingCallDto, Precision, WsSymbolDto,
+    parse_locations, parse_outgoing_calls, parse_subtypes, parse_supertypes,
+    parse_type_hierarchy_items, parse_workspace_symbols, CallHierarchyItemDto, DocSymbolDto,
+    HoverDto, IncomingCallDto, LocationDto, OutgoingCallDto, Precision, TypeHierarchyItemDto,
+    WsSymbolDto,
 };
 use super::LspError;
 
@@ -107,6 +109,27 @@ pub trait LanguageProvider: Send + Sync {
         item: &CallHierarchyItemDto,
         token: &CancellationToken,
     ) -> Result<Vec<OutgoingCallDto>, LspError>;
+
+    /// Type hierarchy (ADR-0032 R4-12): the type item(s) at the cursor.
+    async fn prepare_type_hierarchy(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<TypeHierarchyItemDto>, LspError>;
+
+    /// Parents of the prepared type item.
+    async fn supertypes(
+        &self,
+        item: &TypeHierarchyItemDto,
+        token: &CancellationToken,
+    ) -> Result<Vec<TypeHierarchyItemDto>, LspError>;
+
+    /// Children of the prepared type item.
+    async fn subtypes(
+        &self,
+        item: &TypeHierarchyItemDto,
+        token: &CancellationToken,
+    ) -> Result<Vec<TypeHierarchyItemDto>, LspError>;
 }
 
 /// The LSP-backed provider: one running server process.
@@ -250,5 +273,41 @@ impl LanguageProvider for LspProvider {
             .map_err(|e| LspError::Protocol(format!("item serialize: {e}")))?;
         let raw = self.client.outgoing_calls(&item_json, token).await?;
         Ok(parse_outgoing_calls(&raw))
+    }
+
+    async fn prepare_type_hierarchy(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<TypeHierarchyItemDto>, LspError> {
+        let raw = self
+            .client
+            .prepare_type_hierarchy(&req.uri, req.line, req.character, token)
+            .await?;
+        Ok(parse_type_hierarchy_items(&raw))
+    }
+
+    async fn supertypes(
+        &self,
+        item: &TypeHierarchyItemDto,
+        token: &CancellationToken,
+    ) -> Result<Vec<TypeHierarchyItemDto>, LspError> {
+        // TypeHierarchyItem is wire-identical to CallHierarchyItem — the DTO
+        // serializes straight back to the server's expected shape.
+        let item_json = serde_json::to_value(item)
+            .map_err(|e| LspError::Protocol(format!("item serialize: {e}")))?;
+        let raw = self.client.supertypes(&item_json, token).await?;
+        Ok(parse_supertypes(&raw))
+    }
+
+    async fn subtypes(
+        &self,
+        item: &TypeHierarchyItemDto,
+        token: &CancellationToken,
+    ) -> Result<Vec<TypeHierarchyItemDto>, LspError> {
+        let item_json = serde_json::to_value(item)
+            .map_err(|e| LspError::Protocol(format!("item serialize: {e}")))?;
+        let raw = self.client.subtypes(&item_json, token).await?;
+        Ok(parse_subtypes(&raw))
     }
 }

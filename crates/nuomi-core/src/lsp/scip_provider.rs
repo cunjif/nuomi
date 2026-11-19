@@ -193,6 +193,30 @@ impl LanguageProvider for ScipProvider {
     ) -> Result<Vec<super::dto::OutgoingCallDto>, LspError> {
         Ok(Vec::new())
     }
+
+    async fn prepare_type_hierarchy(
+        &self,
+        _req: &super::provider::NavRequest,
+        _token: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<super::dto::TypeHierarchyItemDto>, LspError> {
+        Ok(Vec::new())
+    }
+
+    async fn supertypes(
+        &self,
+        _item: &super::dto::TypeHierarchyItemDto,
+        _token: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<super::dto::TypeHierarchyItemDto>, LspError> {
+        Ok(Vec::new())
+    }
+
+    async fn subtypes(
+        &self,
+        _item: &super::dto::TypeHierarchyItemDto,
+        _token: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<super::dto::TypeHierarchyItemDto>, LspError> {
+        Ok(Vec::new())
+    }
 }
 
 impl ScipProvider {

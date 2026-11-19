@@ -389,6 +389,35 @@ pub fn parse_outgoing_calls(value: &Value) -> Vec<OutgoingCallDto> {
     }
 }
 
+// --- Type hierarchy (ADR-0032 R4-12) ------------------------------------------
+//
+// LSP TypeHierarchyItem is wire-identical to CallHierarchyItem (same fields,
+// same camelCase) — the DTO reuses the Call shape as a type alias so the
+// parse functions and provider signatures stay symmetric without duplication.
+
+/// One type item in a type hierarchy (LSP TypeHierarchyItem — wire-identical
+/// to CallHierarchyItem).
+pub type TypeHierarchyItemDto = CallHierarchyItemDto;
+
+/// Parse `textDocument/prepareTypeHierarchy` (item[] or null).
+pub fn parse_type_hierarchy_items(value: &Value) -> Vec<TypeHierarchyItemDto> {
+    parse_call_hierarchy_items(value)
+}
+
+/// Parse `typeHierarchy/supertypes` (item[] or null — the LSP direction
+/// responses are flat item lists, unlike call hierarchy's wrapped entries).
+pub fn parse_supertypes(value: &Value) -> Vec<TypeHierarchyItemDto> {
+    match value {
+        Value::Array(items) => items.iter().filter_map(parse_call_hierarchy_item).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Parse `typeHierarchy/subtypes` (item[] or null).
+pub fn parse_subtypes(value: &Value) -> Vec<TypeHierarchyItemDto> {
+    parse_supertypes(value)
+}
+
 /// Parse `workspace/symbol` responses (SymbolInformation[]).
 pub fn parse_workspace_symbols(value: &Value) -> Vec<WsSymbolDto> {
     match value {

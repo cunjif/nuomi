@@ -627,6 +627,46 @@ impl LspClient {
         .await
     }
 
+    /// Request `textDocument/prepareTypeHierarchy` (ADR-0032 R4-12): the
+    /// type item(s) at the cursor — seeds for supertypes/subtypes queries.
+    pub async fn prepare_type_hierarchy(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+        token: &CancellationToken,
+    ) -> Result<Value, LspError> {
+        self.request_cancellable(
+            "textDocument/prepareTypeHierarchy",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+            }),
+            token,
+        )
+        .await
+    }
+
+    /// Request `typeHierarchy/supertypes`: parents of the prepared type item.
+    pub async fn supertypes(
+        &self,
+        item: &Value,
+        token: &CancellationToken,
+    ) -> Result<Value, LspError> {
+        self.request_cancellable("typeHierarchy/supertypes", json!({ "item": item }), token)
+            .await
+    }
+
+    /// Request `typeHierarchy/subtypes`: children of the prepared type item.
+    pub async fn subtypes(
+        &self,
+        item: &Value,
+        token: &CancellationToken,
+    ) -> Result<Value, LspError> {
+        self.request_cancellable("typeHierarchy/subtypes", json!({ "item": item }), token)
+            .await
+    }
+
     /// Request `textDocument/prepareRename` (ADR-0031 M2).
     pub async fn prepare_rename(
         &self,

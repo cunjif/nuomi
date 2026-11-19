@@ -20,7 +20,7 @@ use super::detector;
 use super::docstore::{self, ContentChange, DocStore};
 use super::dto::{
     CallHierarchyItemDto, DocSymbolDto, HoverDto, IncomingCallDto, LocationDto, NavResult,
-    OutgoingCallDto, WsSymbolDto,
+    OutgoingCallDto, TypeHierarchyItemDto, WsSymbolDto,
 };
 use super::editor_plugin::PluginHost;
 use super::mux;
@@ -1193,6 +1193,73 @@ impl LspManager {
             return Ok(Vec::new());
         };
         provider.outgoing_calls(item, token).await
+    }
+
+    // ---------- type hierarchy (ADR-0032 R4-12, symmetric to call) ----------
+
+    /// The type item(s) at the cursor (first non-empty provider wins).
+    pub async fn nav_prepare_type_hierarchy(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<TypeHierarchyItemDto>, LspError> {
+        for p in self.providers_for(language, root_uri).await? {
+            if !p.supports() {
+                continue;
+            }
+            if let Ok(items) = p.prepare_type_hierarchy(req, token).await {
+                if !items.is_empty() {
+                    return Ok(items);
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Parents of the prepared type item (provider-local contract).
+    pub async fn nav_supertypes(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        req: &NavRequest,
+        item: &TypeHierarchyItemDto,
+        token: &CancellationToken,
+    ) -> Result<Vec<TypeHierarchyItemDto>, LspError> {
+        for p in self.providers_for(language, root_uri).await? {
+            if !p.supports() {
+                continue;
+            }
+            if let Ok(items) = p.prepare_type_hierarchy(req, token).await {
+                if !items.is_empty() {
+                    return p.supertypes(item, token).await;
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Children of the prepared type item (provider-local contract).
+    pub async fn nav_subtypes(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        req: &NavRequest,
+        item: &TypeHierarchyItemDto,
+        token: &CancellationToken,
+    ) -> Result<Vec<TypeHierarchyItemDto>, LspError> {
+        for p in self.providers_for(language, root_uri).await? {
+            if !p.supports() {
+                continue;
+            }
+            if let Ok(items) = p.prepare_type_hierarchy(req, token).await {
+                if !items.is_empty() {
+                    return p.subtypes(item, token).await;
+                }
+            }
+        }
+        Ok(Vec::new())
     }
 }
 

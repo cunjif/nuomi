@@ -388,6 +388,30 @@ mod tests {
         ) -> Result<Vec<super::super::dto::OutgoingCallDto>, LspError> {
             Ok(Vec::new())
         }
+
+        async fn prepare_type_hierarchy(
+            &self,
+            _req: &NavRequest,
+            _token: &CancellationToken,
+        ) -> Result<Vec<super::super::dto::TypeHierarchyItemDto>, LspError> {
+            Ok(Vec::new())
+        }
+
+        async fn supertypes(
+            &self,
+            _item: &super::super::dto::TypeHierarchyItemDto,
+            _token: &CancellationToken,
+        ) -> Result<Vec<super::super::dto::TypeHierarchyItemDto>, LspError> {
+            Ok(Vec::new())
+        }
+
+        async fn subtypes(
+            &self,
+            _item: &super::super::dto::TypeHierarchyItemDto,
+            _token: &CancellationToken,
+        ) -> Result<Vec<super::super::dto::TypeHierarchyItemDto>, LspError> {
+            Ok(Vec::new())
+        }
     }
 
     fn provider(id: &str, priority: i32, locations: Vec<LocationDto>) -> Arc<dyn LanguageProvider> {
