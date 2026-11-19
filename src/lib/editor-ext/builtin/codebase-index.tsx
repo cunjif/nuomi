@@ -33,6 +33,7 @@ import {
   type ReferenceHit,
 } from "../indexer/workspace-index";
 import { LSP_LANGUAGES, lspBlocked, nextReqId, seqOfDoc } from "./lsp-bridge";
+import type { LspCallHierarchyItemDto } from "../../../lib/ipc/client";
 import { groupByPath } from "./outline-symbols";
 
 export const EXT_ID = "builtin.codebase-index";
@@ -145,7 +146,7 @@ export interface NavPanelOptions {
 
 /** Panel content kind (ADR-0032 R4-10): references (Alt+F1) vs call
  * hierarchy directions (Alt+Shift+H / Ctrl+Alt+H). */
-type NavPanelKind = "references" | "incoming" | "outgoing";
+type NavPanelKind = "references" | "incoming" | "outgoing" | "supertypes" | "subtypes";
 
 interface NavPanelState {
   open: boolean;
@@ -264,7 +265,11 @@ function NavPanel(): ReactNode {
       ? t("editor.nav.callers")
       : kind === "outgoing"
         ? t("editor.nav.callees")
-        : t("editor.nav.findReferences");
+        : kind === "supertypes"
+          ? t("editor.nav.supertypes")
+          : kind === "subtypes"
+            ? t("editor.nav.subtypes")
+            : t("editor.nav.findReferences");
   return (
     <div
       ref={rootRef}
@@ -296,7 +301,11 @@ function NavPanel(): ReactNode {
         <ul className="min-h-0 flex-1 overflow-y-auto">
           {hits.length === 0 && (
             <li className="text-xs text-ink-muted">
-              {kind === "references" ? t("editor.nav.noReferences") : t("editor.nav.noCalls")}
+              {kind === "references"
+                ? t("editor.nav.noReferences")
+                : kind === "incoming" || kind === "outgoing"
+                  ? t("editor.nav.noCalls")
+                  : t("editor.nav.noTypes")}
             </li>
           )}
           {grouped.map((group) => (
@@ -460,17 +469,28 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
     if (word === null) return;
     const model = editor.getModel();
     const position = editor.getPosition();
-    void showCallHierarchyAsync(word, model, position, direction);
+    void showHierarchyAsync(word, model, position, direction, "call");
   };
 
-  /** Alt+Shift+H / Ctrl+Alt+H (ADR-0032 R4-10): prepare at the cursor, then
-   * list callers (incoming) or callees (outgoing) in the NavPanel. LSP-only
-   * (hierarchy semantics live with the server); panel fallback shows empty. */
-  async function showCallHierarchyAsync(
+  // Type hierarchy (ADR-0032 R4-12): same panel plumbing, type-direction
+  // queries — supertypes = parents, subtypes = children.
+  const showTypeHierarchy = (direction: "supertypes" | "subtypes"): void => {
+    const word = currentWord();
+    if (word === null) return;
+    const model = editor.getModel();
+    const position = editor.getPosition();
+    void showHierarchyAsync(word, model, position, direction, "type");
+  };
+
+  /** Hierarchy plumbing shared by call (ADR-0032 R4-10) and type (R4-12)
+   * directions: prepare at the cursor, then query the direction and fill the
+   * NavPanel. LSP-only (hierarchy semantics live with the server). */
+  async function showHierarchyAsync(
     word: string,
     model: Monaco.editor.ITextModel | null,
     position: Monaco.Position | null,
-    direction: "incoming" | "outgoing",
+    direction: NavPanelKind,
+    family: "call" | "type",
   ): Promise<void> {
     const language = model?.getLanguageId() ?? "";
     if (model === null || position === null || !LSP_LANGUAGES.includes(language) || lspBlocked(language)) {
@@ -493,26 +513,37 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
         line: position.lineNumber - 1,
         character: position.column - 1,
       };
-      const items = await ipc.lspPrepareCallHierarchy(language, rootUri, docUri, req);
+      const items =
+        family === "call"
+          ? await ipc.lspPrepareCallHierarchy(language, rootUri, docUri, req)
+          : await ipc.lspPrepareTypeHierarchy(language, rootUri, docUri, req);
       const item = items[0];
       if (item === undefined) {
         useNavPanelStore.getState().show(word, [], { kind: direction, source: "lsp" });
         return;
       }
-      const calls =
-        direction === "incoming"
-          ? await ipc.lspIncomingCalls(language, rootUri, docUri, req, item)
-          : await ipc.lspOutgoingCalls(language, rootUri, docUri, req, item);
+      // Direction queries return wrapped calls (call family) or a flat item
+      // list (type family) — normalize to {item} per entry. Explicit array
+      // typing keeps the union narrowable (TS infers a tuple otherwise).
+      const raw: Array<{ item: LspCallHierarchyItemDto }> =
+        family === "call"
+          ? (direction === "incoming"
+              ? await ipc.lspIncomingCalls(language, rootUri, docUri, req, item)
+              : await ipc.lspOutgoingCalls(language, rootUri, docUri, req, item)
+            ).map((c) => ({ item: c.item }))
+          : direction === "supertypes"
+            ? (await ipc.lspSupertypes(language, rootUri, docUri, req, item)).map((i) => ({ item: i }))
+            : (await ipc.lspSubtypes(language, rootUri, docUri, req, item)).map((i) => ({ item: i }));
       const { Uri } = await import("monaco-editor");
       const hits: NavHit[] = [];
-      for (const call of calls) {
+      for (const entry of raw) {
         // The related item's URI is the navigation target; its selectionRange
-        // marks the caller/callee definition.
-        const fsPath = Uri.parse(call.item.uri).fsPath.replaceAll("\\", "/");
+        // marks the caller/callee/parent/child definition.
+        const fsPath = Uri.parse(entry.item.uri).fsPath.replaceAll("\\", "/");
         const rel = fsPath.toLowerCase().startsWith(`${root.toLowerCase()}/`)
           ? fsPath.slice(root.length + 1)
           : fsPath;
-        hits.push({ path: rel, line: call.item.selectionRange.start.line, text: call.item.name });
+        hits.push({ path: rel, line: entry.item.selectionRange.start.line, text: entry.item.name });
       }
       useNavPanelStore.getState().show(word, hits, { kind: direction, source: "lsp" });
     } catch {
@@ -526,6 +557,14 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
   editor.addCommand(
     monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyH,
     () => showCallHierarchy("outgoing"),
+  );
+  editor.addCommand(
+    monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyS,
+    () => showTypeHierarchy("supertypes"),
+  );
+  editor.addCommand(
+    monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyT,
+    () => showTypeHierarchy("subtypes"),
   );
   // ADR-0031: VSCode navigateBack/Forward over the cross-tab jump history.
   // Alt+←/→ deliberately — Ctrl+- is the browser/webview zoom chord.
