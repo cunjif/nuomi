@@ -55,9 +55,12 @@ max_fuel = 50_000_000              # 可选；每次调用的燃料预算，默�
 | `transform-hover` | `nav_hover` 组装完每个 HoverDto 之后 | `{ "contents": [string], "range": {start,end} }` | `{ "contents": [string] }`（按序替换 Markdown 块） |
 | `language-server-command` | 配置解析完成后、进程 spawn 之前 | `{ "command": string, "args": [string] }` | `{ "command": string, "args": [string] }` |
 | `initialization-options` | `initialize` 握手之前 | `{}` | 任意 JSON object（注入 `initializationOptions`；后到键覆盖先到） |
+| `resolve-virtual-document` | 打开文档时发现 URI 在磁盘上不存在 | `{ "uri": string }` | `{ "content": string, "languageId": string }`（非空 content 即以虚拟文档打开：镜像进 DocStore 并向服务器 `didOpen`；languageId 缺省回落到调用方的语言） |
 
-三钩子按加载顺序**串联**：后一个插件收到前一个插件的输出。`resolve-virtual-document`
-面在协议中预留、v1 未实现。
+前三个钩子按加载顺序**串联**：后一个插件收到前一个插件的输出。
+`resolve-virtual-document` 是**查询型单次调用**（不串联）：磁盘上真实存在的
+文件**从不**咨询插件（插件只为"磁盘不存在的内容"代言），无插件应答时该
+URI 按普通错误处理，服务器进程不被触碰。
 
 ## WASM 模块 ABI
 

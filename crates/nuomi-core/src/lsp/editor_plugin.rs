@@ -29,11 +29,27 @@ use super::LspError;
 
 /// The four hook faces a plugin may declare. Anything else in `permissions`
 /// is rejected at load time (fail-closed).
-pub const KNOWN_HOOKS: [&str; 3] = [
+pub const KNOWN_HOOKS: [&str; 4] = [
     "transform-hover",
     "language-server-command",
     "initialization-options",
+    "resolve-virtual-document",
 ];
+
+/// Resolver fixture: answers every hook with a fixed virtual-document frame
+/// (data segment constant — no JSON parsing in WAT). Shared by editor_plugin
+/// and manager tests.
+#[cfg(test)]
+pub(crate) const RESOLVER_WAT: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (data (i32.const 8192) "{\"content\": \"virtual body\", \"languageId\": \"python\"}")
+  (func (export "alloc") (param i32) (result i32) i32.const 4096)
+  (func (export "hook") (param i32) (param i32) (result i32 i32)
+    i32.const 8192
+    i32.const 51)
+)
+"#;
 
 /// Parsed `plugin.toml`.
 #[derive(Debug, Clone, PartialEq)]
@@ -302,6 +318,12 @@ impl PluginHost {
         current
     }
 
+    /// Crate-internal constructor for tests and manager wiring.
+    #[cfg(test)]
+    pub(crate) fn from_parts(engine: Arc<Engine>, plugins: Vec<LoadedPlugin>) -> Self {
+        Self { engine, plugins }
+    }
+
     /// Read-only enumeration for the settings UI (id/version/hooks).
     pub fn summaries(&self) -> Vec<PluginSummary> {
         self.plugins
@@ -450,6 +472,52 @@ mod tests {
         assert!(m2.allows("transform-hover", "rust"));
     }
 
+    /// Resolver fixture: answers every hook with a fixed virtual-document
+    /// frame (data segment constant — no JSON parsing in WAT).
+
+    #[test]
+    fn resolver_face_is_known_and_manifest_parseable() {
+        // The fourth hook face lands in KNOWN_HOOKS.
+        assert!(KNOWN_HOOKS.contains(&"resolve-virtual-document"));
+        let m = PluginManifest::parse(
+            r#"[plugin]
+id = "resolver-x"
+version = "0.1.0"
+entry = "resolver.wat"
+permissions = ["resolve-virtual-document"]
+"#,
+        )
+        .unwrap();
+        assert!(m.allows("resolve-virtual-document", "python"));
+        // Other faces stay gated.
+        assert!(!m.allows("transform-hover", "python"));
+    }
+
+    #[tokio::test]
+    async fn resolver_fixture_answers_fixed_content() {
+        let engine = Arc::new(Engine::new(&default_config()).unwrap());
+        let manifest = PluginManifest::parse(
+            r#"[plugin]
+id = "resolver-x"
+version = "0.1.0"
+entry = "resolver.wat"
+permissions = ["resolve-virtual-document"]
+"#,
+        )
+        .unwrap();
+        let plugin = compile_fixture(&engine, manifest, RESOLVER_WAT);
+        let out = plugin
+            .call(
+                &engine,
+                "resolve-virtual-document",
+                &serde_json::json!({ "uri": "file:///C:/proj/generated/mod.py" }),
+            )
+            .await
+            .expect("resolver frame");
+        assert_eq!(out["content"], "virtual body");
+        assert_eq!(out["languageId"], "python");
+    }
+
     #[test]
     fn manifest_unknown_hook_rejected() {
         let err = PluginManifest::parse(
@@ -545,13 +613,14 @@ permissions = ["transform-hover", "initialization-options"]
     async fn shipped_example_plugin_is_loadable_and_responds() {
         let example_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/plugins/editor-hover-example");
-        let (manifest, dir) = PluginManifest::load(&example_dir)
-            .expect("example plugin.toml must parse");
+        let (manifest, dir) =
+            PluginManifest::load(&example_dir).expect("example plugin.toml must parse");
         assert_eq!(manifest.id, "editor-hover-example");
         let wasm_path = dir.join(&manifest.entry);
         let wasm = std::fs::read(&wasm_path).expect("echo.wat must exist");
         let engine = Arc::new(Engine::new(&default_config()).unwrap());
-        let plugin = LoadedPlugin::compile(&engine, manifest, &wasm).expect("echo.wat must compile");
+        let plugin =
+            LoadedPlugin::compile(&engine, manifest, &wasm).expect("echo.wat must compile");
         let host = PluginHost {
             engine,
             plugins: vec![plugin],
@@ -559,7 +628,11 @@ permissions = ["transform-hover", "initialization-options"]
         assert_eq!(host.plugins()[0].manifest.id, "editor-hover-example");
 
         let out = host
-            .run_hook("transform-hover", "python", &serde_json::json!({ "contents": ["hi"] }))
+            .run_hook(
+                "transform-hover",
+                "python",
+                &serde_json::json!({ "contents": ["hi"] }),
+            )
             .await;
         // Echo fixture: host JSON round-trips unchanged.
         assert_eq!(out["hook"], "transform-hover");
@@ -592,17 +665,15 @@ permissions = ["transform-hover", "initialization-options"]
             .arg("sysroot")
             .output();
         let wasm32_ready = match sysroot {
-            Ok(out) => Path::new(
-                core::str::from_utf8(&out.stdout)
-                    .unwrap_or("")
-                    .trim(),
-            )
-            .join("lib/rustlib/wasm32-unknown-unknown")
-            .is_dir(),
+            Ok(out) => Path::new(core::str::from_utf8(&out.stdout).unwrap_or("").trim())
+                .join("lib/rustlib/wasm32-unknown-unknown")
+                .is_dir(),
             Err(_) => false,
         };
         if !wasm32_ready {
-            eprintln!("skipping rust-guest contract test: wasm32-unknown-unknown target not installed");
+            eprintln!(
+                "skipping rust-guest contract test: wasm32-unknown-unknown target not installed"
+            );
             return;
         }
 
@@ -633,10 +704,14 @@ permissions = ["transform-hover", "initialization-options"]
         let plugin = LoadedPlugin::compile(&engine, manifest, &wasm).expect("guest compiles");
 
         let out = plugin
-            .call(&engine, "transform-hover", &serde_json::json!({
-                "hook": "transform-hover",
-                "payload": { "contents": ["hello"] },
-            }))
+            .call(
+                &engine,
+                "transform-hover",
+                &serde_json::json!({
+                    "hook": "transform-hover",
+                    "payload": { "contents": ["hello"] },
+                }),
+            )
             .await
             .expect("rust guest must answer");
         let contents = out["payload"]["contents"][0]

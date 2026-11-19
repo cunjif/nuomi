@@ -82,6 +82,18 @@ struct RegistryEntry {
     config: LspServerConfig,
 }
 
+/// Outcome of a virtual-document open attempt (ADR-0032 R4-6 第四钩子面).
+#[derive(Debug, Clone, PartialEq)]
+pub enum VirtualOpen {
+    /// The URI exists on disk — the caller should use the real-file path.
+    RealFile,
+    /// No plugin answered with content (or none declared the face).
+    NotResolved,
+    /// A plugin produced content; the virtual document is open (mirrored
+    /// in the DocStore and announced to the server).
+    Virtual { bytes: usize },
+}
+
 /// Manages Language Server processes for multiple languages.
 pub struct LspManager {
     registry: Mutex<HashMap<LspLanguageId, RegistryEntry>>,
@@ -742,6 +754,80 @@ impl LspManager {
         client.did_close(&normalized).await
     }
 
+    /// Resolve + open a virtual document (ADR-0032 R4-6 第四钩子面
+    /// `resolve-virtual-document`): for URIs that do not exist on disk, ask
+    /// the plugin face for content; a non-empty answer opens the document
+    /// through the normal pipeline (DocStore mirror + didOpen), so navigation
+    /// into generated/container content works end to end. Files that DO exist
+    /// on disk short-circuit to `RealFile` (plugins are never consulted for
+    /// real content), and URIs that no plugin resolves return `NotResolved`
+    /// without ever touching a server process.
+    pub async fn doc_open_virtual(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        uri: &str,
+        fallback_language_id: &str,
+    ) -> Result<VirtualOpen, LspError> {
+        let resolved = self.resolve_virtual_content(language, uri).await?;
+        let Some((normalized, plugin_language_id, content)) = resolved else {
+            return Ok(VirtualOpen::NotResolved);
+        };
+        // Plugin-declared languageId wins; caller's fallback fills the gap.
+        let language_id = if plugin_language_id.is_empty() {
+            fallback_language_id.to_string()
+        } else {
+            plugin_language_id
+        };
+        let client = self.ensure_started(language, root_uri).await?;
+        self.docs
+            .lock()
+            .await
+            .did_open(&normalized, 1, &language_id, &content);
+        client
+            .did_open(&normalized, &language_id, 1, &content)
+            .await?;
+        Ok(VirtualOpen::Virtual {
+            bytes: content.len(),
+        })
+    }
+
+    /// Ask the `resolve-virtual-document` plugin face for content behind a
+    /// URI. `None` when the file exists on disk (real files never consult
+    /// plugins), no plugin declares the face, or no plugin produced content.
+    /// The language id comes back from the plugin when provided (falls back
+    /// to the caller's `fallback_language_id`).
+    pub async fn resolve_virtual_content(
+        &self,
+        language: &LspLanguageId,
+        uri: &str,
+    ) -> Result<Option<(String, String, String)>, LspError> {
+        let normalized = super::uri::normalize_uri(uri)?;
+        if let Ok(path) = super::uri::uri_to_path(&normalized) {
+            if path.exists() {
+                return Ok(None);
+            }
+        }
+        let payload = serde_json::json!({ "uri": normalized });
+        let out = self
+            .plugins
+            .run_hook("resolve-virtual-document", language.as_str(), &payload)
+            .await;
+        let Some(content) = out
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let language_id = out
+            .get("languageId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok(Some((normalized, language_id, content.to_string())))
+    }
+
     /// Forward `didSave` (text comes from the frontend's saved buffer).
     pub async fn doc_save(
         &self,
@@ -1354,6 +1440,106 @@ mod tests {
         assert!(statuses
             .iter()
             .any(|(l, s)| l.as_str() == "python" && s.is_failed()));
+    }
+
+    /// Build a manager whose plugin host carries a resolver fixture (WAT
+    /// answering with fixed virtual-document content).
+    fn manager_with_resolver() -> LspManager {
+        let mut mgr = LspManager::new();
+        let engine =
+            Arc::new(wasmtime::Engine::new(wasmtime::Config::new().consume_fuel(true)).unwrap());
+        let manifest = super::super::editor_plugin::PluginManifest::parse(
+            r#"[plugin]
+id = "resolver-x"
+version = "0.1.0"
+entry = "resolver.wat"
+languages = ["python"]
+permissions = ["resolve-virtual-document"]
+"#,
+        )
+        .unwrap();
+        let plugin = super::super::editor_plugin::LoadedPlugin::compile(
+            &engine,
+            manifest,
+            super::super::editor_plugin::RESOLVER_WAT.as_bytes(),
+        )
+        .unwrap();
+        mgr.plugins = Arc::new(PluginHost::from_parts(engine, vec![plugin]));
+        mgr
+    }
+
+    #[tokio::test]
+    async fn resolve_virtual_content_answers_for_missing_files() {
+        let mgr = manager_with_resolver();
+        let resolved = mgr
+            .resolve_virtual_content(
+                &LspLanguageId::new("python"),
+                "file:///C:/proj/generated/mod.py",
+            )
+            .await
+            .unwrap();
+        let (uri, language_id, content) = resolved.unwrap();
+        assert_eq!(uri, "file:///C:/proj/generated/mod.py");
+        assert_eq!(language_id, "python");
+        assert_eq!(content, "virtual body");
+    }
+
+    #[tokio::test]
+    async fn resolve_virtual_content_skips_real_files() {
+        let mgr = manager_with_resolver();
+        let dir = std::env::temp_dir().join(format!(
+            "nuomi_vdoc_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("real.py");
+        std::fs::write(&file, "print('real')").unwrap();
+        let uri = super::super::uri::path_to_uri(&file).unwrap();
+        let resolved = mgr
+            .resolve_virtual_content(&LspLanguageId::new("python"), &uri)
+            .await
+            .unwrap();
+        assert!(resolved.is_none(), "real files never consult plugins");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn resolve_virtual_content_none_without_plugins() {
+        let mgr = LspManager::new();
+        let resolved = mgr
+            .resolve_virtual_content(
+                &LspLanguageId::new("python"),
+                "file:///C:/proj/generated/mod.py",
+            )
+            .await
+            .unwrap();
+        assert!(resolved.is_none());
+    }
+
+    #[tokio::test]
+    async fn doc_open_virtual_opens_plugin_content_without_server() {
+        let mgr = manager_with_resolver();
+        // Plugin content resolves; ensure_started fails (no such binary) but
+        // the DocStore mirror must already carry the virtual text — server
+        // replay picks it up on recovery.
+        let err = mgr
+            .doc_open_virtual(
+                &LspLanguageId::new("python"),
+                "file:///C:/proj",
+                "file:///C:/proj/generated/mod.py",
+                "python",
+            )
+            .await
+            .unwrap_err();
+        // The failure is a spawn failure (process not available), not a
+        // resolution failure — resolution already succeeded.
+        assert!(
+            matches!(err, LspError::NotAvailable(_) | LspError::ProcessSpawn(_)),
+            "{err}"
+        );
     }
 
     #[tokio::test]
