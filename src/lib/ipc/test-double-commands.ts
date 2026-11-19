@@ -77,6 +77,7 @@ import type {
   LspCallHierarchyItemDto,
   LspIncomingCallDto,
   LspOutgoingCallDto,
+  LspVirtualOpenDto,
 } from "./bindings.gen";
 import type { commands as Commands } from "./bindings.gen";
 import { listDir, nextId, tdState } from "./test-double-state";
@@ -2189,6 +2190,9 @@ export function testDoubleCommands(): CommandSet {
     },
     async lspOutgoingCalls(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }, _item: unknown) {
       return ok([] as LspOutgoingCallDto[]);
+    },
+    async lspOpenVirtual(_language: string, _rootUri: string, _uri: string) {
+      return ok({ outcome: "notResolved" } as LspVirtualOpenDto);
     },
     async lspCancel(_id: number) {
       return ok(null);

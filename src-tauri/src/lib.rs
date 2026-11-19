@@ -273,6 +273,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         tauri_cmds::lsp_prepare_call_hierarchy,
         tauri_cmds::lsp_incoming_calls,
         tauri_cmds::lsp_outgoing_calls,
+        tauri_cmds::lsp_open_virtual,
         tauri_cmds::lsp_cancel,
         tauri_cmds::lsp_completion,
         tauri_cmds::lsp_hover,

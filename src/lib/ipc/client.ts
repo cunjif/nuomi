@@ -473,6 +473,8 @@ export const ipc = {
   lspInstall: (language: string) => unwrap(current.lspInstall(language)),
   lspIndex: (language: string, rootUri: string) => unwrap(current.lspIndex(language, rootUri)),
   lspPluginsList: () => unwrap(current.lspPluginsList()),
+  lspOpenVirtual: (language: string, rootUri: string, uri: string) =>
+    unwrap(current.lspOpenVirtual(language, rootUri, uri)),
   lspPrepareCallHierarchy: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
     unwrap(current.lspPrepareCallHierarchy(language, rootUri, uri, req)),
   lspIncomingCalls: (language: string, rootUri: string, uri: string, req: LspPosReq, item: LspCallHierarchyItemDto) =>

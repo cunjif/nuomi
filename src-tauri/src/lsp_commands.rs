@@ -726,6 +726,38 @@ pub async fn impl_lsp_outgoing_calls(
     Ok(calls.into_iter().map(Into::into).collect())
 }
 
+// ---------- virtual documents (ADR-0032 R4-6 第四钩子面) ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", tag = "outcome")]
+pub enum LspVirtualOpenDto {
+    /// The URI exists on disk — caller opens it as a real file.
+    RealFile,
+    /// No plugin answered with content.
+    NotResolved,
+    /// A plugin produced content (mirrored in the DocStore + didOpen'd);
+    /// the caller creates a read-only model from `content`.
+    Virtual { content: String },
+}
+
+/// Attempt a virtual-document open (ADR-0032 R4-6): the plugin face answers
+/// only for URIs missing on disk; real files short-circuit to `realFile`.
+pub async fn impl_lsp_open_virtual(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+) -> Result<LspVirtualOpenDto, IpcError> {
+    let lang = LspLanguageId::new(language);
+    match state.lsp_manager.doc_open_virtual(&lang, &root_uri, &uri, &lang.to_string()).await? {
+        nuomi_core::lsp::manager::VirtualOpen::RealFile => Ok(LspVirtualOpenDto::RealFile),
+        nuomi_core::lsp::manager::VirtualOpen::NotResolved => Ok(LspVirtualOpenDto::NotResolved),
+        nuomi_core::lsp::manager::VirtualOpen::Virtual { content } => {
+            Ok(LspVirtualOpenDto::Virtual { content })
+        }
+    }
+}
+
 /// Cancel an in-flight request by its frontend-issued id.
 pub async fn impl_lsp_cancel(state: &AppState, id: u64) -> Result<(), IpcError> {
     state.lsp_manager.cancel_request(id).await;

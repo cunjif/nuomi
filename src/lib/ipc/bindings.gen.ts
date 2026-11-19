@@ -1907,6 +1907,19 @@ async lspOutgoingCalls(language: string, rootUri: string, uri: string, req: LspP
 }
 },
 /**
+ * Attempt a virtual-document open (ADR-0032 R4-6 第四钩子面): plugin answers
+ * only for URIs missing on disk; `virtual` carries the content for a
+ * read-only model.
+ */
+async lspOpenVirtual(language: string, rootUri: string, uri: string) : Promise<Result<LspVirtualOpenDto, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_open_virtual", { language, rootUri, uri }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Cancel an in-flight LSP request by its frontend-issued id (ADR-0032 R1).
  */
 async lspCancel(id: number) : Promise<Result<null, IpcError>> {
@@ -2413,6 +2426,20 @@ export type LspRefStreamMessageDto = { kind: "batch"; source: string; precision:
 export type LspRenameReq = { id: number; seq: number; line: number; character: number; newName: string }
 export type LspServerConfigDto = { language: string; command: string; args?: string[]; enabled?: boolean; env?: ([string, string])[]; working_dir?: string | null; init_timeout_secs?: number }
 export type LspServerStatusDto = { language: string; status: string }
+export type LspVirtualOpenDto = 
+/**
+ * The URI exists on disk — caller opens it as a real file.
+ */
+{ outcome: "realFile" } | 
+/**
+ * No plugin answered with content.
+ */
+{ outcome: "notResolved" } | 
+/**
+ * A plugin produced content (mirrored in the DocStore + didOpen'd);
+ * the caller creates a read-only model from `content`.
+ */
+{ outcome: "virtual"; content: string }
 export type LspWsSymbolDto = { name: string; kind: number; location: LspLocationDto; containerName?: string | null }
 export type LspWsSymbolReq = { id: number; query: string }
 export type MemoryEntryDto = { id: string; content: string; sourceSessionId: string | null; tags: string[]; kind: string; userProfile: boolean; createdAt: number; updatedAt: number; roleId: string | null }

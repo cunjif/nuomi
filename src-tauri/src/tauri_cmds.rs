@@ -2180,6 +2180,20 @@ pub async fn lsp_index(
     lsp_commands::impl_lsp_index(&state, language, root_path.to_string_lossy().into_owned()).await
 }
 
+/// Attempt a virtual-document open (ADR-0032 R4-6 第四钩子面): plugin answers
+/// only for URIs missing on disk; `virtual` carries the content for a
+/// read-only model.
+#[tauri::command]
+#[specta::specta]
+pub async fn lsp_open_virtual(
+    state: tauri::State<'_, AppState>,
+    language: String,
+    root_uri: String,
+    uri: String,
+) -> Result<lsp_commands::LspVirtualOpenDto, IpcError> {
+    lsp_commands::impl_lsp_open_virtual(&state, language, root_uri, uri).await
+}
+
 /// List loaded editor plugins (ADR-0032 R4-6, read-only visibility).
 #[tauri::command]
 #[specta::specta]
