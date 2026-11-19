@@ -169,6 +169,30 @@ impl LanguageProvider for ScipProvider {
         // Scoped out for v1 (QuickOpen already has the LSP/regex path).
         Ok(Vec::new())
     }
+
+    async fn prepare_call_hierarchy(
+        &self,
+        _req: &super::provider::NavRequest,
+        _token: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<super::dto::CallHierarchyItemDto>, LspError> {
+        Ok(Vec::new())
+    }
+
+    async fn incoming_calls(
+        &self,
+        _item: &super::dto::CallHierarchyItemDto,
+        _token: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<super::dto::IncomingCallDto>, LspError> {
+        Ok(Vec::new())
+    }
+
+    async fn outgoing_calls(
+        &self,
+        _item: &super::dto::CallHierarchyItemDto,
+        _token: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<super::dto::OutgoingCallDto>, LspError> {
+        Ok(Vec::new())
+    }
 }
 
 impl ScipProvider {

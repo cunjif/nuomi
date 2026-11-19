@@ -18,7 +18,10 @@ use tokio_util::sync::CancellationToken;
 use super::client::LspClient;
 use super::detector;
 use super::docstore::{self, ContentChange, DocStore};
-use super::dto::{DocSymbolDto, HoverDto, LocationDto, NavResult, WsSymbolDto};
+use super::dto::{
+    CallHierarchyItemDto, DocSymbolDto, HoverDto, IncomingCallDto, LocationDto, NavResult,
+    OutgoingCallDto, WsSymbolDto,
+};
 use super::editor_plugin::PluginHost;
 use super::mux;
 use super::provider::{LanguageProvider, LspProvider, NavRequest, WsSymbolRequest};
@@ -1113,6 +1116,82 @@ impl LspManager {
     ) -> Result<NavResult<WsSymbolDto>, LspError> {
         let providers = self.providers_for(language, root_uri).await?;
         Ok(mux::workspace_symbols_union(&providers, req, token).await)
+    }
+
+    // ---------- call hierarchy (ADR-0032 R4-10) ----------
+
+    /// First non-empty prepare result across providers (LSP answers; SCIP/
+    /// tree-sitter return empty and fall through).
+    async fn hierarchy_provider_for(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Option<(Arc<dyn LanguageProvider>, Vec<CallHierarchyItemDto>)>, LspError> {
+        for p in self.providers_for(language, root_uri).await? {
+            if !p.supports() {
+                continue;
+            }
+            if let Ok(items) = p.prepare_call_hierarchy(req, token).await {
+                if !items.is_empty() {
+                    return Ok(Some((p, items)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The callable item(s) at the cursor (first non-empty provider wins).
+    pub async fn nav_prepare_call_hierarchy(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<CallHierarchyItemDto>, LspError> {
+        Ok(self
+            .hierarchy_provider_for(language, root_uri, req, token)
+            .await?
+            .map(|(_, items)| items)
+            .unwrap_or_default())
+    }
+
+    /// Callers of the prepared item (the provider that answered prepare also
+    /// serves the direction queries — hierarchy state is provider-local).
+    pub async fn nav_incoming_calls(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        req: &NavRequest,
+        item: &CallHierarchyItemDto,
+        token: &CancellationToken,
+    ) -> Result<Vec<IncomingCallDto>, LspError> {
+        let Some((provider, _)) = self
+            .hierarchy_provider_for(language, root_uri, req, token)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        provider.incoming_calls(item, token).await
+    }
+
+    /// Callees of the prepared item (same provider-local contract).
+    pub async fn nav_outgoing_calls(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        req: &NavRequest,
+        item: &CallHierarchyItemDto,
+        token: &CancellationToken,
+    ) -> Result<Vec<OutgoingCallDto>, LspError> {
+        let Some((provider, _)) = self
+            .hierarchy_provider_for(language, root_uri, req, token)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        provider.outgoing_calls(item, token).await
     }
 }
 

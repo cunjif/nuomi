@@ -16,8 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::client::LspClient;
 use super::dto::{
-    parse_doc_symbols, parse_hover, parse_locations, parse_workspace_symbols, DocSymbolDto,
-    HoverDto, LocationDto, Precision, WsSymbolDto,
+    parse_call_hierarchy_items, parse_doc_symbols, parse_hover, parse_incoming_calls,
+    parse_locations, parse_outgoing_calls, parse_workspace_symbols, CallHierarchyItemDto,
+    DocSymbolDto, HoverDto, IncomingCallDto, LocationDto, OutgoingCallDto, Precision, WsSymbolDto,
 };
 use super::LspError;
 
@@ -85,6 +86,27 @@ pub trait LanguageProvider: Send + Sync {
         req: &WsSymbolRequest,
         token: &CancellationToken,
     ) -> Result<Vec<WsSymbolDto>, LspError>;
+
+    /// Call hierarchy (ADR-0032 R4-10): the callable item(s) at the cursor.
+    async fn prepare_call_hierarchy(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<CallHierarchyItemDto>, LspError>;
+
+    /// Callers of the prepared item.
+    async fn incoming_calls(
+        &self,
+        item: &CallHierarchyItemDto,
+        token: &CancellationToken,
+    ) -> Result<Vec<IncomingCallDto>, LspError>;
+
+    /// Callees of the prepared item.
+    async fn outgoing_calls(
+        &self,
+        item: &CallHierarchyItemDto,
+        token: &CancellationToken,
+    ) -> Result<Vec<OutgoingCallDto>, LspError>;
 }
 
 /// The LSP-backed provider: one running server process.
@@ -193,5 +215,40 @@ impl LanguageProvider for LspProvider {
     ) -> Result<Vec<WsSymbolDto>, LspError> {
         let raw = self.client.workspace_symbol(&req.query, token).await?;
         Ok(parse_workspace_symbols(&raw))
+    }
+
+    async fn prepare_call_hierarchy(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<CallHierarchyItemDto>, LspError> {
+        let raw = self
+            .client
+            .prepare_call_hierarchy(&req.uri, req.line, req.character, token)
+            .await?;
+        Ok(parse_call_hierarchy_items(&raw))
+    }
+
+    async fn incoming_calls(
+        &self,
+        item: &CallHierarchyItemDto,
+        token: &CancellationToken,
+    ) -> Result<Vec<IncomingCallDto>, LspError> {
+        // Item round-trips as its own wire shape (same field names).
+        let item_json = serde_json::to_value(item)
+            .map_err(|e| LspError::Protocol(format!("item serialize: {e}")))?;
+        let raw = self.client.incoming_calls(&item_json, token).await?;
+        Ok(parse_incoming_calls(&raw))
+    }
+
+    async fn outgoing_calls(
+        &self,
+        item: &CallHierarchyItemDto,
+        token: &CancellationToken,
+    ) -> Result<Vec<OutgoingCallDto>, LspError> {
+        let item_json = serde_json::to_value(item)
+            .map_err(|e| LspError::Protocol(format!("item serialize: {e}")))?;
+        let raw = self.client.outgoing_calls(&item_json, token).await?;
+        Ok(parse_outgoing_calls(&raw))
     }
 }

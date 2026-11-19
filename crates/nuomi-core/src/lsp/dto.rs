@@ -291,6 +291,104 @@ fn parse_ws_symbol(value: &Value) -> Option<WsSymbolDto> {
     })
 }
 
+/// One callable item in a call hierarchy (LSP CallHierarchyItem).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallHierarchyItemDto {
+    pub name: String,
+    pub kind: i64,
+    pub detail: Option<String>,
+    pub uri: String,
+    pub range: RangeDto,
+    pub selection_range: RangeDto,
+}
+
+/// `callHierarchy/incomingCalls` entry: a caller item + the call sites inside
+/// it (the caller's `selectionRange` is where the caller itself is defined).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingCallDto {
+    pub item: CallHierarchyItemDto,
+    pub from_ranges: Vec<RangeDto>,
+}
+
+/// `callHierarchy/outgoingCalls` entry: a callee item + the call sites in the
+/// prepared item.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutgoingCallDto {
+    pub item: CallHierarchyItemDto,
+    pub from_ranges: Vec<RangeDto>,
+}
+
+fn parse_call_hierarchy_item(value: &Value) -> Option<CallHierarchyItemDto> {
+    let obj = value.as_object()?;
+    let name = obj.get("name")?.as_str()?.to_string();
+    let kind = obj.get("kind").and_then(Value::as_i64).unwrap_or(0);
+    let uri = obj.get("uri")?.as_str()?.to_string();
+    Some(CallHierarchyItemDto {
+        name,
+        kind,
+        detail: obj.get("detail").and_then(Value::as_str).map(String::from),
+        uri,
+        range: parse_range(obj.get("range")?)?,
+        selection_range: match obj.get("selectionRange").and_then(parse_range) {
+            Some(r) => r,
+            None => parse_range(obj.get("range")?)?,
+        },
+    })
+}
+
+fn parse_call_direction(
+    value: &Value,
+    field: &str,
+) -> Option<(CallHierarchyItemDto, Vec<RangeDto>)> {
+    let obj = value.as_object()?;
+    let item = parse_call_hierarchy_item(obj.get(field)?)?;
+    let from_ranges = obj
+        .get("fromRanges")
+        .and_then(Value::as_array)
+        .map(|rs| rs.iter().filter_map(parse_range).collect())
+        .unwrap_or_default();
+    Some((item, from_ranges))
+}
+
+/// Parse `textDocument/prepareCallHierarchy` (item[] or null).
+pub fn parse_call_hierarchy_items(value: &Value) -> Vec<CallHierarchyItemDto> {
+    match value {
+        Value::Array(items) => items.iter().filter_map(parse_call_hierarchy_item).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Parse `callHierarchy/incomingCalls` (entry[] or null).
+pub fn parse_incoming_calls(value: &Value) -> Vec<IncomingCallDto> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|v| {
+                parse_call_direction(v, "from")
+                    .map(|(item, from_ranges)| IncomingCallDto { item, from_ranges })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Parse `callHierarchy/outgoingCalls` (entry[] or null).
+pub fn parse_outgoing_calls(value: &Value) -> Vec<OutgoingCallDto> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|v| {
+                parse_call_direction(v, "to")
+                    .map(|(item, from_ranges)| OutgoingCallDto { item, from_ranges })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Parse `workspace/symbol` responses (SymbolInformation[]).
 pub fn parse_workspace_symbols(value: &Value) -> Vec<WsSymbolDto> {
     match value {

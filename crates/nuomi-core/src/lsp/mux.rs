@@ -364,6 +364,30 @@ mod tests {
         ) -> Result<Vec<WsSymbolDto>, LspError> {
             Ok(self.ws_symbols.clone())
         }
+
+        async fn prepare_call_hierarchy(
+            &self,
+            _req: &NavRequest,
+            _token: &CancellationToken,
+        ) -> Result<Vec<super::super::dto::CallHierarchyItemDto>, LspError> {
+            Ok(Vec::new())
+        }
+
+        async fn incoming_calls(
+            &self,
+            _item: &super::super::dto::CallHierarchyItemDto,
+            _token: &CancellationToken,
+        ) -> Result<Vec<super::super::dto::IncomingCallDto>, LspError> {
+            Ok(Vec::new())
+        }
+
+        async fn outgoing_calls(
+            &self,
+            _item: &super::super::dto::CallHierarchyItemDto,
+            _token: &CancellationToken,
+        ) -> Result<Vec<super::super::dto::OutgoingCallDto>, LspError> {
+            Ok(Vec::new())
+        }
     }
 
     fn provider(id: &str, priority: i32, locations: Vec<LocationDto>) -> Arc<dyn LanguageProvider> {

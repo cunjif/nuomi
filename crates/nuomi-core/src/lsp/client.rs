@@ -578,6 +578,55 @@ impl LspClient {
         .await
     }
 
+    /// Request `textDocument/prepareCallHierarchy` (ADR-0032 R4-10): the
+    /// callable item(s) at the cursor (methods/functions), the seeds for the
+    /// incoming/outgoing hierarchy queries.
+    pub async fn prepare_call_hierarchy(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+        token: &CancellationToken,
+    ) -> Result<Value, LspError> {
+        self.request_cancellable(
+            "textDocument/prepareCallHierarchy",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+            }),
+            token,
+        )
+        .await
+    }
+
+    /// Request `callHierarchy/incomingCalls`: callers of the prepared item.
+    pub async fn incoming_calls(
+        &self,
+        item: &Value,
+        token: &CancellationToken,
+    ) -> Result<Value, LspError> {
+        self.request_cancellable(
+            "callHierarchy/incomingCalls",
+            json!({ "item": item }),
+            token,
+        )
+        .await
+    }
+
+    /// Request `callHierarchy/outgoingCalls`: callees of the prepared item.
+    pub async fn outgoing_calls(
+        &self,
+        item: &Value,
+        token: &CancellationToken,
+    ) -> Result<Value, LspError> {
+        self.request_cancellable(
+            "callHierarchy/outgoingCalls",
+            json!({ "item": item }),
+            token,
+        )
+        .await
+    }
+
     /// Request `textDocument/prepareRename` (ADR-0031 M2).
     pub async fn prepare_rename(
         &self,
