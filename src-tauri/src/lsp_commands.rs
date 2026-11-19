@@ -528,7 +528,10 @@ pub async fn impl_lsp_index(
         .index_run(&lang, std::path::Path::new(&root))
         .await
         .map_err(IpcError::from)?;
-    Ok(LspIndexReportDto { language, documents })
+    Ok(LspIndexReportDto {
+        language,
+        documents,
+    })
 }
 
 /// Cancel an in-flight request by its frontend-issued id.
