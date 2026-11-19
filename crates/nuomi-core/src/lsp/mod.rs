@@ -28,6 +28,7 @@ pub mod scip_index;
 pub mod scip_provider;
 pub mod stack;
 pub mod transport;
+pub mod treesitter;
 pub mod types;
 pub mod uri;
 pub mod watcher;

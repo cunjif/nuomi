@@ -156,7 +156,13 @@ impl ScipIndex {
     /// Occurrence covering the given position in a workspace-relative path.
     /// Files not present in the freshness snapshot (new since indexing) or
     /// with changed mtime/size degrade to None.
-    pub fn locate(&self, root: &Path, relative_path: &str, line: u32, character: u32) -> Option<&ScipOcc> {
+    pub fn locate(
+        &self,
+        root: &Path,
+        relative_path: &str,
+        line: u32,
+        character: u32,
+    ) -> Option<&ScipOcc> {
         if !self.fresh(root, relative_path) {
             return None;
         }
@@ -193,7 +199,13 @@ impl ScipIndex {
                 }
             }
         }
-        out.sort_by(|a, b| (&a.relative_path, a.start_line, a.start_char).cmp(&(&b.relative_path, b.start_line, b.start_char)));
+        out.sort_by(|a, b| {
+            (&a.relative_path, a.start_line, a.start_char).cmp(&(
+                &b.relative_path,
+                b.start_line,
+                b.start_char,
+            ))
+        });
         out.dedup();
         out
     }
@@ -369,7 +381,9 @@ mod tests {
         let root = temp_root();
         let idx = ScipIndex::parse(&fixture(), &root, index_path_for_root(&root)).unwrap();
         // The impl target has no definition occurrence in the fixture → empty.
-        assert!(idx.implementations(&root, "foo. core lib A#def.").is_empty());
+        assert!(idx
+            .implementations(&root, "foo. core lib A#def.")
+            .is_empty());
         std::fs::remove_dir_all(&root).ok();
     }
 

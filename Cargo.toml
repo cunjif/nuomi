@@ -48,6 +48,13 @@ flate2 = "1"
 # SCIP offline index parsing (ADR-0032 R4-4): rust-protobuf aligned with scip 0.10.
 protobuf = "=3.7.2"
 scip = "0.10"
+# tree-sitter fallback provider (ADR-0032 R4-5): six-language grammar set.
+tree-sitter = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
 base64 = "0.22"
 
 # steward attachment text extraction (steward_workbench_v2 4.3)

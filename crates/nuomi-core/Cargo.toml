@@ -37,6 +37,12 @@ globset.workspace = true
 flate2.workspace = true
 protobuf.workspace = true
 scip.workspace = true
+tree-sitter.workspace = true
+tree-sitter-typescript.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-java.workspace = true
 # Regex for steward data cleansing redaction patterns (K-Steward-5).
 regex = "1"
 # Steward attachment text extraction (steward_workbench_v2 4.3): PDF via

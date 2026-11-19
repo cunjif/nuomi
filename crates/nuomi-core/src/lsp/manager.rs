@@ -809,6 +809,15 @@ impl LspManager {
         if let Some((index, root)) = scip.as_ref() {
             providers.push(Arc::new(ScipProvider::new(Arc::clone(index), root.clone())));
         }
+        // tree-sitter fallback (ADR-0032 R4-5): bottom rung for the six
+        // built-in grammars — outline + same-file approximate definition,
+        // served from the DocStore text mirror.
+        if super::treesitter::supported_languages().contains(&language.as_str()) {
+            providers.push(Arc::new(super::treesitter::TreeSitterProvider::new(
+                language.as_str(),
+                Arc::clone(&self.docs),
+            )));
+        }
         Ok(providers)
     }
 
@@ -857,8 +866,9 @@ impl LspManager {
     /// Language-agnostic: every language's queries see the mounted index.
     pub async fn load_scip_index(&self, root: &std::path::Path) -> Result<usize, LspError> {
         let path = scip_mod::index_path_for_root(root);
-        let bytes = std::fs::read(&path)
-            .map_err(|e| LspError::NotAvailable(format!("index.scip not found at {}: {e}", path.display())))?;
+        let bytes = std::fs::read(&path).map_err(|e| {
+            LspError::NotAvailable(format!("index.scip not found at {}: {e}", path.display()))
+        })?;
         let index = Arc::new(ScipIndex::parse(&bytes, root, path)?);
         let docs = index.document_count();
         *self.scip.lock().await = Some((index, root.to_path_buf()));

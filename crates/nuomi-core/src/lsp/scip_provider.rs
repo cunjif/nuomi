@@ -74,51 +74,89 @@ impl LanguageProvider for ScipProvider {
         true
     }
 
-    async fn hover(&self, _req: &NavRequest, _token: &CancellationToken) -> Result<Option<HoverDto>, LspError> {
+    async fn hover(
+        &self,
+        _req: &NavRequest,
+        _token: &CancellationToken,
+    ) -> Result<Option<HoverDto>, LspError> {
         // SCIP carries no hover content; let LSP/regex answer.
         Ok(None)
     }
 
-    async fn definition(&self, req: &NavRequest, _token: &CancellationToken) -> Result<Vec<LocationDto>, LspError> {
+    async fn definition(
+        &self,
+        req: &NavRequest,
+        _token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError> {
         let Some(relative) = self.relative_of(&req.uri) else {
             return Ok(Vec::new());
         };
-        let Some(occ) = self.index.locate(&self.root, &relative, req.line, req.character) else {
+        let Some(occ) = self
+            .index
+            .locate(&self.root, &relative, req.line, req.character)
+        else {
             return Ok(Vec::new());
         };
         let symbol = occ.symbol.clone();
-        Ok(self.to_locations(self.index.definition(&self.root, &symbol).into_iter().collect()))
+        Ok(self.to_locations(
+            self.index
+                .definition(&self.root, &symbol)
+                .into_iter()
+                .collect(),
+        ))
     }
 
-    async fn type_definition(&self, _req: &NavRequest, _token: &CancellationToken) -> Result<Vec<LocationDto>, LspError> {
+    async fn type_definition(
+        &self,
+        _req: &NavRequest,
+        _token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError> {
         // SCIP's relationship model does not carry type-definition edges in
         // the common indexer output; let LSP answer.
         Ok(Vec::new())
     }
 
-    async fn implementation(&self, req: &NavRequest, _token: &CancellationToken) -> Result<Vec<LocationDto>, LspError> {
+    async fn implementation(
+        &self,
+        req: &NavRequest,
+        _token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError> {
         let Some(relative) = self.relative_of(&req.uri) else {
             return Ok(Vec::new());
         };
-        let Some(occ) = self.index.locate(&self.root, &relative, req.line, req.character) else {
+        let Some(occ) = self
+            .index
+            .locate(&self.root, &relative, req.line, req.character)
+        else {
             return Ok(Vec::new());
         };
         let symbol = occ.symbol.clone();
         Ok(self.to_locations(self.index.implementations(&self.root, &symbol)))
     }
 
-    async fn references(&self, req: &NavRequest, _token: &CancellationToken) -> Result<Vec<LocationDto>, LspError> {
+    async fn references(
+        &self,
+        req: &NavRequest,
+        _token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError> {
         let Some(relative) = self.relative_of(&req.uri) else {
             return Ok(Vec::new());
         };
-        let Some(occ) = self.index.locate(&self.root, &relative, req.line, req.character) else {
+        let Some(occ) = self
+            .index
+            .locate(&self.root, &relative, req.line, req.character)
+        else {
             return Ok(Vec::new());
         };
         let symbol = occ.symbol.clone();
         Ok(self.to_locations(self.index.references(&self.root, &symbol)))
     }
 
-    async fn document_symbols(&self, _req: &NavRequest, _token: &CancellationToken) -> Result<Vec<DocSymbolDto>, LspError> {
+    async fn document_symbols(
+        &self,
+        _req: &NavRequest,
+        _token: &CancellationToken,
+    ) -> Result<Vec<DocSymbolDto>, LspError> {
         // Occurrence-derived pseudo-trees are noisier than LSP/regex trees.
         Ok(Vec::new())
     }
@@ -142,4 +180,3 @@ impl ScipProvider {
         Some(stripped.to_string_lossy().replace('\\', "/"))
     }
 }
-
