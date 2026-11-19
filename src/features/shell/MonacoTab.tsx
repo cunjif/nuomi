@@ -107,8 +107,35 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
     queryKey: productId !== null ? ["product", productId] : ["file", effectiveWsId, effectivePath],
     queryFn: () => productId !== null ? ipc.productRead(productId) : ipc.readFile(effectivePath, effectiveWsId),
   });
+
+  // Virtual document (ADR-0032 R4-6 第四钩子面): when the file read fails,
+  // ask the resolve-virtual-document plugin face for content behind the URI.
+  // A plugin answer turns the error tab into a read-only model.
+  const virtualRoot = useMemo(() => {
+    const ws = (workspacesQuery.data ?? []).find((w) => w.id === effectiveWsId);
+    const root = (ws?.directories ?? []).find(
+      (d) => d.isActive && d.available && d.mounted,
+    )?.absPath ?? ws?.rootPath ?? "";
+    return root.replaceAll("\\", "/").replace(/\/+$/, "");
+  }, [workspacesQuery.data, effectiveWsId]);
+  const virtualLanguage = languageForPath(path);
+  const virtualQuery = useQuery({
+    queryKey: ["lsp-virtual", virtualLanguage, virtualRoot, effectivePath],
+    queryFn: () =>
+      ipc.lspOpenVirtual(
+        virtualLanguage,
+        `file:///${virtualRoot}`,
+        `file:///${virtualRoot}/${effectivePath.replaceAll("\\", "/")}`,
+      ),
+    enabled: fileQuery.isError && productId === null && LSP_LANGUAGES.includes(virtualLanguage),
+    staleTime: Infinity,
+  });
+  const vdata = virtualQuery.data;
+  const isVirtualDocument = vdata?.outcome === "virtual";
+  const virtualContent = isVirtualDocument && vdata !== undefined ? vdata.content : undefined;
+
   const [draft, setDraft] = useState<string | null>(null);
-  const value = draft ?? fileQuery.data ?? "";
+  const value = draft ?? fileQuery.data ?? virtualContent ?? "";
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
   // WYSIWYG imperative surface (outline reveal) for markdown files. State
   // (not a ref) so pending-jump/active-editor effects re-run once the
@@ -157,7 +184,7 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
   // version bump on cache fill re-runs this memo so the outline populates.
   const extVersion = useEditorExtVersion();
   const regexSymbols = useMemo<DocumentSymbol[]>(() => {
-    if (fileQuery.isLoading || fileQuery.isError) return [];
+    if (fileQuery.isLoading || (fileQuery.isError && !isVirtualDocument)) return [];
     const providers = getOutlineProviders().filter(
       (p) => p.languages.includes("*") || p.languages.includes(language),
     );
@@ -220,6 +247,10 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
   });
 
   const save = (): void => {
+    if (isVirtualDocument) {
+      toast.info(t("editor.virtualReadonly"));
+      return;
+    }
     if (!saveMut.isPending && !fileQuery.isLoading) saveMut.mutate();
   };
   saveRef.current = save;
@@ -278,7 +309,7 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
   // View-mode toggle (</> icon) and outline button both float at the editor's
   // top-right corner, stacked vertically (</> above, outline below). No active
   // highlight — just hover/click feedback. Save is Ctrl+S only (no button).
-  const isMdFile = /\.md$/i.test(path);
+  const isMdFile = /\.md$/i.test(path) && !isVirtualDocument;
   const viewToggleButton: ReactNode = isMdFile && (
     <button
       type="button"
@@ -289,6 +320,16 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
     >
       {"</>"}
     </button>
+  );
+  // Virtual document provenance badge: the content behind this URI comes
+  // from a plugin, the tab is read-only, and Ctrl+S is a no-op toast.
+  const virtualBadge: ReactNode = isVirtualDocument && (
+    <span
+      title={t("editor.virtualHint")}
+      className="rounded bg-ink-muted/15 px-1.5 py-0.5 text-[10px] text-ink-muted"
+    >
+      {t("editor.virtualBadge")}
+    </span>
   );
   const outlineButton: ReactNode = symbols.length > 0 && (
     <button
@@ -301,7 +342,9 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
     </button>
   );
 
-  const editorBody = fileQuery.isError ? (
+  // Virtual content stands in for a failed read: the editor mounts read-only
+  // with a provenance badge instead of the error page.
+  const editorBody = fileQuery.isError && !isVirtualDocument ? (
     <p className="p-3 text-sm text-state-danger">{describeError(fileQuery.error)}</p>
   ) : fileQuery.isLoading ? (
     <div className="p-3">
@@ -416,7 +459,7 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
           // targets (Monaco's default happens to be peek; declared
           // explicitly so a Monaco upgrade can't silently change it).
           gotoLocation: { multipleDefinitions: "peek", multipleReferences: "peek" },
-          readOnly: productId !== null,
+          readOnly: productId !== null || isVirtualDocument,
         }}
       />
     </Suspense>
@@ -487,7 +530,8 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
               <div ref={outlineControlsRef} className="absolute right-1 top-1 z-20 flex flex-col items-end gap-1">
                 <div className="flex items-center gap-1 rounded border border-ink-muted/40 bg-surface-raised p-1 shadow-sm">
                   {viewToggleButton}
-                  {outlineButton}
+                  {virtualBadge}
+          {outlineButton}
                 </div>
                 {outlineOpen && symbols.length > 0 && (
                   <div className="max-h-[80vh] w-[10.8vw] overflow-y-auto rounded border border-ink-muted/40 bg-surface-raised p-2 shadow-sm">
