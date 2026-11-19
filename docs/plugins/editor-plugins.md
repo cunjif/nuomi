@@ -78,6 +78,29 @@ URI 按普通错误处理，服务器进程不被触碰。
 **禁止导入任何 host 函数**：宿主 Linker 为空，guest 声明导入即实例化失败。
 这是纯计算沙箱的安全边界——插件没有文件、网络、子进程能力面。
 
+## 能力声明（capabilities，ADR-0032 R4-7 锚点兑现）
+
+钩子面白名单之外，插件还可以声明**宿主能力**——未声明的能力宿主不注入
+对应函数，guest 导入即实例化失败（fail-closed）。
+
+```toml
+[capabilities.fs_read]
+# glob 匹配规范化后的【绝对路径】（canonicalize 解析 symlink——防目录逃逸）；
+# 路径由 guest 以相对插件目录的形式传入，宿主 join 后规范化。
+# 示例：插件目录下 data 子树的任意文件。
+fs_read = ["**/data/**"]
+```
+
+| 能力 | 宿主函数 | 约束 |
+|---|---|---|
+| `capabilities.fs_read` | `nuomi.fs_read(pathPtr, pathLen) -> (outPtr, outLen)` | 相对插件目录解析 + ParentDir/RootDir 拒绝 + canonicalize 后 glob 门控 + 1MB 尺寸上限；失败返回 `(-1, 0)` |
+| `capabilities.network` | v1 仅解析存储——http 宿主函数需 async 调用改造，登记后续 | — |
+| spawn | **不做**——进程派生不向 WASM 插件开放 | — |
+
+fs_read 的读文件语义：只允许读**插件目录内**的声明文件（数据/词典/映射
+表随插件分发），工作区文件不经此通道（工作区内容由虚拟文档钩子
+`resolve-virtual-document` 负责——按需生成的内容而非静态资产）。
+
 ## 热路径预算
 
 每次 `hook` 调用在一个全新 `Store` 中执行，`max_fuel` 燃料封顶（约几毫秒

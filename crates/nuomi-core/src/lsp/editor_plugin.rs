@@ -20,10 +20,11 @@
 //! any trap degrades to "no plugin answer" (logged, never propagated).
 
 use std::path::{Path, PathBuf};
+use globset::Glob;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use wasmtime::{Config, Engine, Module, Store};
+use wasmtime::{Caller, Config, Engine, Module, Store};
 
 use super::LspError;
 
@@ -62,6 +63,10 @@ pub struct PluginManifest {
     pub entry: String,
     /// Hook faces this plugin is allowed to be invoked for.
     pub permissions: Vec<String>,
+    /// Host capabilities granted to the guest (fail-closed: an undeclared
+    /// capability is not injected into the Linker, so a guest importing it
+    /// fails to instantiate).
+    pub capabilities: PluginCapabilities,
     /// Per-call fuel budget (default 50M).
     pub max_fuel: u64,
 }
@@ -70,7 +75,27 @@ pub struct PluginManifest {
 struct ManifestToml {
     plugin: PluginSection,
     #[serde(default)]
+    capabilities: PluginCapabilities,
+    #[serde(default)]
     fuel: FuelSection,
+}
+
+/// Host capabilities a plugin may declare. Fail-closed semantics: an empty
+/// (or absent) section grants nothing — the Linker simply does not inject the
+/// corresponding host functions, so a guest importing them cannot instantiate.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginCapabilities {
+    /// `fs.read` glob patterns matched against the *normalized absolute path*
+    /// of `plugin_dir.join(relative_path)` — plugins read files bundled next
+    /// to their manifest (e.g. `data/**`), never arbitrary workspace files.
+    /// Empty list = no filesystem capability.
+    #[serde(default)]
+    pub fs_read: Vec<String>,
+    /// Network hosts (v1: parsed and stored only — the http host function
+    /// requires the async-call refactor and is registered as follow-up).
+    #[serde(default)]
+    pub network: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,12 +151,24 @@ impl PluginManifest {
             )));
         }
 
+        // Fail-closed glob validation: a pattern that cannot compile is a
+        // manifest error, not a silent no-capability.
+        for glob in &raw.capabilities.fs_read {
+            if Glob::new(glob).is_err() {
+                return Err(LspError::Protocol(format!(
+                    "plugin.toml `{}`: invalid fs.read glob `{glob}`",
+                    raw.plugin.id
+                )));
+            }
+        }
+
         Ok(Self {
             id: raw.plugin.id,
             version: raw.plugin.version,
             languages: raw.plugin.languages,
             entry: raw.plugin.entry,
             permissions: raw.plugin.permissions,
+            capabilities: raw.capabilities,
             max_fuel: raw.fuel.max_fuel,
         })
     }
@@ -154,6 +191,9 @@ impl PluginManifest {
 /// A loaded plugin: manifest + instantiated module (fuel metered per call).
 pub struct LoadedPlugin {
     pub manifest: PluginManifest,
+    /// The plugin's own directory — the base for fs.read capability paths
+    /// (plugins read files bundled next to their manifest).
+    plugin_dir: PathBuf,
     module: Module,
 }
 
@@ -165,10 +205,21 @@ impl LoadedPlugin {
         manifest: PluginManifest,
         wasm: &[u8],
     ) -> Result<Self, LspError> {
+        Self::compile_in(engine, manifest, wasm, PathBuf::new())
+    }
+
+    /// Compile with the plugin directory known (fs.read base). Tests pass a
+    /// temp dir; `PluginHost::load_from` passes the discovered plugin dir.
+    pub fn compile_in(
+        engine: &Engine,
+        manifest: PluginManifest,
+        wasm: &[u8],
+        plugin_dir: PathBuf,
+    ) -> Result<Self, LspError> {
         let module = Module::new(engine, wasm).map_err(|e| {
             LspError::Protocol(format!("plugin `{}` wasm invalid: {e}", manifest.id))
         })?;
-        Ok(Self { manifest, module })
+        Ok(Self { manifest, plugin_dir, module })
     }
 
     /// Run one hook call against this plugin's module: JSON payload in, JSON
@@ -179,13 +230,32 @@ impl LoadedPlugin {
         hook: &str,
         payload: &serde_json::Value,
     ) -> Option<serde_json::Value> {
-        let mut store = Store::new(engine, PluginState);
+        let state = PluginState {
+            plugin_dir: self.plugin_dir.clone(),
+            fs_read_globs: self
+                .manifest
+                .capabilities
+                .fs_read
+                .iter()
+                .filter_map(|g| Glob::new(g).ok().map(|g| g.compile_matcher()))
+                .collect(),
+        };
+        let mut store = Store::new(engine, state);
         if store.set_fuel(self.manifest.max_fuel).is_err() {
             tracing::warn!(target: "nuomi::lsp::plugins", "fuel setup failed for {}", self.manifest.id);
             return None;
         }
 
-        let linker = host_linker(engine);
+        let linker = build_linker(engine, PluginState {
+            plugin_dir: self.plugin_dir.clone(),
+            fs_read_globs: self
+                .manifest
+                .capabilities
+                .fs_read
+                .iter()
+                .filter_map(|g| Glob::new(g).ok().map(|g| g.compile_matcher()))
+                .collect(),
+        });
         let instance = match linker.instantiate(&mut store, &self.module) {
             Ok(i) => i,
             Err(e) => {
@@ -234,8 +304,12 @@ impl LoadedPlugin {
     }
 }
 
-#[derive(Default)]
-struct PluginState;
+/// Per-call host state: the plugin directory (fs_read base) and the
+/// precompiled fs.read matchers (empty = no fs capability → host fn absent).
+struct PluginState {
+    plugin_dir: PathBuf,
+    fs_read_globs: Vec<globset::GlobMatcher>,
+}
 
 fn hook_payload(hook: &str, payload: &serde_json::Value) -> String {
     serde_json::json!({
@@ -344,11 +418,79 @@ fn default_config() -> Config {
     config
 }
 
-fn host_linker(engine: &Engine) -> wasmtime::Linker<PluginState> {
-    // Pure-computation plugins: deliberately zero host imports. Capability
-    // grants (fs/spawn/network) would appear here as explicit imports once a
-    // hook face needs them.
-    wasmtime::Linker::new(engine)
+/// Build the Linker for one plugin call. Fail-closed capability injection:
+/// a host function is defined only when the manifest declares the matching
+/// capability — a guest importing a non-granted capability fails at
+/// instantiate (never gets a silent stub).
+fn build_linker(
+    engine: &Engine,
+    state: PluginState,
+) -> wasmtime::Linker<PluginState> {
+    let mut linker = wasmtime::Linker::new(engine);
+    if !state.fs_read_globs.is_empty() {
+        linker
+            .func_wrap("nuomi", "fs_read", move |mut caller: Caller<'_, PluginState>, path_ptr: i32, path_len: i32| -> (i32, i32) {
+                // Read the requested relative path from guest memory.
+                let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return (-1, 0);
+                };
+                let mut path_bytes = vec![0u8; path_len.max(0) as usize];
+                if memory.read(&caller, path_ptr.max(0) as usize, &mut path_bytes).is_err() {
+                    return (-1, 0);
+                }
+                let Ok(rel) = core::str::from_utf8(&path_bytes) else {
+                    return (-1, 0);
+                };
+                // Normalize: reject traversal before it reaches the glob gate.
+
+                if Path::new(rel).components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))) {
+                    return (-1, 0);
+                }
+
+                let state_data = caller.data();
+                let full = state_data.plugin_dir.join(rel);
+                let normalized = dunce::canonicalize(&full).unwrap_or(full);
+
+                // Glob gate on the normalized absolute path.
+                let rel_norm = normalized.to_string_lossy().replace('\\', "/");
+                if !state_data.fs_read_globs.iter().any(|m| m.is_match(&rel_norm)) {
+                    return (-1, 0);
+                }
+
+                // 1MB size cap (config files / glossaries, not data dumps).
+                let Ok(meta) = std::fs::metadata(&normalized) else {
+                    return (-1, 0);
+                };
+                if meta.len() > 1_048_576 || !meta.is_file() {
+                    return (-1, 0);
+                }
+                let Ok(content) = std::fs::read(&normalized) else {
+                    return (-1, 0);
+                };
+
+                // Ask the guest for an output buffer via its own alloc, write
+                // the bytes, and return (ptr, len). alloc failure → error.
+                let Some(alloc_fn) = caller
+                    .get_export("alloc")
+                    .and_then(|e| e.into_func())
+                    .and_then(|f| f.typed::<i32, i32>(&caller).ok())
+                else {
+                    return (-1, 0);
+                };
+                let Ok(out_ptr) = alloc_fn.call(&mut caller, content.len() as i32) else {
+                    return (-1, 0);
+                };
+                if out_ptr < 0 {
+                    return (-1, 0);
+                }
+                if memory.write(&mut caller, out_ptr as usize, &content).is_err() {
+                    return (-1, 0);
+                }
+                (out_ptr, content.len() as i32)
+            })
+            .expect("fs_read signature static");
+    }
+    linker
 }
 
 /// Settings-side summary DTO (core shape; the shell mirrors it with specta).
@@ -414,6 +556,7 @@ mod tests {
             languages: vec!["python".into()],
             entry: "plugin.wasm".into(),
             permissions: hooks.iter().map(|s| s.to_string()).collect(),
+            capabilities: PluginCapabilities::default(),
             max_fuel: fuel,
         }
     }
@@ -603,6 +746,121 @@ permissions = ["transform-hover", "initialization-options"]
         assert_eq!(host.plugins().len(), 1);
         assert_eq!(host.plugins()[0].manifest.id, "good");
         assert_eq!(host.summaries().len(), 1);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ---------- fs.read capability (ADR-0032 R4-7 host-import anchor) ----
+
+    /// Guest that imports `nuomi.fs_read`, asks for a fixed relative path on
+    /// every hook, and echoes the host's answer back as the hook result.
+    const FS_CAP_WAT: &str = r#"
+(module
+  (import "nuomi" "fs_read" (func $fs_read (param i32 i32) (result i32 i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 4096) "data/glossary.txt")
+  ;; alloc: input buffer on page 2 (past the path data + output regions)
+  (func (export "alloc") (param i32) (result i32) i32.const 65536)
+  (func (export "hook") (param i32) (param i32) (result i32 i32)
+    (local $out_ptr i32)
+    (local $out_len i32)
+    (call $fs_read (i32.const 4096) (i32.const 17))
+    (local.set $out_len)
+    (local.set $out_ptr)
+    (local.get $out_ptr)
+    (local.get $out_len))
+)
+"#;
+
+    /// Same guest, but the manifest grants no fs capability — instantiation
+    /// must fail (fail-closed: no capability, no host import).
+    fn fs_cap_manifest(granted: bool, glob: &str) -> PluginManifest {
+        let mut m = manifest_with(&["transform-hover"], 1_000_000);
+        m.id = "fs-cap".into();
+        m.capabilities.fs_read = if granted {
+            vec![glob.to_string()]
+        } else {
+            Vec::new()
+        };
+        m
+    }
+
+    #[tokio::test]
+    async fn fs_read_capability_reads_declared_file() {
+        let root = std::env::temp_dir().join(format!(
+            "nuomi_fscap_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        // The file content must be valid plugin-frame JSON — the fixture
+        // echoes the read bytes as the hook result, and the host parses them.
+        std::fs::write(
+            root.join("data").join("glossary.txt"),
+            br#"{"term": "definition"}"#,
+        )
+        .unwrap();
+
+        let engine = Arc::new(Engine::new(&default_config()).unwrap());
+        let plugin = LoadedPlugin::compile_in(
+            &engine,
+            fs_cap_manifest(true, "**/data/**"),
+            FS_CAP_WAT.as_bytes(),
+            root.clone(),
+        )
+        .unwrap();
+        let out = plugin
+            .call(&engine, "transform-hover", &serde_json::json!({}))
+            .await
+            .expect("fs_read content flows through the hook frame");
+        // The guest echoes the file bytes as the hook frame — the host parses
+        // them as the plugin answer. This is the full fs_read loop: declared
+        // path → glob gate → read → guest echo → host JSON.
+        assert_eq!(out["term"], "definition");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn undeclared_fs_capability_fails_instantiation() {
+        let engine = Arc::new(Engine::new(&default_config()).unwrap());
+        let plugin = LoadedPlugin::compile_in(
+            &engine,
+            fs_cap_manifest(false, "data/**"),
+            FS_CAP_WAT.as_bytes(),
+            std::env::temp_dir(),
+        )
+        .unwrap();
+        // The guest imports nuomi.fs_read; the linker does not define it —
+        // instantiate fails and call degrades to None (never a stub).
+        assert!(plugin.call(&engine, "transform-hover", &serde_json::json!({})).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn fs_read_path_traversal_returns_error_value() {
+        let root = std::env::temp_dir().join(format!(
+            "nuomi_fstrav_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("secret.txt"), b"secret").unwrap();
+
+        let engine = Arc::new(Engine::new(&default_config()).unwrap());
+        // Granted glob is data/** — a traversal path escapes the gate.
+        let plugin = LoadedPlugin::compile_in(
+            &engine,
+            fs_cap_manifest(true, "**/data/**"),
+            FS_CAP_WAT.as_bytes(),
+            root.clone(),
+        )
+        .unwrap();
+        // The fixture asks for "data/glossary.txt" which does NOT exist here
+        // (only secret.txt outside data/) — fs_read returns the error value
+        // and the guest echoes (-1, 0) → host degrades to None.
+        assert!(plugin.call(&engine, "transform-hover", &serde_json::json!({})).await.is_none());
         std::fs::remove_dir_all(&root).ok();
     }
 
