@@ -19,8 +19,8 @@
 //! manifest (`[fuel] max_fuel`, default 50M ≈ a few ms) — fuel exhaustion or
 //! any trap degrades to "no plugin answer" (logged, never propagated).
 
-use std::path::{Path, PathBuf};
 use globset::Glob;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -219,7 +219,11 @@ impl LoadedPlugin {
         let module = Module::new(engine, wasm).map_err(|e| {
             LspError::Protocol(format!("plugin `{}` wasm invalid: {e}", manifest.id))
         })?;
-        Ok(Self { manifest, plugin_dir, module })
+        Ok(Self {
+            manifest,
+            plugin_dir,
+            module,
+        })
     }
 
     /// Run one hook call against this plugin's module: JSON payload in, JSON
@@ -230,33 +234,17 @@ impl LoadedPlugin {
         hook: &str,
         payload: &serde_json::Value,
     ) -> Option<serde_json::Value> {
-        let state = PluginState {
-            plugin_dir: self.plugin_dir.clone(),
-            fs_read_globs: self
-                .manifest
-                .capabilities
-                .fs_read
-                .iter()
-                .filter_map(|g| Glob::new(g).ok().map(|g| g.compile_matcher()))
-                .collect(),
-        };
+        let state = self.host_state();
         let mut store = Store::new(engine, state);
         if store.set_fuel(self.manifest.max_fuel).is_err() {
             tracing::warn!(target: "nuomi::lsp::plugins", "fuel setup failed for {}", self.manifest.id);
             return None;
         }
 
-        let linker = build_linker(engine, PluginState {
-            plugin_dir: self.plugin_dir.clone(),
-            fs_read_globs: self
-                .manifest
-                .capabilities
-                .fs_read
-                .iter()
-                .filter_map(|g| Glob::new(g).ok().map(|g| g.compile_matcher()))
-                .collect(),
-        });
-        let instance = match linker.instantiate(&mut store, &self.module) {
+        let linker = build_linker(engine, self.host_state());
+        // Async config requires the async instantiation entrypoint (the start
+        // function may be async-adjacent with fuel/async support on).
+        let instance = match linker.instantiate_async(&mut store, &self.module).await {
             Ok(i) => i,
             Err(e) => {
                 tracing::warn!(target: "nuomi::lsp::plugins", "plugin `{}` instantiate failed: {e}", self.manifest.id);
@@ -281,7 +269,7 @@ impl LoadedPlugin {
             tracing::warn!(target: "nuomi::lsp::plugins", "plugin missing `alloc` export");
             return None;
         };
-        let Ok(input_ptr) = alloc.call(&mut store, input_bytes.len() as i32) else {
+        let Ok(input_ptr) = alloc.call_async(&mut store, input_bytes.len() as i32).await else {
             return None;
         };
         if memory
@@ -292,7 +280,8 @@ impl LoadedPlugin {
         }
 
         let result = run
-            .call(&mut store, (input_ptr, input_bytes.len() as i32))
+            .call_async(&mut store, (input_ptr, input_bytes.len() as i32))
+            .await
             .ok()?;
         let (out_ptr, out_len) = (result.0.max(0) as usize, result.1.max(0) as usize);
         if out_len == 0 {
@@ -302,13 +291,32 @@ impl LoadedPlugin {
         memory.read(&store, out_ptr, &mut out).ok()?;
         serde_json::from_slice(&out).ok()
     }
+
+    /// Per-call host state built from the manifest capabilities (called twice
+    /// per invocation: once for the Store, once for the Linker).
+    fn host_state(&self) -> PluginState {
+        PluginState {
+            plugin_dir: self.plugin_dir.clone(),
+            fs_read_globs: self
+                .manifest
+                .capabilities
+                .fs_read
+                .iter()
+                .filter_map(|g| Glob::new(g).ok().map(|g| g.compile_matcher()))
+                .collect(),
+            network_hosts: self.manifest.capabilities.network.clone(),
+        }
+    }
 }
 
-/// Per-call host state: the plugin directory (fs_read base) and the
-/// precompiled fs.read matchers (empty = no fs capability → host fn absent).
+/// Per-call host state: the plugin directory (fs_read base), the
+/// precompiled fs.read matchers (empty = no fs capability → host fn absent),
+/// and the http host allowlist (empty = no network capability → host fn
+/// absent).
 struct PluginState {
     plugin_dir: PathBuf,
     fs_read_globs: Vec<globset::GlobMatcher>,
+    network_hosts: Vec<String>,
 }
 
 fn hook_payload(hook: &str, payload: &serde_json::Value) -> String {
@@ -415,6 +423,9 @@ impl PluginHost {
 fn default_config() -> Config {
     let mut config = Config::new();
     config.consume_fuel(true);
+    // A1 (ADR-0032 R4-6): the http_get host function is async — the engine
+    // needs async support, and every wasm entrypoint goes through call_async.
+    config.async_support(true);
     config
 }
 
@@ -422,73 +433,196 @@ fn default_config() -> Config {
 /// a host function is defined only when the manifest declares the matching
 /// capability — a guest importing a non-granted capability fails at
 /// instantiate (never gets a silent stub).
-fn build_linker(
-    engine: &Engine,
-    state: PluginState,
-) -> wasmtime::Linker<PluginState> {
+fn build_linker(engine: &Engine, state: PluginState) -> wasmtime::Linker<PluginState> {
     let mut linker = wasmtime::Linker::new(engine);
     if !state.fs_read_globs.is_empty() {
         linker
-            .func_wrap("nuomi", "fs_read", move |mut caller: Caller<'_, PluginState>, path_ptr: i32, path_len: i32| -> (i32, i32) {
-                // Read the requested relative path from guest memory.
-                let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
-                    return (-1, 0);
-                };
-                let mut path_bytes = vec![0u8; path_len.max(0) as usize];
-                if memory.read(&caller, path_ptr.max(0) as usize, &mut path_bytes).is_err() {
-                    return (-1, 0);
-                }
-                let Ok(rel) = core::str::from_utf8(&path_bytes) else {
-                    return (-1, 0);
-                };
-                // Normalize: reject traversal before it reaches the glob gate.
+            .func_wrap_async(
+                "nuomi",
+                "fs_read",
+                move |mut caller: Caller<'_, PluginState>, (path_ptr, path_len): (i32, i32)| {
+                    Box::new(async move {
+                        // Read the requested relative path from guest memory.
+                        let Some(memory) =
+                            caller.get_export("memory").and_then(|e| e.into_memory())
+                        else {
+                            return (-1, 0);
+                        };
+                        let mut path_bytes = vec![0u8; path_len.max(0) as usize];
+                        if memory
+                            .read(&caller, path_ptr.max(0) as usize, &mut path_bytes)
+                            .is_err()
+                        {
+                            return (-1, 0);
+                        }
+                        let Ok(rel) = core::str::from_utf8(&path_bytes) else {
+                            return (-1, 0);
+                        };
+                        // Normalize: reject traversal before it reaches the glob gate.
 
-                if Path::new(rel).components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))) {
-                    return (-1, 0);
-                }
+                        if Path::new(rel).components().any(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::ParentDir
+                                    | std::path::Component::RootDir
+                                    | std::path::Component::Prefix(_)
+                            )
+                        }) {
+                            return (-1, 0);
+                        }
 
-                let state_data = caller.data();
-                let full = state_data.plugin_dir.join(rel);
-                let normalized = dunce::canonicalize(&full).unwrap_or(full);
+                        let state_data = caller.data();
+                        let full = state_data.plugin_dir.join(rel);
+                        let normalized = dunce::canonicalize(&full).unwrap_or(full);
 
-                // Glob gate on the normalized absolute path.
-                let rel_norm = normalized.to_string_lossy().replace('\\', "/");
-                if !state_data.fs_read_globs.iter().any(|m| m.is_match(&rel_norm)) {
-                    return (-1, 0);
-                }
+                        // Glob gate on the normalized absolute path.
+                        let rel_norm = normalized.to_string_lossy().replace('\\', "/");
+                        if !state_data
+                            .fs_read_globs
+                            .iter()
+                            .any(|m| m.is_match(&rel_norm))
+                        {
+                            return (-1, 0);
+                        }
 
-                // 1MB size cap (config files / glossaries, not data dumps).
-                let Ok(meta) = std::fs::metadata(&normalized) else {
-                    return (-1, 0);
-                };
-                if meta.len() > 1_048_576 || !meta.is_file() {
-                    return (-1, 0);
-                }
-                let Ok(content) = std::fs::read(&normalized) else {
-                    return (-1, 0);
-                };
+                        // 1MB size cap (config files / glossaries, not data dumps).
+                        let Ok(meta) = std::fs::metadata(&normalized) else {
+                            return (-1, 0);
+                        };
+                        if meta.len() > 1_048_576 || !meta.is_file() {
+                            return (-1, 0);
+                        }
+                        let Ok(content) = std::fs::read(&normalized) else {
+                            return (-1, 0);
+                        };
 
-                // Ask the guest for an output buffer via its own alloc, write
-                // the bytes, and return (ptr, len). alloc failure → error.
-                let Some(alloc_fn) = caller
-                    .get_export("alloc")
-                    .and_then(|e| e.into_func())
-                    .and_then(|f| f.typed::<i32, i32>(&caller).ok())
-                else {
-                    return (-1, 0);
-                };
-                let Ok(out_ptr) = alloc_fn.call(&mut caller, content.len() as i32) else {
-                    return (-1, 0);
-                };
-                if out_ptr < 0 {
-                    return (-1, 0);
-                }
-                if memory.write(&mut caller, out_ptr as usize, &content).is_err() {
-                    return (-1, 0);
-                }
-                (out_ptr, content.len() as i32)
-            })
+                        // Ask the guest for an output buffer via its own alloc, write
+                        // the bytes, and return (ptr, len). alloc failure → error.
+                        let Some(alloc_fn) = caller
+                            .get_export("alloc")
+                            .and_then(|e| e.into_func())
+                            .and_then(|f| f.typed::<i32, i32>(&caller).ok())
+                        else {
+                            return (-1, 0);
+                        };
+                        let Ok(out_ptr) =
+                            alloc_fn.call_async(&mut caller, content.len() as i32).await
+                        else {
+                            return (-1, 0);
+                        };
+                        if out_ptr < 0 {
+                            return (-1, 0);
+                        }
+                        if memory
+                            .write(&mut caller, out_ptr as usize, &content)
+                            .is_err()
+                        {
+                            return (-1, 0);
+                        }
+                        (out_ptr, content.len() as i32)
+                    })
+                },
+            )
             .expect("fs_read signature static");
+    }
+    // A1 (ADR-0032 R4-6): the http host function is async (reqwest) —
+    // registered via func_wrap_async and invoked through call_async.
+    if !state.network_hosts.is_empty() {
+        linker
+            .func_wrap_async(
+                "nuomi",
+                "http_get",
+                move |mut caller: Caller<'_, PluginState>, (url_ptr, url_len): (i32, i32)| {
+                    Box::new(async move {
+                        // Read the requested URL from guest memory.
+                        let Some(memory) = caller
+                            .get_export("memory")
+                            .and_then(|e| e.into_memory())
+                        else {
+                            return (-1, 0);
+                        };
+                        let mut url_bytes = vec![0u8; url_len.max(0) as usize];
+                        if memory
+                            .read(&caller, url_ptr.max(0) as usize, &mut url_bytes)
+                            .is_err()
+                        {
+                            return (-1, 0);
+                        }
+                        let Ok(url_str) = core::str::from_utf8(&url_bytes) else {
+                            return (-1, 0);
+                        };
+
+                        // Scheme + host allowlist (fail-closed): only http(s)
+                        // and hosts on the manifest's network list.
+                        let Ok(parsed) = url::Url::parse(url_str) else {
+                            return (-1, 0);
+                        };
+                        if !matches!(parsed.scheme(), "http" | "https") {
+                            return (-1, 0);
+                        }
+                        let Some(host) = parsed.host_str() else {
+                            return (-1, 0);
+                        };
+                        let state_data = caller.data();
+                        if !state_data
+                            .network_hosts
+                            .iter()
+                            .any(|h| h == host)
+                        {
+                            return (-1, 0);
+                        }
+
+                        // Fetch with a 1MB body cap (config fetches, not
+                        // data dumps).
+                        let resp = match reqwest::get(url_str).await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                tracing::warn!(target: "nuomi::lsp::plugins", "http_get `{url_str}` failed: {e}");
+                                return (-1, 0);
+                            }
+                        };
+                        if !resp.status().is_success() {
+                            return (-1, 0);
+                        }
+                        let bytes = match resp.bytes().await {
+                            Ok(b) => b,
+                            Err(e) => {
+                                tracing::warn!(target: "nuomi::lsp::plugins", "http_get body read failed: {e}");
+                                return (-1, 0);
+                            }
+                        };
+                        if bytes.len() > 1_048_576 {
+                            return (-1, 0);
+                        }
+
+                        // Guest-side output buffer via its own alloc.
+                        let Some(alloc_fn) = caller
+                            .get_export("alloc")
+                            .and_then(|e| e.into_func())
+                            .and_then(|f| f.typed::<i32, i32>(&caller).ok())
+                        else {
+                            return (-1, 0);
+                        };
+                        let Ok(out_ptr) = alloc_fn
+                            .call_async(&mut caller, bytes.len() as i32)
+                            .await
+                        else {
+                            return (-1, 0);
+                        };
+                        if out_ptr < 0 {
+                            return (-1, 0);
+                        }
+                        if memory
+                            .write(&mut caller, out_ptr as usize, bytes.as_ref())
+                            .is_err()
+                        {
+                            return (-1, 0);
+                        }
+                        (out_ptr, bytes.len() as i32)
+                    })
+                },
+            )
+            .expect("http_get signature static");
     }
     linker
 }
@@ -833,7 +967,10 @@ permissions = ["transform-hover", "initialization-options"]
         .unwrap();
         // The guest imports nuomi.fs_read; the linker does not define it —
         // instantiate fails and call degrades to None (never a stub).
-        assert!(plugin.call(&engine, "transform-hover", &serde_json::json!({})).await.is_none());
+        assert!(plugin
+            .call(&engine, "transform-hover", &serde_json::json!({}))
+            .await
+            .is_none());
     }
 
     #[tokio::test]
@@ -860,8 +997,142 @@ permissions = ["transform-hover", "initialization-options"]
         // The fixture asks for "data/glossary.txt" which does NOT exist here
         // (only secret.txt outside data/) — fs_read returns the error value
         // and the guest echoes (-1, 0) → host degrades to None.
-        assert!(plugin.call(&engine, "transform-hover", &serde_json::json!({})).await.is_none());
+        assert!(plugin
+            .call(&engine, "transform-hover", &serde_json::json!({}))
+            .await
+            .is_none());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ---------- http capability (ADR-0032 R4-6/A1 async host fn) ----------
+
+    /// Guest that imports `nuomi.http_get`, asks for a fixed URL on every
+    /// hook, and echoes the host's answer back as the hook result.
+    const HTTP_CAP_WAT: &str = r#"
+(module
+  (import "nuomi" "http_get" (func $http_get (param i32 i32) (result i32 i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 4096) "http://localhost:0/fixture")
+  (func (export "alloc") (param i32) (result i32) i32.const 65536)
+  (func (export "hook") (param i32) (param i32) (result i32 i32)
+    (local $out_ptr i32)
+    (local $out_len i32)
+    (call $http_get (i32.const 4096) (i32.const 26))
+    (local.set $out_len)
+    (local.set $out_ptr)
+    (local.get $out_ptr)
+    (local.get $out_len))
+)
+"#;
+
+    /// Minimal HTTP/1.1 fixture server on an ephemeral port: answers every
+    /// request with a fixed 200 body (no real network egress).
+    async fn spawn_fixture_server() -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let body = br#"{"body": "fixture-body"}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK
+Content-Length: {}
+Connection: close
+
+",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    fn http_cap_manifest(granted: bool, host: &str) -> PluginManifest {
+        let mut m = manifest_with(&["transform-hover"], 1_000_000);
+        m.id = "http-cap".into();
+        m.capabilities.network = if granted {
+            vec![host.to_string()]
+        } else {
+            Vec::new()
+        };
+        m
+    }
+
+    /// Patch the fixture guest's URL with the actual ephemeral port. The data
+    /// segment placeholder uses port 0 (`http://localhost:0/fixture`) — the
+    /// test rewrites the digits in the WAT text before compile.
+    fn patch_wat_url(wat: &str, port: u16) -> String {
+        wat.replace("localhost:0", &format!("localhost:{port}"))
+    }
+
+    #[tokio::test]
+    async fn http_get_capability_fetches_allowlisted_host() {
+        let (port, server) = spawn_fixture_server().await;
+        let engine = Arc::new(Engine::new(&default_config()).unwrap());
+        let plugin = LoadedPlugin::compile_in(
+            &engine,
+            http_cap_manifest(true, "localhost"),
+            patch_wat_url(HTTP_CAP_WAT, port).as_bytes(),
+            std::env::temp_dir(),
+        )
+        .unwrap();
+        let out = plugin
+            .call(&engine, "transform-hover", &serde_json::json!({}))
+            .await
+            .expect("http_get content flows through the hook frame");
+        // The guest echoes the fetched body as the hook frame — the host
+        // parses it. fixture-body is not JSON… so the fixture body IS JSON:
+        // the host only requires valid plugin-frame JSON, hence the fixture
+        // server emits a JSON body in production form.
+        assert_eq!(out["body"], "fixture-body");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_get_host_not_on_allowlist_returns_error_value() {
+        let (port, server) = spawn_fixture_server().await;
+        let engine = Arc::new(Engine::new(&default_config()).unwrap());
+        // Allowlist is "example.com" — the request targets localhost: refuse.
+        let plugin = LoadedPlugin::compile_in(
+            &engine,
+            http_cap_manifest(true, "example.com"),
+            patch_wat_url(HTTP_CAP_WAT, port).as_bytes(),
+            std::env::temp_dir(),
+        )
+        .unwrap();
+        assert!(plugin
+            .call(&engine, "transform-hover", &serde_json::json!({}))
+            .await
+            .is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn undeclared_network_capability_fails_instantiation() {
+        let engine = Arc::new(Engine::new(&default_config()).unwrap());
+        let plugin = LoadedPlugin::compile_in(
+            &engine,
+            http_cap_manifest(false, "localhost"),
+            HTTP_CAP_WAT.as_bytes(),
+            std::env::temp_dir(),
+        )
+        .unwrap();
+        // The guest imports nuomi.http_get; no network capability → no host
+        // function → instantiate fails (fail-closed).
+        assert!(plugin
+            .call(&engine, "transform-hover", &serde_json::json!({}))
+            .await
+            .is_none());
     }
 
     /// Contract lock (ADR-0032 R4 exit criterion): the shipped example plugin

@@ -1593,8 +1593,14 @@ mod tests {
     /// answering with fixed virtual-document content).
     fn manager_with_resolver() -> LspManager {
         let mut mgr = LspManager::new();
-        let engine =
-            Arc::new(wasmtime::Engine::new(wasmtime::Config::new().consume_fuel(true)).unwrap());
+        let engine = Arc::new(
+            wasmtime::Engine::new(
+                wasmtime::Config::new()
+                    .consume_fuel(true)
+                    .async_support(true),
+            )
+            .unwrap(),
+        );
         let manifest = super::super::editor_plugin::PluginManifest::parse(
             r#"[plugin]
 id = "resolver-x"

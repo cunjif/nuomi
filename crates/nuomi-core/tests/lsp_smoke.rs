@@ -36,7 +36,11 @@ fn smoke_available(language: &str) -> bool {
 fn print_skip_banner() {
     println!("\n=== LSP smoke coverage on this machine ===");
     for (lang, cmd) in CANDIDATES {
-        let marker = if smoke_available(lang) { "✓ will run" } else { "✗ absent" };
+        let marker = if smoke_available(lang) {
+            "✓ will run"
+        } else {
+            "✗ absent"
+        };
         println!("  {lang:<12} ({cmd:<32}) {marker}");
     }
     println!("===========================================\n");
@@ -82,8 +86,8 @@ async fn run_flow(
     hover_pos: (u32, u32),
 ) -> Result<SmokeOutcome, String> {
     let lang = LspLanguageId::new(language);
-    let config = detector::detect_config(&lang)
-        .ok_or_else(|| format!("no {language} server on PATH"))?;
+    let config =
+        detector::detect_config(&lang).ok_or_else(|| format!("no {language} server on PATH"))?;
     println!("[{language}] server: {} {:?}", config.command, config.args);
 
     let client = LspClient::spawn(config)
@@ -98,7 +102,8 @@ async fn run_flow(
         .map_err(|e| format!("initialize failed: {e}"))?;
     println!("[{language}] initialized");
 
-    let doc_uri = nuomi_core::lsp::uri::path_to_uri(doc_path).map_err(|e| format!("doc uri: {e}"))?;
+    let doc_uri =
+        nuomi_core::lsp::uri::path_to_uri(doc_path).map_err(|e| format!("doc uri: {e}"))?;
     let text = std::fs::read_to_string(doc_path).map_err(|e| format!("fixture read: {e}"))?;
     client
         .did_open(&doc_uri, language, 1, &text)
@@ -114,7 +119,10 @@ async fn run_flow(
         .hover(&doc_uri, hover_pos.0, hover_pos.1, &token)
         .await
         .map_err(|e| format!("hover failed: {e}"))?;
-    let hover_nonempty = hover.as_object().map(|h| h.contains_key("contents")).unwrap_or(false);
+    let hover_nonempty = hover
+        .as_object()
+        .map(|h| h.contains_key("contents"))
+        .unwrap_or(false);
     let hover_preview = hover.to_string();
     println!(
         "[{language}] hover: {} ({} bytes)",
@@ -133,7 +141,7 @@ async fn run_flow(
         .definition(&doc_uri, hover_pos.0 + 4, hover_pos.1, &token)
         .await;
     match definition {
-        Ok(v) => println!("[{language}] definition (soft): {}", v.to_string()),
+        Ok(v) => println!("[{language}] definition (soft): {v}"),
         Err(e) => println!("[{language}] definition (soft) failed: {e}"),
     }
 

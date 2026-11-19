@@ -94,12 +94,16 @@ fs_read = ["**/data/**"]
 | 能力 | 宿主函数 | 约束 |
 |---|---|---|
 | `capabilities.fs_read` | `nuomi.fs_read(pathPtr, pathLen) -> (outPtr, outLen)` | 相对插件目录解析 + ParentDir/RootDir 拒绝 + canonicalize 后 glob 门控 + 1MB 尺寸上限；失败返回 `(-1, 0)` |
-| `capabilities.network` | v1 仅解析存储——http 宿主函数需 async 调用改造，登记后续 | — |
+| `capabilities.network` | `nuomi.http_get(urlPtr, urlLen) -> (outPtr, outLen)` | URL 只接受 http/https + host 精确匹配声明列表（`url` crate 解析）+ 响应体 1MB 上限；失败返回 `(-1, 0)`；仅 GET（无 POST 等） |
 | spawn | **不做**——进程派生不向 WASM 插件开放 | — |
 
 fs_read 的读文件语义：只允许读**插件目录内**的声明文件（数据/词典/映射
 表随插件分发），工作区文件不经此通道（工作区内容由虚拟文档钩子
 `resolve-virtual-document` 负责——按需生成的内容而非静态资产）。
+
+http_get 的异步语义：宿主函数经 wasmtime 的 func_wrap_async 注册（引擎
+开启 async support，全部 wasm 入口走 call_async）——guest 调用 http_get
+时 wasm 执行暂停、宿主 await 网络 IO 后恢复，fuel 计量继续生效。
 
 ## 热路径预算
 
