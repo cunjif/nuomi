@@ -93,8 +93,9 @@ pub enum VirtualOpen {
     /// No plugin answered with content (or none declared the face).
     NotResolved,
     /// A plugin produced content; the virtual document is open (mirrored
-    /// in the DocStore and announced to the server).
-    Virtual { bytes: usize },
+    /// in the DocStore and announced to the server). The content is carried
+    /// so a UI consumer can create a read-only model.
+    Virtual { content: String },
 }
 
 /// Manages Language Server processes for multiple languages.
@@ -791,7 +792,7 @@ impl LspManager {
             .did_open(&normalized, &language_id, 1, &content)
             .await?;
         Ok(VirtualOpen::Virtual {
-            bytes: content.len(),
+            content: content.clone(),
         })
     }
 
