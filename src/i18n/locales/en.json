@@ -1133,6 +1133,9 @@
     "nav": {
       "gotoDefinition": "Go to Definition",
       "findReferences": "Find References",
+      "callers": "Callers",
+      "callees": "Callees",
+      "noCalls": "No calls found",
       "noReferences": "No references found",
       "sourceLsp": "LSP",
       "sourceIndex": "local index",

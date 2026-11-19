@@ -1140,6 +1140,9 @@
     "nav": {
       "gotoDefinition": "转到定义",
       "findReferences": "查找引用",
+      "callers": "调用方",
+      "callees": "被调用方",
+      "noCalls": "未找到调用",
       "noReferences": "未找到引用",
       "sourceLsp": "LSP",
       "sourceIndex": "本地索引",

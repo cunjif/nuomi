@@ -143,17 +143,22 @@ export interface NavPanelOptions {
   truncated?: number;
 }
 
+/** Panel content kind (ADR-0032 R4-10): references (Alt+F1) vs call
+ * hierarchy directions (Alt+Shift+H / Ctrl+Alt+H). */
+type NavPanelKind = "references" | "incoming" | "outgoing";
+
 interface NavPanelState {
   open: boolean;
   word: string;
+  kind: NavPanelKind;
   hits: NavHit[];
   source: string | null;
   loading: boolean;
   truncated: number;
   close: () => void;
   /** Immediate display of a query still in flight (loading=true). */
-  showLoading: (word: string) => void;
-  show: (word: string, hits: NavHit[], opts?: NavPanelOptions) => void;
+  showLoading: (word: string, kind: NavPanelKind) => void;
+  show: (word: string, hits: NavHit[], opts?: NavPanelOptions & { kind?: NavPanelKind }) => void;
   /** Stream mode (R4-3f): append a batch if the panel is still on this word. */
   appendHits: (word: string, hits: NavHit[], source: string) => void;
   /** Stream mode: close the stream with the server-side deduped total. */
@@ -165,16 +170,19 @@ interface NavPanelState {
 export const useNavPanelStore = create<NavPanelState>((set) => ({
   open: false,
   word: "",
+  kind: "references" as NavPanelKind,
   hits: [],
   source: null,
   loading: false,
   truncated: 0,
   close: () => set({ open: false }),
-  showLoading: (word) => set({ open: true, word, hits: [], source: null, loading: true, truncated: 0 }),
+  showLoading: (word, kind) =>
+    set({ open: true, word, kind, hits: [], source: null, loading: true, truncated: 0 }),
   show: (word, hits, opts) =>
     set({
       open: true,
       word,
+      kind: opts?.kind ?? "references",
       hits,
       source: opts?.source ?? null,
       loading: false,
@@ -223,6 +231,7 @@ function NavPanel(): ReactNode {
   const word = useNavPanelStore((s) => s.word);
   const hits = useNavPanelStore((s) => s.hits);
   const source = useNavPanelStore((s) => s.source);
+  const kind = useNavPanelStore((s) => s.kind);
   const loading = useNavPanelStore((s) => s.loading);
   const truncated = useNavPanelStore((s) => s.truncated);
   const close = useNavPanelStore((s) => s.close);
@@ -250,11 +259,17 @@ function NavPanel(): ReactNode {
   if (!open) return null;
   const sourceLabel =
     source === "lsp" ? t("editor.nav.sourceLsp") : source === "index" ? t("editor.nav.sourceIndex") : null;
+  const kindLabel =
+    kind === "incoming"
+      ? t("editor.nav.callers")
+      : kind === "outgoing"
+        ? t("editor.nav.callees")
+        : t("editor.nav.findReferences");
   return (
     <div
       ref={rootRef}
       role="dialog"
-      aria-label={t("editor.nav.findReferences")}
+      aria-label={kindLabel}
       className="absolute bottom-4 right-4 z-20 flex max-h-96 w-96 flex-col gap-2 rounded border border-ink-muted/40 bg-surface-raised p-3 shadow-lg"
     >
       <div className="flex items-center justify-between gap-2">
@@ -279,7 +294,11 @@ function NavPanel(): ReactNode {
       {loading && <p className="text-xs text-ink-muted">{t("editor.nav.loadingReferences")}</p>}
       {!loading && (
         <ul className="min-h-0 flex-1 overflow-y-auto">
-          {hits.length === 0 && <li className="text-xs text-ink-muted">{t("editor.nav.noReferences")}</li>}
+          {hits.length === 0 && (
+            <li className="text-xs text-ink-muted">
+              {kind === "references" ? t("editor.nav.noReferences") : t("editor.nav.noCalls")}
+            </li>
+          )}
           {grouped.map((group) => (
             <li key={group.path} className="mb-1">
               <div
@@ -367,7 +386,7 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
   ): Promise<void> {
     const language = model?.getLanguageId() ?? "";
     if (model !== null && position !== null && LSP_LANGUAGES.includes(language) && !lspBlocked(language)) {
-      useNavPanelStore.getState().showLoading(word);
+      useNavPanelStore.getState().showLoading(word, "references");
       try {
         const ws = await ipc.getWorkspace();
         const root = ws.root ?? "";
@@ -427,11 +446,87 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
       }
     }
     useNavPanelStore.getState().show(word, toNavHits(getWorkspaceIndex().data?.references.get(word) ?? []), {
+      kind: "references",
       source: "index",
     });
   }
   editor.addCommand(monaco.KeyCode.F12, jumpToDefinition);
   editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.F1, findReferences);
+
+  // Call hierarchy (ADR-0032 R4-10): Alt+Shift+H = incoming (callers),
+  // Ctrl+Alt+H = outgoing (callees). VSCode chord semantics, panel-reuse.
+  const showCallHierarchy = (direction: "incoming" | "outgoing"): void => {
+    const word = currentWord();
+    if (word === null) return;
+    const model = editor.getModel();
+    const position = editor.getPosition();
+    void showCallHierarchyAsync(word, model, position, direction);
+  };
+
+  /** Alt+Shift+H / Ctrl+Alt+H (ADR-0032 R4-10): prepare at the cursor, then
+   * list callers (incoming) or callees (outgoing) in the NavPanel. LSP-only
+   * (hierarchy semantics live with the server); panel fallback shows empty. */
+  async function showCallHierarchyAsync(
+    word: string,
+    model: Monaco.editor.ITextModel | null,
+    position: Monaco.Position | null,
+    direction: "incoming" | "outgoing",
+  ): Promise<void> {
+    const language = model?.getLanguageId() ?? "";
+    if (model === null || position === null || !LSP_LANGUAGES.includes(language) || lspBlocked(language)) {
+      useNavPanelStore.getState().show(word, [], { kind: direction, source: null });
+      return;
+    }
+    useNavPanelStore.getState().showLoading(word, direction);
+    try {
+      const ws = await ipc.getWorkspace();
+      const root = ws.root ?? "";
+      if (root === "") {
+        useNavPanelStore.getState().show(word, [], { kind: direction, source: null });
+        return;
+      }
+      const rootUri = `file:///${root.replaceAll("\\", "/")}`;
+      const docUri = model.uri.toString();
+      const req = {
+        id: nextReqId(),
+        seq: seqOfDoc(docUri),
+        line: position.lineNumber - 1,
+        character: position.column - 1,
+      };
+      const items = await ipc.lspPrepareCallHierarchy(language, rootUri, docUri, req);
+      const item = items[0];
+      if (item === undefined) {
+        useNavPanelStore.getState().show(word, [], { kind: direction, source: "lsp" });
+        return;
+      }
+      const calls =
+        direction === "incoming"
+          ? await ipc.lspIncomingCalls(language, rootUri, docUri, req, item)
+          : await ipc.lspOutgoingCalls(language, rootUri, docUri, req, item);
+      const { Uri } = await import("monaco-editor");
+      const hits: NavHit[] = [];
+      for (const call of calls) {
+        // The related item's URI is the navigation target; its selectionRange
+        // marks the caller/callee definition.
+        const fsPath = Uri.parse(call.item.uri).fsPath.replaceAll("\\", "/");
+        const rel = fsPath.toLowerCase().startsWith(`${root.toLowerCase()}/`)
+          ? fsPath.slice(root.length + 1)
+          : fsPath;
+        hits.push({ path: rel, line: call.item.selectionRange.start.line, text: call.item.name });
+      }
+      useNavPanelStore.getState().show(word, hits, { kind: direction, source: "lsp" });
+    } catch {
+      useNavPanelStore.getState().show(word, [], { kind: direction, source: null });
+    }
+  }
+
+  editor.addCommand(monaco.KeyMod.Alt | monaco.KeyMod.Shift | monaco.KeyCode.KeyH, () =>
+    showCallHierarchy("incoming"),
+  );
+  editor.addCommand(
+    monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyH,
+    () => showCallHierarchy("outgoing"),
+  );
   // ADR-0031: VSCode navigateBack/Forward over the cross-tab jump history.
   // Alt+←/→ deliberately — Ctrl+- is the browser/webview zoom chord.
   editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.LeftArrow, () => jumpBack());
