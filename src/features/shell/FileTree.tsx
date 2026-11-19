@@ -424,9 +424,11 @@ function DirNode({ parent, name, depth }: { parent: string; name: string; depth:
   const expandedPaths = useUiStore((s) => (ctx.treeBucketKey !== null ? s.expandedByDir[ctx.treeBucketKey] : undefined));
   const path = joinPath(parent, name);
   const open = expandedPaths?.includes(path) ?? false;
+  // B1 (P2-N 登记清偿): key 与调用都带 workspaceId——同 path 的子目录列表
+  // 跨工作区不串缓存、不串数据（listDir 的后端按 workspaceId 解析工作区）。
   const childrenQuery = useQuery({
-    queryKey: ["dir", path],
-    queryFn: () => ipc.listDir(path),
+    queryKey: ["dir", ctx.workspaceId, path],
+    queryFn: () => ipc.listDir(path, ctx.workspaceId),
     enabled: open,
   });
   const selected = ctx.selectedPaths.includes(path);

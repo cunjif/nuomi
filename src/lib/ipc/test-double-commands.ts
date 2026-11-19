@@ -99,7 +99,7 @@ const PRESET_ROLE_NAMES = [
   "Role Director",
 ] as const;
 
-const ok = <T>(data: T): Result<T, never> => ({ status: "ok", data });
+export const ok = <T>(data: T): Result<T, never> => ({ status: "ok", data });
 const err = (code: string, message: string): Result<never, { generic: { code: string; message: string } }> => ({
   status: "error",
   error: { generic: { code, message } },
@@ -358,6 +358,7 @@ export function testDoubleCommands(): CommandSet {
       return ok(null);
     },
     async listDir(path) {
+      console.log("[td] listDir", JSON.stringify(path));
       return ok(listDir(path));
     },
     async readFile(path) {
@@ -734,6 +735,7 @@ export function testDoubleCommands(): CommandSet {
       return ok(markActiveDirectories(target));
     },
     async workspaceGetOpen() {
+      console.log("[td] workspaceGetOpen, workspaces:", (tdState.workspaces ?? []).length);
       const open = (tdState.workspaces ?? []).find((w) => w.isActive);
       return ok(open ? markActiveDirectories(open) : null);
     },

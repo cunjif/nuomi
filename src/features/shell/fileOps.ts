@@ -18,10 +18,14 @@ export function joinPath(parent: string, name: string): string {
   return parent === "" ? name : `${parent}/${name}`;
 }
 
-/** Invalidate the directory listing cache for one dir (and root as fallback). */
-function invalidateDir(qc: ReturnType<typeof useQueryClient>, dir: string): void {
-  qc.invalidateQueries({ queryKey: ["dir", dir] });
-  if (dir !== "") qc.invalidateQueries({ queryKey: ["dir", ""] });
+/**
+ * Invalidate the directory listing cache. B1 (P2-N 登记清偿): the children
+ * query keys are now `["dir", workspaceId, path]`, so the old precise
+ * `["dir", dir]` match can no longer hit — file ops are low-frequency, and a
+ * full-tree invalidation (prefix `["dir"]`) is correct for every workspace.
+ */
+function invalidateDir(qc: ReturnType<typeof useQueryClient>, _dir: string): void {
+  qc.invalidateQueries({ queryKey: ["dir"] });
 }
 
 /** Create a file (parents auto-created). */
