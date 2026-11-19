@@ -1,0 +1,16 @@
+# nuomi editor plugin example: "editor-hover-example" — protocol echo.
+# Zero-dependency: echo.wat is loaded directly by the host (wasmtime `wat`
+# feature). Copy this directory into {app_data_dir}/editor-plugins/.
+# Docs: docs/plugins/editor-plugins.md
+
+[plugin]
+id = "editor-hover-example"
+version = "0.1.0"
+# Empty = applies to every language. Scope it with e.g. languages = ["python"].
+languages = []
+entry = "echo.wat"
+# Hook-face allowlist (fail-closed): the host never invokes an undeclared hook.
+permissions = ["transform-hover"]
+
+[fuel]
+max_fuel = 50_000_000

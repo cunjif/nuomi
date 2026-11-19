@@ -101,9 +101,11 @@ impl PluginManifest {
                 )));
             }
         }
-        if !raw.plugin.entry.ends_with(".wasm") {
+        // `.wasm` binary or `.wat` text (the engine's `wat` feature loads
+        // both — .wat keeps zero-dependency hand-written plugins possible).
+        if !raw.plugin.entry.ends_with(".wasm") && !raw.plugin.entry.ends_with(".wat") {
             return Err(LspError::Protocol(format!(
-                "plugin.toml `{}`: entry must be a .wasm file",
+                "plugin.toml `{}`: entry must be a .wasm or .wat file",
                 raw.plugin.id
             )));
         }
@@ -472,7 +474,7 @@ entry = "plugin.js"
 "#,
         )
         .unwrap_err();
-        assert!(err.to_string().contains(".wasm"), "{err}");
+        assert!(err.to_string().contains(".wasm or .wat"), "{err}");
     }
 
     #[test]
@@ -534,5 +536,39 @@ permissions = ["transform-hover", "initialization-options"]
         assert_eq!(host.plugins()[0].manifest.id, "good");
         assert_eq!(host.summaries().len(), 1);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Contract lock (ADR-0032 R4 exit criterion): the shipped example plugin
+    /// loads through the real host path and echoes a hook frame. If this test
+    /// breaks, the example and the host protocol have drifted apart.
+    #[tokio::test]
+    async fn shipped_example_plugin_is_loadable_and_responds() {
+        let example_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/plugins/editor-hover-example");
+        let (manifest, dir) = PluginManifest::load(&example_dir)
+            .expect("example plugin.toml must parse");
+        assert_eq!(manifest.id, "editor-hover-example");
+        let wasm_path = dir.join(&manifest.entry);
+        let wasm = std::fs::read(&wasm_path).expect("echo.wat must exist");
+        let engine = Arc::new(Engine::new(&default_config()).unwrap());
+        let plugin = LoadedPlugin::compile(&engine, manifest, &wasm).expect("echo.wat must compile");
+        let host = PluginHost {
+            engine,
+            plugins: vec![plugin],
+        };
+        assert_eq!(host.plugins()[0].manifest.id, "editor-hover-example");
+
+        let out = host
+            .run_hook("transform-hover", "python", &serde_json::json!({ "contents": ["hi"] }))
+            .await;
+        // Echo fixture: host JSON round-trips unchanged.
+        assert_eq!(out["hook"], "transform-hover");
+        assert_eq!(out["payload"]["contents"][0], "hi");
+
+        // Permission gate holds for a face the manifest does not declare.
+        let untouched = host
+            .run_hook("initialization-options", "python", &serde_json::json!({}))
+            .await;
+        assert_eq!(untouched, serde_json::json!({}));
     }
 }
