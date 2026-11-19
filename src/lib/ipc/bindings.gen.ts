@@ -1863,6 +1863,17 @@ async lspIndex(language: string, rootUri: string) : Promise<Result<LspIndexRepor
 }
 },
 /**
+ * List loaded editor plugins (ADR-0032 R4-6, read-only visibility).
+ */
+async lspPluginsList() : Promise<Result<LspPluginSummaryDto[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_plugins_list") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Cancel an in-flight LSP request by its frontend-issued id (ADR-0032 R1).
  */
 async lspCancel(id: number) : Promise<Result<null, IpcError>> {
@@ -2344,6 +2355,11 @@ export type LspNavDocSymbolsDto = { source: string; precision: LspPrecisionDto; 
  */
 export type LspNavLocationsDto = { source: string; precision: LspPrecisionDto; items: LspLocationDto[] }
 export type LspNavWsSymbolsDto = { source: string; precision: LspPrecisionDto; items: LspWsSymbolDto[] }
+/**
+ * Loaded editor plugin summary (ADR-0032 R4-6): read-only visibility for
+ * the settings UI — hook faces and language scope are the permission model.
+ */
+export type LspPluginSummaryDto = { id: string; version: string; permissions: string[]; languages: string[] }
 /**
  * Position query: `hover` / `definition` / `references` / `signatureHelp` /
  * `prepareRename` / `typeDefinition` / `implementation` / `completion`.

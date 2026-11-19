@@ -894,6 +894,7 @@
       "sourceNone": "无",
       "editorTooltip": "LSP: {{status}}",
       "editorNoLsp": "无 LSP",
+      "pluginsTitle": "编辑器插件（WASM）",
       "logsShow": "服务器日志（stderr）",
       "logsHide": "收起服务器日志",
       "logsEmpty": "暂无日志输出",

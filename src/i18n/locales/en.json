@@ -894,6 +894,7 @@
       "sourceNone": "None",
       "editorTooltip": "LSP: {{status}}",
       "editorNoLsp": "No LSP",
+      "pluginsTitle": "Editor plugins (WASM)",
       "logsShow": "Server logs (stderr)",
       "logsHide": "Hide server logs",
       "logsEmpty": "No log output yet",

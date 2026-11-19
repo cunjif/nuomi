@@ -471,6 +471,7 @@ export const ipc = {
   lspLogTail: (n: number) => unwrap(current.lspLogTail(n)),
   lspInstall: (language: string) => unwrap(current.lspInstall(language)),
   lspIndex: (language: string, rootUri: string) => unwrap(current.lspIndex(language, rootUri)),
+  lspPluginsList: () => unwrap(current.lspPluginsList()),
   lspReferencesStream: (
     language: string,
     rootUri: string,

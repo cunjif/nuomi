@@ -534,6 +534,38 @@ pub async fn impl_lsp_index(
     })
 }
 
+/// Loaded editor plugin summary (ADR-0032 R4-6): read-only visibility for
+/// the settings UI — hook faces and language scope are the permission model.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspPluginSummaryDto {
+    pub id: String,
+    pub version: String,
+    pub permissions: Vec<String>,
+    pub languages: Vec<String>,
+}
+
+impl From<nuomi_core::lsp::editor_plugin::PluginSummary> for LspPluginSummaryDto {
+    fn from(s: nuomi_core::lsp::editor_plugin::PluginSummary) -> Self {
+        Self {
+            id: s.id,
+            version: s.version,
+            permissions: s.permissions,
+            languages: s.languages,
+        }
+    }
+}
+
+/// List loaded editor plugins (read-only enumeration).
+pub async fn impl_lsp_plugins_list(state: &AppState) -> Result<Vec<LspPluginSummaryDto>, IpcError> {
+    Ok(state
+        .lsp_manager
+        .plugin_summaries()
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
 /// Cancel an in-flight request by its frontend-issued id.
 pub async fn impl_lsp_cancel(state: &AppState, id: u64) -> Result<(), IpcError> {
     state.lsp_manager.cancel_request(id).await;

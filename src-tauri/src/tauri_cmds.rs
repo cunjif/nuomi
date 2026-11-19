@@ -2180,6 +2180,15 @@ pub async fn lsp_index(
     lsp_commands::impl_lsp_index(&state, language, root_path.to_string_lossy().into_owned()).await
 }
 
+/// List loaded editor plugins (ADR-0032 R4-6, read-only visibility).
+#[tauri::command]
+#[specta::specta]
+pub async fn lsp_plugins_list(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<lsp_commands::LspPluginSummaryDto>, IpcError> {
+    lsp_commands::impl_lsp_plugins_list(&state).await
+}
+
 /// Cancel an in-flight LSP request by its frontend-issued id (ADR-0032 R1).
 #[tauri::command]
 #[specta::specta]

@@ -8,6 +8,7 @@
  * auto-detected, or the hardcoded default.
  */
 import { useState, useEffect, useCallback, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ipc } from "../../lib/ipc/client";
 import { describeError } from "../../i18n";
@@ -226,6 +227,13 @@ export function LspSection(): ReactNode {
     [],
   );
 
+  // Loaded editor plugins (ADR-0032 R4-6): read-only visibility.
+  const pluginsQuery = useQuery({
+    queryKey: ["lsp-plugins"],
+    queryFn: () => ipc.lspPluginsList(),
+    staleTime: 30_000,
+  });
+
   // Server stderr log tail (ADR-0032 R3): 3s polling while expanded.
   const [logsOpen, setLogsOpen] = useState(false);
   const [logs, setLogs] = useState<string[]>([]);
@@ -370,6 +378,25 @@ export function LspSection(): ReactNode {
           );
         })}
       </div>
+
+      {pluginsQuery.data !== undefined && pluginsQuery.data.length > 0 && (
+        <div className="mt-4">
+          <h4 className="text-xs font-semibold text-ink">{t("settings.lsp.pluginsTitle")}</h4>
+          <ul className="mt-1 space-y-1">
+            {pluginsQuery.data.map((p) => (
+              <li key={p.id} className="flex flex-wrap items-baseline gap-1.5 text-xs">
+                <span className="font-mono text-ink">{p.id}</span>
+                <span className="text-ink-muted">v{p.version}</span>
+                {p.permissions.map((perm) => (
+                  <span key={perm} className="rounded bg-ink-muted/15 px-1 py-px text-[10px] text-ink-muted">
+                    {perm}
+                  </span>
+                ))}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <div className="mt-4">
         <button

@@ -73,6 +73,7 @@ import type {
   LspNavDocSymbolsDto,
   LspNavWsSymbolsDto,
   LspRefStreamMessageDto,
+  LspPluginSummaryDto,
 } from "./bindings.gen";
 import type { commands as Commands } from "./bindings.gen";
 import { listDir, nextId, tdState } from "./test-double-state";
@@ -2173,6 +2174,9 @@ export function testDoubleCommands(): CommandSet {
     },
     async lspIndex(_language: string, _rootUri: string) {
       return ok({ language: "typescript", documents: 42 });
+    },
+    async lspPluginsList() {
+      return ok([] as LspPluginSummaryDto[]);
     },
     async lspCancel(_id: number) {
       return ok(null);
