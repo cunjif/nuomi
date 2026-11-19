@@ -571,4 +571,78 @@ permissions = ["transform-hover", "initialization-options"]
             .await;
         assert_eq!(untouched, serde_json::json!({}));
     }
+
+    /// Conditional contract test for the Rust guest reference implementation
+    /// (ADR-0032 R4-6): when the environment has the wasm32 target
+    /// provisioned, compile the guest and run its real transform through the
+    /// host — locking the multi-value return ABI the README promises.
+    /// Environments without the target skip in milliseconds (probe before
+    /// compile), so this never blocks a plain `cargo test` run.
+    #[tokio::test]
+    async fn rust_guest_reference_compiles_and_transforms() {
+        let example_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/plugins/editor-hover-example");
+        let guest_dir = example_dir.join("rust-guest");
+
+        // Probe: the wasm32 core/alloc ship with the toolchain, but only when
+        // the target component is installed. No target → skip (no compile
+        // attempt, no minute-long failure).
+        let sysroot = std::process::Command::new("rustc")
+            .arg("--print")
+            .arg("sysroot")
+            .output();
+        let wasm32_ready = match sysroot {
+            Ok(out) => Path::new(
+                core::str::from_utf8(&out.stdout)
+                    .unwrap_or("")
+                    .trim(),
+            )
+            .join("lib/rustlib/wasm32-unknown-unknown")
+            .is_dir(),
+            Err(_) => false,
+        };
+        if !wasm32_ready {
+            eprintln!("skipping rust-guest contract test: wasm32-unknown-unknown target not installed");
+            return;
+        }
+
+        // Compile the reference guest (cold cache may take a minute; the
+        // target dir inside rust-guest makes reruns incremental).
+        let build = std::process::Command::new("cargo")
+            .args(["build", "--target", "wasm32-unknown-unknown", "--release"])
+            .current_dir(&guest_dir)
+            .output()
+            .expect("cargo must be runnable when wasm32 target is provisioned");
+        assert!(
+            build.status.success(),
+            "rust-guest build failed: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        let wasm = std::fs::read(
+            guest_dir
+                .join("target/wasm32-unknown-unknown/release")
+                .join("editor_hover_example_guest.wasm"),
+        )
+        .expect("guest artifact");
+
+        // The example manifest declares transform-hover for all languages —
+        // reuse it verbatim (entry is irrelevant to compile; bytes rule).
+        let (manifest, _) = PluginManifest::load(&example_dir).expect("example manifest");
+        let engine = Arc::new(Engine::new(&default_config()).unwrap());
+        let plugin = LoadedPlugin::compile(&engine, manifest, &wasm).expect("guest compiles");
+
+        let out = plugin
+            .call(&engine, "transform-hover", &serde_json::json!({
+                "hook": "transform-hover",
+                "payload": { "contents": ["hello"] },
+            }))
+            .await
+            .expect("rust guest must answer");
+        let contents = out["payload"]["contents"][0]
+            .as_str()
+            .expect("contents[0] stays a string");
+        assert!(contents.starts_with("hello"), "{contents}");
+        assert!(contents.contains("enhanced by rust-guest"), "{contents}");
+    }
 }

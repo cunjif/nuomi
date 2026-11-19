@@ -1,0 +1,28 @@
+[package]
+name = "editor-hover-example-guest"
+version = "0.1.0"
+edition = "2021"
+description = "Reference Rust guest for nuomi editor plugins (ADR-0032 R4-6): a real transform-hover hook with JSON parsing."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# no_std + alloc: compiles against the wasm32 core/alloc that ships with the
+# toolchain — no target std component needed. serde_json runs with the
+# `alloc` feature (its std feature is off here).
+[dependencies]
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+# Build (requires the wasm32-unknown-unknown target):
+#   rustup target add wasm32-unknown-unknown
+#   cargo build --target wasm32-unknown-unknown --release
+#   cp target/wasm32-unknown-unknown/release/editor_hover_example_guest.wasm ../
+# then set entry = "editor_hover_example_guest.wasm" in the plugin.toml next
+# to this directory.
+
+[profile.release]
+opt-level = "s"
+lto = true

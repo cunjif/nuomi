@@ -65,17 +65,34 @@ guest 须返回 `(out_ptr, out_len)`（wasm 多值返回）指向输出 JSON；�
   输入缓冲放在第 2 页起点（65536）；
 - 输出可复用输入缓冲（原地回写），也可以分配新区域。
 
-## 真实变换（Rust guest）
+## 真实变换（Rust guest 参考实现）
 
-WAT 适合演示协议；真实变换（解析 JSON、追加 Markdown、条件改写）建议用
-Rust 编译 `wasm32-unknown-unknown` guest，或使用任意支持 wasm 多值返回的
-语言/工具链。注意事项：
+`rust-guest/` 是**参考实现**：no_std + alloc guest，用 `serde_json`（alloc
+feature）解析宿主帧，给每个 hover 内容块追加来源标记后返回——真实 JSON
+变换，不是透传。
 
-- wasm 多值返回的调用约定请与宿主 `get_typed_func::<(i32, i32), (i32, i32)>`
-  对齐（C ABI 的 sret 重写不兼容该签名）；
-- JSON 解析可用 `serde_json`（wasm32-unknown-unknown 上 std 可用）；
+构建（需 wasm32 target）：
+
+```text
+rustup target add wasm32-unknown-unknown
+cargo build --target wasm32-unknown-unknown --release
+# 产物：rust-guest/target/wasm32-unknown-unknown/release/editor_hover_example_guest.wasm
+```
+
+把产物拷到本目录并把 plugin.toml 的 `entry` 指向它即可替换 echo 形态。
+
+**ABI 契约已由宿主条件测试锁定**：`editor_plugin.rs` 的
+`rust_guest_reference_compiles_and_transforms` 在具备 wasm32 target 的环境
+自动编译本参考实现并走真实宿主链路验证多值返回签名与变换结果（未装
+target 的环境毫秒级跳过）。要点：
+
+- `hook` 的多值返回签名必须与宿主 `get_typed_func::<(i32, i32), (i32, i32)>`
+  一致（C ABI 的 sret 重写不兼容该签名——以 `wasm-objdump -x` 核对导出）；
+- `serde_json` 用 `alloc` feature（no_std 下可用，guest 无需目标平台 std）；
 - guest 不应导入任何 host 函数——宿主 Linker 为空，导入即实例化失败
-  （这正是纯计算沙箱的安全边界）。
+  （这正是纯计算沙箱的安全边界）；
+- 每次调用宿主新建 Store：模块内存与全局状态每轮重置，示例的顺序 bump
+  分配器（输入与输出同流顺序分配、互不重叠）因此天然安全。
 
 ## 与 NPP 插件的关系
 
