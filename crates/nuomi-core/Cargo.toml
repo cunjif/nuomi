@@ -43,6 +43,7 @@ tree-sitter-python.workspace = true
 tree-sitter-rust.workspace = true
 tree-sitter-go.workspace = true
 tree-sitter-java.workspace = true
+wasmtime.workspace = true
 # Regex for steward data cleansing redaction patterns (K-Steward-5).
 regex = "1"
 # Steward attachment text extraction (steward_workbench_v2 4.3): PDF via

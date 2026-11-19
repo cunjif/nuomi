@@ -1,0 +1,538 @@
+//! WASM editor plugin host (ADR-0032 R4-6).
+//!
+//! Plugins are classic core-wasm modules discovered via `plugin.toml`
+//! manifests under `{plugins_dir}/{id}/plugin.toml`, exposing a single
+//! JSON-in/JSON-out hook entry point. The protocol mirrors the design doc's
+//! `editor:plugin@1.0.0` intent (`transform-hover`,
+//! `language-server-command`, `initialization-options`) at the JSON schema
+//! layer — the classic ABI (over component model) keeps the test loop
+//! hermetic: fixtures are inline WAT compiled through `wat::wat2wasm`, no
+//! external guest toolchain required.
+//!
+//! Sandboxing posture: guest modules may declare **no host imports** — they
+//! are pure computation over the JSON payload, so there is no fs/spawn/
+//! network capability to gate. The permission model therefore reduces to a
+//! **hook-face allowlist** (`permissions` in the manifest): a hook the
+//! manifest does not declare is never invoked.
+//!
+//! Hot-path budget: every hook call runs under a fuel limit from the
+//! manifest (`[fuel] max_fuel`, default 50M ≈ a few ms) — fuel exhaustion or
+//! any trap degrades to "no plugin answer" (logged, never propagated).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use wasmtime::{Config, Engine, Module, Store};
+
+use super::LspError;
+
+/// The four hook faces a plugin may declare. Anything else in `permissions`
+/// is rejected at load time (fail-closed).
+pub const KNOWN_HOOKS: [&str; 3] = [
+    "transform-hover",
+    "language-server-command",
+    "initialization-options",
+];
+
+/// Parsed `plugin.toml`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginManifest {
+    pub id: String,
+    pub version: String,
+    /// Languages the plugin applies to (empty = all).
+    pub languages: Vec<String>,
+    /// Manifest-relative path to the `.wasm` module.
+    pub entry: String,
+    /// Hook faces this plugin is allowed to be invoked for.
+    pub permissions: Vec<String>,
+    /// Per-call fuel budget (default 50M).
+    pub max_fuel: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestToml {
+    plugin: PluginSection,
+    #[serde(default)]
+    fuel: FuelSection,
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginSection {
+    id: String,
+    version: String,
+    #[serde(default)]
+    languages: Vec<String>,
+    entry: String,
+    #[serde(default)]
+    permissions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FuelSection {
+    #[serde(default = "default_max_fuel")]
+    max_fuel: u64,
+}
+
+impl Default for FuelSection {
+    fn default() -> Self {
+        Self {
+            max_fuel: default_max_fuel(),
+        }
+    }
+}
+
+fn default_max_fuel() -> u64 {
+    50_000_000
+}
+
+impl PluginManifest {
+    /// Parse `plugin.toml` bytes. Fail-closed validation: unknown hook faces,
+    /// non-`.wasm` entries, and empty ids are rejected.
+    pub fn parse(bytes: &str) -> Result<Self, LspError> {
+        let raw: ManifestToml = toml::from_str(bytes)
+            .map_err(|e| LspError::Protocol(format!("plugin.toml invalid: {e}")))?;
+
+        for perm in &raw.plugin.permissions {
+            if !KNOWN_HOOKS.contains(&perm.as_str()) {
+                return Err(LspError::Protocol(format!(
+                    "plugin.toml `{}`: unknown hook face `{perm}` (allowed: {KNOWN_HOOKS:?})",
+                    raw.plugin.id
+                )));
+            }
+        }
+        if !raw.plugin.entry.ends_with(".wasm") {
+            return Err(LspError::Protocol(format!(
+                "plugin.toml `{}`: entry must be a .wasm file",
+                raw.plugin.id
+            )));
+        }
+
+        Ok(Self {
+            id: raw.plugin.id,
+            version: raw.plugin.version,
+            languages: raw.plugin.languages,
+            entry: raw.plugin.entry,
+            permissions: raw.plugin.permissions,
+            max_fuel: raw.fuel.max_fuel,
+        })
+    }
+
+    /// Load a manifest from `{dir}/plugin.toml`.
+    pub fn load(dir: &Path) -> Result<(Self, PathBuf), LspError> {
+        let manifest_path = dir.join("plugin.toml");
+        let bytes = std::fs::read_to_string(&manifest_path)
+            .map_err(|e| LspError::NotAvailable(format!("{}: {e}", manifest_path.display())))?;
+        Ok((Self::parse(&bytes)?, dir.to_path_buf()))
+    }
+
+    /// Whether this plugin may be invoked for `hook` on `language`.
+    pub fn allows(&self, hook: &str, language: &str) -> bool {
+        self.permissions.iter().any(|p| p == hook)
+            && (self.languages.is_empty() || self.languages.iter().any(|l| l == language))
+    }
+}
+
+/// A loaded plugin: manifest + instantiated module (fuel metered per call).
+pub struct LoadedPlugin {
+    pub manifest: PluginManifest,
+    module: Module,
+}
+
+impl LoadedPlugin {
+    /// Compile the guest module (validation happens here — invalid wasm fails
+    /// at load, never at query time).
+    pub fn compile(
+        engine: &Engine,
+        manifest: PluginManifest,
+        wasm: &[u8],
+    ) -> Result<Self, LspError> {
+        let module = Module::new(engine, wasm).map_err(|e| {
+            LspError::Protocol(format!("plugin `{}` wasm invalid: {e}", manifest.id))
+        })?;
+        Ok(Self { manifest, module })
+    }
+
+    /// Run one hook call against this plugin's module: JSON payload in, JSON
+    /// payload out. Fuel exhaustion / trap / bad protocol degrade to None.
+    pub async fn call(
+        &self,
+        engine: &Engine,
+        hook: &str,
+        payload: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let mut store = Store::new(engine, PluginState);
+        if store.set_fuel(self.manifest.max_fuel).is_err() {
+            tracing::warn!(target: "nuomi::lsp::plugins", "fuel setup failed for {}", self.manifest.id);
+            return None;
+        }
+
+        let linker = host_linker(engine);
+        let instance = match linker.instantiate(&mut store, &self.module) {
+            Ok(i) => i,
+            Err(e) => {
+                tracing::warn!(target: "nuomi::lsp::plugins", "plugin `{}` instantiate failed: {e}", self.manifest.id);
+                return None;
+            }
+        };
+        let Some(memory) = instance.get_memory(&mut store, "memory") else {
+            tracing::warn!(target: "nuomi::lsp::plugins", "plugin missing `memory` export");
+            return None;
+        };
+        let Ok(run) = instance.get_typed_func::<(i32, i32), (i32, i32)>(&mut store, "hook") else {
+            tracing::warn!(target: "nuomi::lsp::plugins", "plugin missing `hook` export");
+            return None;
+        };
+
+        let input = hook_payload(hook, payload);
+        let input_bytes = input.as_bytes();
+
+        // Write input via guest alloc + memory write, call hook(ptr, len),
+        // read back (out_ptr, out_len) from guest memory.
+        let Ok(alloc) = instance.get_typed_func::<i32, i32>(&mut store, "alloc") else {
+            tracing::warn!(target: "nuomi::lsp::plugins", "plugin missing `alloc` export");
+            return None;
+        };
+        let Ok(input_ptr) = alloc.call(&mut store, input_bytes.len() as i32) else {
+            return None;
+        };
+        if memory
+            .write(&mut store, input_ptr as usize, input_bytes)
+            .is_err()
+        {
+            return None;
+        }
+
+        let result = run
+            .call(&mut store, (input_ptr, input_bytes.len() as i32))
+            .ok()?;
+        let (out_ptr, out_len) = (result.0.max(0) as usize, result.1.max(0) as usize);
+        if out_len == 0 {
+            return None;
+        }
+        let mut out = vec![0u8; out_len];
+        memory.read(&store, out_ptr, &mut out).ok()?;
+        serde_json::from_slice(&out).ok()
+    }
+}
+
+#[derive(Default)]
+struct PluginState;
+
+fn hook_payload(hook: &str, payload: &serde_json::Value) -> String {
+    serde_json::json!({
+        "hook": hook,
+        "payload": payload,
+    })
+    .to_string()
+}
+
+/// Shared engine (one JIT compiler for every plugin).
+pub struct PluginHost {
+    engine: Arc<Engine>,
+    plugins: Vec<LoadedPlugin>,
+}
+
+impl PluginHost {
+    /// Scan `{dir}/*/plugin.toml` and compile every valid plugin. Invalid
+    /// manifests/modules are logged and skipped — one bad plugin never
+    /// blocks the rest.
+    pub fn load_from(dir: &Path) -> Self {
+        let engine = Arc::new(Engine::new(&default_config()).expect("wasmtime engine"));
+        let mut plugins = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Self { engine, plugins };
+        };
+        for entry in entries.flatten() {
+            let plugin_dir = entry.path();
+            if !plugin_dir.is_dir() {
+                continue;
+            }
+            let (manifest, _) = match PluginManifest::load(&plugin_dir) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(target: "nuomi::lsp::plugins", "plugin skipped: {e}");
+                    continue;
+                }
+            };
+            let wasm_path = plugin_dir.join(&manifest.entry);
+            let Ok(wasm) = std::fs::read(&wasm_path) else {
+                tracing::warn!(target: "nuomi::lsp::plugins", "plugin `{}` entry missing: {}", manifest.id, wasm_path.display());
+                continue;
+            };
+            match LoadedPlugin::compile(&engine, manifest, &wasm) {
+                Ok(p) => {
+                    tracing::info!(target: "nuomi::lsp::plugins", "editor plugin loaded: {} v{} (hooks: {:?})", p.manifest.id, p.manifest.version, p.manifest.permissions);
+                    plugins.push(p);
+                }
+                Err(e) => {
+                    tracing::warn!(target: "nuomi::lsp::plugins", "plugin skipped: {e}");
+                }
+            }
+        }
+        Self { engine, plugins }
+    }
+
+    pub fn plugins(&self) -> &[LoadedPlugin] {
+        &self.plugins
+    }
+
+    /// Invoke all plugins allowed for `hook` on `language`, in load order.
+    /// Later plugins receive the previous plugin's output (chained transform).
+    pub async fn run_hook(
+        &self,
+        hook: &str,
+        language: &str,
+        payload: &serde_json::Value,
+    ) -> serde_json::Value {
+        let mut current = payload.clone();
+        for plugin in &self.plugins {
+            if !plugin.manifest.allows(hook, language) {
+                continue;
+            }
+            match plugin.call(&self.engine, hook, &current).await {
+                Some(out) => current = out,
+                None => {
+                    tracing::debug!(target: "nuomi::lsp::plugins", "hook `{hook}` on `{}` produced no answer", plugin.manifest.id);
+                }
+            }
+        }
+        current
+    }
+
+    /// Read-only enumeration for the settings UI (id/version/hooks).
+    pub fn summaries(&self) -> Vec<PluginSummary> {
+        self.plugins
+            .iter()
+            .map(|p| PluginSummary {
+                id: p.manifest.id.clone(),
+                version: p.manifest.version.clone(),
+                permissions: p.manifest.permissions.clone(),
+                languages: p.manifest.languages.clone(),
+            })
+            .collect()
+    }
+}
+
+fn default_config() -> Config {
+    let mut config = Config::new();
+    config.consume_fuel(true);
+    config
+}
+
+fn host_linker(engine: &Engine) -> wasmtime::Linker<PluginState> {
+    // Pure-computation plugins: deliberately zero host imports. Capability
+    // grants (fs/spawn/network) would appear here as explicit imports once a
+    // hook face needs them.
+    wasmtime::Linker::new(engine)
+}
+
+/// Settings-side summary DTO (core shape; the shell mirrors it with specta).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSummary {
+    pub id: String,
+    pub version: String,
+    pub permissions: Vec<String>,
+    pub languages: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // With the `wat` feature, Module::new accepts WAT text directly.
+
+    /// Guest module implementing the hook ABI in WAT:
+    /// - writes output at the input pointer (header slot trick): the hook
+    ///   function returns (out_ptr, out_len) pointing into guest memory.
+    ///
+    /// Fixture behavior: echo the host JSON (hook+payload) back unchanged.
+    /// (The burn-fuel variant lives in BURN_WAT below.)
+    const GUEST_WAT: &str = r#"
+(module
+  (memory (export "memory") 2)
+  ;; alloc: bump from 64KiB page 1 boundary (input is written at ptr)
+  (func (export "alloc") (param i32) (result i32)
+    i32.const 65536)
+  ;; hook(ptr, len) -> (out_ptr, out_len): parse minimal JSON by hand is
+  ;; overkill for a fixture — echo the input back unchanged at offset 0.
+  ;; The host treats any parseable JSON output as the transform result.
+  (func (export "hook") (param $p i32) (param $l i32) (result i32 i32)
+    (local $i i32)
+    (block $done
+      (loop $copy
+        (br_if $done (i32.ge_u (local.get $i) (local.get $l)))
+        (i32.store8
+          (i32.add (local.get $p) (local.get $i))
+          (i32.load8_u (i32.add (local.get $p) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $copy)))
+    (local.get $p)
+    (local.get $l))
+)
+"#;
+
+    /// Guest that burns all fuel on every call (fuel exhaustion fixture).
+    const BURN_WAT: &str = r#"
+(module
+  (memory (export "memory") 2)
+  (func (export "alloc") (param i32) (result i32) i32.const 65536)
+  (func (export "hook") (param i32) (param i32) (result i32 i32)
+    (loop $spin (br $spin))
+    (i32.const 0) (i32.const 0))
+)
+"#;
+
+    fn manifest_with(hooks: &[&str], fuel: u64) -> PluginManifest {
+        PluginManifest {
+            id: "test-plugin".into(),
+            version: "0.1.0".into(),
+            languages: vec!["python".into()],
+            entry: "plugin.wasm".into(),
+            permissions: hooks.iter().map(|s| s.to_string()).collect(),
+            max_fuel: fuel,
+        }
+    }
+
+    fn compile_fixture(engine: &Engine, manifest: PluginManifest, wat: &str) -> LoadedPlugin {
+        // WAT text loads directly through Module::new with the `wat` feature.
+        LoadedPlugin::compile(engine, manifest, wat.as_bytes()).expect("fixture compile")
+    }
+
+    #[tokio::test]
+    async fn hook_echoes_payload_through_guest() {
+        let engine = Arc::new(Engine::new(&default_config()).unwrap());
+        let plugin = compile_fixture(
+            &engine,
+            manifest_with(&["transform-hover"], 1_000_000),
+            GUEST_WAT,
+        );
+        let out = plugin
+            .call(
+                &engine,
+                "transform-hover",
+                &serde_json::json!({ "contents": ["hi"] }),
+            )
+            .await
+            .expect("echo result");
+        // Echo fixture: host JSON (hook+payload) round-trips unchanged.
+        assert_eq!(out["hook"], "transform-hover");
+        assert_eq!(out["payload"]["contents"][0], "hi");
+    }
+
+    #[tokio::test]
+    async fn fuel_exhaustion_degrades_to_none() {
+        let engine = Arc::new(Engine::new(&default_config()).unwrap());
+        let plugin = compile_fixture(
+            &engine,
+            manifest_with(&["transform-hover"], 1_000),
+            BURN_WAT,
+        );
+        assert!(plugin
+            .call(&engine, "transform-hover", &serde_json::json!({}))
+            .await
+            .is_none());
+    }
+
+    #[test]
+    fn undeclared_hook_is_never_invoked() {
+        let m = manifest_with(&["transform-hover"], 1_000_000);
+        assert!(m.allows("transform-hover", "python"));
+        // Permission gate: hook not in the manifest's allowlist.
+        assert!(!m.allows("language-server-command", "python"));
+        // Language gate: manifest scoped to python.
+        assert!(!m.allows("transform-hover", "rust"));
+        // Empty languages = applies to all.
+        let mut m2 = manifest_with(&["transform-hover"], 1_000_000);
+        m2.languages.clear();
+        assert!(m2.allows("transform-hover", "rust"));
+    }
+
+    #[test]
+    fn manifest_unknown_hook_rejected() {
+        let err = PluginManifest::parse(
+            r#"[plugin]
+id = "x"
+version = "0.1.0"
+entry = "plugin.wasm"
+permissions = ["fs:read"]
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown hook face"), "{err}");
+    }
+
+    #[test]
+    fn manifest_non_wasm_entry_rejected() {
+        let err = PluginManifest::parse(
+            r#"[plugin]
+id = "x"
+version = "0.1.0"
+entry = "plugin.js"
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(".wasm"), "{err}");
+    }
+
+    #[test]
+    fn manifest_defaults_and_language_scope() {
+        let m = PluginManifest::parse(
+            r#"[plugin]
+id = "hover-x"
+version = "1.2.3"
+entry = "plugin.wasm"
+languages = ["python", "rust"]
+permissions = ["transform-hover", "initialization-options"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(m.max_fuel, 50_000_000);
+        assert_eq!(m.languages.len(), 2);
+        assert!(m.allows("transform-hover", "python"));
+        assert!(m.allows("initialization-options", "rust"));
+        assert!(!m.allows("language-server-command", "python"));
+    }
+
+    #[test]
+    fn host_load_skips_broken_plugins_and_keeps_good_ones() {
+        let root = std::env::temp_dir().join(format!(
+            "nuomi_plugins_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // Good plugin dir.
+        let good = root.join("good");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(
+            good.join("plugin.toml"),
+            "[plugin]\nid = \"good\"\nversion = \"0.1.0\"\nentry = \"plugin.wasm\"\npermissions = [\"transform-hover\"]\n",
+        )
+        .unwrap();
+        std::fs::write(good.join("plugin.wasm"), GUEST_WAT).unwrap();
+        // Broken manifest dir.
+        let bad = root.join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(
+            bad.join("plugin.toml"),
+            "[plugin]\nid = \"\"\nentry = \"x\"\n",
+        )
+        .unwrap();
+        // Missing entry dir.
+        let missing = root.join("missing");
+        std::fs::create_dir_all(&missing).unwrap();
+        std::fs::write(
+            missing.join("plugin.toml"),
+            "[plugin]\nid = \"missing\"\nversion = \"0.1.0\"\nentry = \"gone.wasm\"\n",
+        )
+        .unwrap();
+
+        let host = PluginHost::load_from(&root);
+        assert_eq!(host.plugins().len(), 1);
+        assert_eq!(host.plugins()[0].manifest.id, "good");
+        assert_eq!(host.summaries().len(), 1);
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

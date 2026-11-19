@@ -55,6 +55,9 @@ tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-go = "0.25"
 tree-sitter-java = "0.23"
+# WASM editor plugin host (ADR-0032 R4-6): classic core-wasm ABI + JSON hook
+# protocol; cranelift JIT + wat (test fixtures) + fuel metering only.
+wasmtime = { version = "40.0.4", default-features = false, features = ["cranelift", "wat", "runtime"] }
 base64 = "0.22"
 
 # steward attachment text extraction (steward_workbench_v2 4.3)

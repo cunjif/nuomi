@@ -327,11 +327,17 @@ impl LspClient {
         transport::write_message(&mut *writer, &json_str).await
     }
 
-    /// Perform the LSP initialize handshake.
-    pub async fn initialize(&self, root_uri: &str) -> Result<Value, LspError> {
+    /// Perform the LSP initialize handshake. `initialization_options` is
+    /// injected verbatim as `initializationOptions` (empty object = none).
+    pub async fn initialize(
+        &self,
+        root_uri: &str,
+        initialization_options: &Value,
+    ) -> Result<Value, LspError> {
         let params = json!({
             "processId": std::process::id(),
             "rootUri": root_uri,
+            "initializationOptions": initialization_options,
             "capabilities": {
                 "textDocument": {
                     "completion": { "completionItem": { "snippetSupport": true } },
@@ -1153,7 +1159,10 @@ mod tests {
         // Drive the client in the background: a plain future would never be
         // polled while `server.recv()` occupies the single-threaded executor.
         let c2 = Arc::clone(&client);
-        let init_fut = tokio::spawn(async move { c2.initialize("file:///proj").await });
+        let init_fut =
+            tokio::spawn(
+                async move { c2.initialize("file:///proj", &serde_json::json!({})).await },
+            );
 
         // Client sends initialize request.
         let req = server.recv().await;
@@ -1193,7 +1202,10 @@ mod tests {
         let (client, mut server) = make_pair(4096).await;
         let client = Arc::new(client);
         let c2 = Arc::clone(&client);
-        let init_fut = tokio::spawn(async move { c2.initialize("file:///proj").await });
+        let init_fut =
+            tokio::spawn(
+                async move { c2.initialize("file:///proj", &serde_json::json!({})).await },
+            );
 
         let req = server.recv().await;
         let req_id = req["id"].as_u64().unwrap();
@@ -1243,7 +1255,10 @@ mod tests {
         let (client, mut server) = make_pair(4096).await;
         let client = Arc::new(client);
         let c2 = Arc::clone(&client);
-        let init_fut = tokio::spawn(async move { c2.initialize("file:///proj").await });
+        let init_fut =
+            tokio::spawn(
+                async move { c2.initialize("file:///proj", &serde_json::json!({})).await },
+            );
 
         let req = server.recv().await;
         let req_id = req["id"].as_u64().unwrap();

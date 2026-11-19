@@ -6,7 +6,7 @@
 //! default), health checks, and graceful shutdown.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ use super::client::LspClient;
 use super::detector;
 use super::docstore::{self, ContentChange, DocStore};
 use super::dto::{DocSymbolDto, HoverDto, LocationDto, NavResult, WsSymbolDto};
+use super::editor_plugin::PluginHost;
 use super::mux;
 use super::provider::{LanguageProvider, LspProvider, NavRequest, WsSymbolRequest};
 use super::registry;
@@ -106,6 +107,10 @@ pub struct LspManager {
     /// exact definition/references during the LSP cold-start window and for
     /// files the live server cannot see. Loaded on demand from index.scip.
     scip: Mutex<Option<(Arc<ScipIndex>, PathBuf)>>,
+    /// WASM editor plugin host (ADR-0032 R4-6): pure-computation hooks over
+    /// the synchronized payload (ls-command rewrite / init options / hover
+    /// transform), fuel metered and hook-face allowlisted per manifest.
+    plugins: Arc<PluginHost>,
     /// Database path for config persistence. `None` = in-memory only (tests).
     db_path: Option<PathBuf>,
 }
@@ -123,6 +128,7 @@ impl LspManager {
             providers: Mutex::new(HashMap::new()),
             watchers: Mutex::new(HashMap::new()),
             scip: Mutex::new(None),
+            plugins: Arc::new(PluginHost::load_from(Path::new("editor-plugins-none"))),
             db_path: None,
         }
     }
@@ -148,6 +154,12 @@ impl LspManager {
             providers: Mutex::new(HashMap::new()),
             watchers: Mutex::new(HashMap::new()),
             scip: Mutex::new(None),
+            plugins: Arc::new(PluginHost::load_from(
+                &db_path
+                    .parent()
+                    .map(|p| p.join("editor-plugins"))
+                    .unwrap_or_else(|| Path::new("editor-plugins-none").to_path_buf()),
+            )),
             db_path: Some(db_path),
         }
     }
@@ -334,10 +346,11 @@ impl LspManager {
         language: &LspLanguageId,
         root_path: Option<&std::path::Path>,
     ) -> Result<Arc<LspClient>, LspError> {
-        let config = self
+        let mut config = self
             .resolve_config(language, root_path)
             .await
             .ok_or_else(|| LspError::NotAvailable(language.to_string()))?;
+        self.apply_ls_command_plugin(language, &mut config).await;
 
         if !config.enabled {
             return Err(LspError::NotAvailable(format!(
@@ -441,8 +454,9 @@ impl LspManager {
         let client = self.start_with_root(language, root_path.as_deref()).await?;
 
         if !client.is_initialized() {
+            let options = self.initialization_options(language).await;
             client
-                .initialize(root_uri)
+                .initialize(root_uri, &options)
                 .await
                 .map_err(|e| LspError::InitializeFailed(e.to_string()))?;
             self.replay_open_docs(&client).await;
@@ -779,6 +793,11 @@ impl LspManager {
         Ok(())
     }
 
+    /// Loaded editor plugin summaries (ADR-0032 R4-6, settings visibility).
+    pub fn plugin_summaries(&self) -> Vec<super::editor_plugin::PluginSummary> {
+        self.plugins.summaries()
+    }
+
     /// Tail of the LSP log ring buffer (stderr lines, oldest last).
     pub async fn log_tail(&self, n: usize) -> Vec<String> {
         let buf = self.log_buffer.lock().await;
@@ -875,7 +894,8 @@ impl LspManager {
         Ok(docs)
     }
 
-    /// Hover across all supporting providers (merged, source-annotated).
+    /// Hover across all supporting providers (merged, source-annotated), with
+    /// the transform-hover plugin face applied to each result (ADR-0032 R4-6).
     pub async fn nav_hover(
         &self,
         language: &LspLanguageId,
@@ -884,7 +904,66 @@ impl LspManager {
         token: &CancellationToken,
     ) -> Result<Vec<HoverDto>, LspError> {
         let providers = self.providers_for(language, root_uri).await?;
-        Ok(mux::hover_all(&providers, req, token).await)
+        let mut hovers = mux::hover_all(&providers, req, token).await;
+        for hover in &mut hovers {
+            let payload = serde_json::json!({
+                "contents": hover.contents,
+                "range": hover.range,
+            });
+            let out = self
+                .plugins
+                .run_hook("transform-hover", language.as_str(), &payload)
+                .await;
+            if let Some(contents) = out.get("contents").and_then(serde_json::Value::as_array) {
+                hover.contents = contents
+                    .iter()
+                    .filter_map(|c| c.as_str().map(String::from))
+                    .collect();
+            }
+        }
+        hovers.retain(|h| !h.contents.is_empty() || h.source == "lsp");
+        Ok(hovers)
+    }
+
+    /// Integration point A (ADR-0032 R4-6): let a `language-server-command`
+    /// plugin rewrite the spawn command/args before the process starts.
+    async fn apply_ls_command_plugin(
+        &self,
+        language: &LspLanguageId,
+        config: &mut LspServerConfig,
+    ) {
+        let payload = serde_json::json!({
+            "command": config.command,
+            "args": config.args,
+        });
+        let out = self
+            .plugins
+            .run_hook("language-server-command", language.as_str(), &payload)
+            .await;
+        if let Some(cmd) = out.get("command").and_then(serde_json::Value::as_str) {
+            config.command = cmd.to_string();
+        }
+        if let Some(args) = out.get("args").and_then(serde_json::Value::as_array) {
+            config.args = args
+                .iter()
+                .filter_map(|a| a.as_str().map(String::from))
+                .collect();
+        }
+    }
+
+    /// Integration point B (ADR-0032 R4-6): merge initialization-options
+    /// plugin outputs into one JSON object (later plugins override keys).
+    async fn initialization_options(&self, language: &LspLanguageId) -> serde_json::Value {
+        let empty = serde_json::json!({});
+        let out = self
+            .plugins
+            .run_hook("initialization-options", language.as_str(), &empty)
+            .await;
+        if out.is_object() {
+            out
+        } else {
+            serde_json::json!({})
+        }
     }
 
     /// First non-empty location result in priority order.

@@ -19,6 +19,7 @@ pub mod client;
 pub mod detector;
 pub mod docstore;
 pub mod dto;
+pub mod editor_plugin;
 pub mod installer;
 pub mod manager;
 pub mod mux;
