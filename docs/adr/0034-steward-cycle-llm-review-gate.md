@@ -1,6 +1,7 @@
 # ADR 0034: steward cycle 的 LLM Review Gate 接链（C1）
 
-- **状态**: Proposed
+- **状态**: Accepted（实施收官 2026-11-20：C1-1 评审步骤接入 ✓ / C1-2 Gate 呈现增强 ✓ / C1-3 skip 路径用例 ✓——提交 53fc260；三决策点按推荐落地：provider 经 materialize default、Reject 保守附加、失败 Defer 不阻断）
+  - **实现记录**: cycle.rs 新 `run_llm_review`（Verify advance 后、run_gate 前调——**失败 warn 降级不阻断**）：materialize（`team_runner::materialize` 复用，**default provider None → 全体 skip**）→ LlmReviewGate::new(provider, 16, 8) → pending_review artifacts × ReviewProposal（content=artifact.content 全文、diff_text=diff_preview）→ verdict/reason 写回 artifact content 的 `llm_review` 字段（直接 SQL UPDATE content_json——steward repo 无 content 更新接口，spawn_blocking 内直写）+ `steward.llm_review_completed` 事件（6 参签名含 now_ms）；user_profile 走 PreferenceService::snapshot_flattened（spawn_blocking 输出**必须 unwrap_or_default**——spawn_blocking().await 是 Result<Vec,JoinError> 非 Vec）；run_gate 的 awaiting_user_approval JSON 加 `llm_review` 段（list_artifacts_by_status 聚合 review 汇总数组）
 - **日期**: 2026-11-20
 - **决策者**: user + core-engineer
 - **依赖**: P2-M（LlmReviewGate 组件交付）、ADR-0023（steward 审批式提案/IdleProposalConfig）、SPEC harness-kernel-v1 L87（GEPA 严格复现范围外——本 ADR 是 LLM-as-judge 的第一段落地）
