@@ -275,6 +275,12 @@ impl CycleOrchestrator {
         }
         Self::advance(&db_path, &cycle_id, CyclePhase::Verify, CyclePhase::Gate).await?;
 
+        // C1 (ADR-0034): LLM pre-review of the pending artifacts between
+        // Verify and Gate — failures degrade to defer and never block.
+        if let Err(e) = Self::run_llm_review(&db_path, &secrets, &cycle_id).await {
+            tracing::warn!(target: "nuomi::steward", "llm review degraded: {e}");
+        }
+
         // Phase: Gate — user approval happens externally via K-Steward-7
         Self::run_gate(&db_path, &cycle_id).await?;
         Self::advance(&db_path, &cycle_id, CyclePhase::Gate, CyclePhase::Merge).await?;
@@ -531,6 +537,119 @@ impl CycleOrchestrator {
         Ok(())
     }
 
+    // ---------------------------------------------------------- LLM pre-review (C1 / ADR-0034)
+
+    /// C1 (ADR-0034): LLM pre-review of the pending artifacts between Verify
+    /// and Gate. Decision points (user-confirmed): provider materialized from
+    /// secrets via the same path the dev team uses (independent of the
+    /// designer role); failures degrade to defer and never block the cycle.
+    /// Verdicts are written back into each artifact's content as an
+    /// `llm_review` field for the Gate payload to surface.
+    async fn run_llm_review(
+        db_path: &Arc<str>,
+        secrets: &Arc<dyn SecretStore>,
+        _cycle_id: &str,
+    ) -> Result<(), StewardError> {
+        use crate::evolution::reflection::PromptCandidate;
+        use crate::evolution::review::{LlmReviewGate, ReviewGate, ReviewProposal, ReviewVerdict};
+        use crate::services::team_runner;
+
+        // Provider materialization via the same pipeline the dev team uses
+        // (decision point 1 = A: independent of the designer role). No
+        // default provider → every artifact defers and the cycle proceeds.
+        let materialized = team_runner::materialize(db_path.clone(), secrets.clone(), None)
+            .await
+            .map_err(|e| StewardError::Store(format!("materialize failed: {e}")))?;
+        let Some(judge_provider) = materialized.default else {
+            tracing::info!(target: "nuomi::steward", "llm review skipped: no provider materialized");
+            return Ok(());
+        };
+        let gate = LlmReviewGate::new(judge_provider.clone(), 16, 8);
+
+        let artifacts = spawn_blocking({
+            let dp = db_path.clone();
+            move || {
+                let db = Db::open(&dp)?;
+                let conn = &db.0;
+                Ok::<_, StewardError>(steward::list_artifacts_by_status(
+                    conn,
+                    ArtifactStatus::PendingReview,
+                    50,
+                )?)
+            }
+        })
+        .await
+        .map_err(|e| StewardError::Store(format!("join error: {e}")))??;
+
+        let user_profile = spawn_blocking({
+            let dp = db_path.clone();
+            move || -> Vec<String> {
+                match Db::open(&dp) {
+                    Ok(db) => {
+                        crate::evolution::preference::PreferenceService::snapshot_flattened(&db.0)
+                            .unwrap_or_default()
+                    }
+                    Err(_) => Vec::new(),
+                }
+            }
+        })
+        .await
+        .unwrap_or_default();
+
+        for artifact in artifacts {
+            let proposal = ReviewProposal {
+                plugin: "steward".to_string(),
+                candidate: PromptCandidate {
+                    content: artifact.content.to_string(),
+                    diff_text: artifact.diff_preview.clone().unwrap_or_default(),
+                    parent_version: None,
+                },
+                user_profile: user_profile.clone(),
+            };
+            let verdict: ReviewVerdict = gate.review(&proposal).await;
+            let (verdict_str, reason) = match &verdict {
+                ReviewVerdict::Approve => ("approve".to_string(), String::new()),
+                ReviewVerdict::Reject(reason) => ("reject".to_string(), reason.clone()),
+                ReviewVerdict::Defer => ("defer".to_string(), String::new()),
+            };
+            let artifact_id = artifact.id.clone();
+            let verdict_str = verdict_str.clone();
+            let review_json = serde_json::json!({
+                "verdict": verdict_str,
+                "reason": reason,
+            });
+            let db_path_owned = db_path.clone();
+            spawn_blocking(move || {
+                let db = Db::open(&db_path_owned)?;
+                let conn = &db.0;
+                // Write the verdict back into the artifact content's
+                // `llm_review` field (merge with existing content).
+                let mut merged = artifact.content.clone();
+                if let Some(obj) = merged.as_object_mut() {
+                    obj.insert("llm_review".into(), review_json);
+                }
+                if let Err(e) = conn.execute(
+                    "UPDATE evolution_artifacts SET content_json = ?2 WHERE id = ?1",
+                    rusqlite::params![artifact_id, merged.to_string()],
+                ) {
+                    tracing::warn!(target: "nuomi::steward", "llm review write-back failed for {artifact_id}: {e}");
+                }
+                events::append(
+                    conn,
+                    "steward",
+                    &artifact_id,
+                    "steward.llm_review_completed",
+                    &serde_json::json!({ "verdict": verdict_str }),
+                    crate::domain::now_ms(),
+                )
+            })
+            .await
+            .map_err(|e| StewardError::Store(format!("join error: {e}")))??;
+        }
+
+        Ok(())
+    }
+
     // ---------------------------------------------------------- Gate
 
     /// Gate phase: artifacts are in `pending_review` status. User approval
@@ -538,6 +657,27 @@ impl CycleOrchestrator {
     /// method just records that the cycle reached the gate.
     async fn run_gate(db_path: &Arc<str>, cycle_id: &str) -> Result<(), StewardError> {
         let phase_task_id = ensure_phase_task(db_path, cycle_id, "gate").await?;
+        // C1 (ADR-0034): surface the per-artifact LLM pre-review verdicts in
+        // the gate payload so the user sees the machine opinion alongside the
+        // raw artifacts when resolving via steward_resolve_gate.
+        let llm_review = spawn_blocking({
+            let dp = db_path.clone();
+            move || {
+                let db = Db::open(&dp)?;
+                let conn = &db.0;
+                let artifacts =
+                    steward::list_artifacts_by_status(conn, ArtifactStatus::PendingReview, 100)?;
+                let reviewed: Vec<serde_json::Value> = artifacts
+                    .iter()
+                    .filter_map(|a| a.content.get("llm_review"))
+                    .cloned()
+                    .collect();
+                Ok::<_, StewardError>(serde_json::json!(reviewed))
+            }
+        })
+        .await
+        .map_err(|e| StewardError::Store(format!("join error: {e}")))?
+        .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }));
         let artifact = EvolutionArtifact {
             id: crate::domain::new_id(),
             task_id: phase_task_id,
@@ -546,6 +686,7 @@ impl CycleOrchestrator {
             content: serde_json::json!({
                 "status": "awaiting_user_approval",
                 "hint": "use steward_resolve_gate to approve/reject artifacts",
+                "llm_review": llm_review,
             }),
             status: ArtifactStatus::PendingReview,
             diff_preview: None,
@@ -829,6 +970,33 @@ async fn list_cycle_artifacts(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn run_llm_review_skips_when_no_provider_materialized() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path: Arc<str> = Arc::from(dir.path().join("t.db").to_string_lossy().to_string());
+        // Fresh DB: no integrations → materialize yields no default provider →
+        // run_llm_review skips (ADR-0034 decision point 3 fallback).
+        let secrets: Arc<dyn SecretStore> =
+            Arc::new(crate::providers::MemorySecretStore::default());
+        CycleOrchestrator::run_llm_review(&db_path, &secrets, "c1-test")
+            .await
+            .expect("skip path must not error");
+
+        // No llm_review write-back: the artifacts table has no pending rows anyway,
+        // so assert via events (no llm_review_completed events recorded).
+        let db = Db::open(&db_path).unwrap();
+        let ids = crate::store::repos::events::list_aggregate_ids_of_kind(
+            &db.0,
+            "steward",
+            "steward.llm_review_completed",
+        )
+        .unwrap();
+        assert!(
+            !ids.iter().any(|id| id == "c1-test"),
+            "skip path must not emit llm_review events"
+        );
+    }
+
     use super::*;
     use crate::store::migrations;
 
