@@ -214,6 +214,107 @@ async fn smoke_rust_analyzer() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A3-2 probe: multi-root behavior - initialize with workspaceFolders =
+/// [alpha, beta], then didOpen a file under beta (non-first root) and check
+/// hover quality. Answers whether the server serves files outside its first
+/// root when workspaceFolders is declared. NOTE: client.initialize currently
+/// sends rootUri only, so this probe hand-rolls the initialize params.
+#[tokio::test]
+#[ignore = "requires rust-analyzer on PATH; run with -- --ignored"]
+async fn probe_multi_root_workspace_folders() {
+    let root = temp_fixture_root("multiroot");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]
+name = \"smoke\"
+version = \"0.1.0\"
+edition = \"2021\"
+",
+    )
+    .unwrap();
+    // beta = a sibling dir OUTSIDE the first root.
+    let beta_root = temp_fixture_root("multiroot-beta");
+    std::fs::write(beta_root.join("beta.rs"), "pub fn beta_fn() -> u32 {
+    7
+}
+").unwrap();
+    std::fs::write(
+        src.join("main.rs"),
+        "fn compute(x: u32) -> u32 {
+    x * 2
+}
+
+fn main() {
+    let v = compute(21);
+    println!(\"{v}\");
+}
+",
+    )
+    .unwrap();
+
+    let lang = LspLanguageId::new("rust");
+    let Some(config) = detector::detect_config(&lang) else {
+        println!("rust-analyzer not on PATH - skipping probe");
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&beta_root).ok();
+        return;
+    };
+    let client = LspClient::spawn(config).await.expect("spawn");
+    let alpha_uri = nuomi_core::lsp::uri::path_to_uri(&root).unwrap();
+    let beta_uri = nuomi_core::lsp::uri::path_to_uri(&beta_root).unwrap();
+
+    // Hand-rolled initialize with BOTH folders declared.
+    let params = serde_json::json!({
+        "processId": std::process::id(),
+        "rootUri": alpha_uri,
+        "workspaceFolders": [
+            { "uri": alpha_uri, "name": "alpha" },
+            { "uri": beta_uri, "name": "beta" },
+        ],
+        "capabilities": {
+            "textDocument": { "hover": { "contentFormat": ["markdown", "plaintext"] } },
+        },
+    });
+    let token = tokio_util::sync::CancellationToken::new();
+    client
+        .request("initialize", params)
+        .await
+        .expect("multi-root initialize");
+    client
+        .notify("initialized", serde_json::json!({}))
+        .await
+        .unwrap();
+
+    // didOpen the beta file (outside the first root).
+    let beta_doc_uri = format!("{beta_uri}/beta.rs");
+    let beta_text = std::fs::read_to_string(beta_root.join("beta.rs")).unwrap();
+    client
+        .did_open(&beta_doc_uri, "rust", 1, &beta_text)
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let hover = client
+        .hover(&beta_doc_uri, 0, 7, &token)
+        .await
+        .expect("hover on beta file");
+    let hover_str = hover.to_string();
+    println!("[multi-root probe] hover on beta file: {hover_str}");
+    let served = hover_str.contains("beta_fn");
+    println!(
+        "[multi-root probe] verdict: server {} serve files outside the first root when workspaceFolders declared both",
+        if served { "DOES" } else { "does NOT reliably" },
+    );
+
+    let _ = client.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+    std::fs::remove_dir_all(&beta_root).ok();
+    let _ = token;
+}
+
+
 #[tokio::test]
 #[ignore = "requires gopls on PATH; run with -- --ignored"]
 async fn smoke_gopls() {
