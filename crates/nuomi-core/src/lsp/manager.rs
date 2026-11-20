@@ -130,6 +130,10 @@ pub struct LspManager {
     /// A3-2 (ADR-0033): per-language workspace folder state — the folders
     /// last declared at initialize, and whether the server advertised
     /// `workspaceFolders.changeNotifications` (initialize result capability).
+    /// A3-2 (ADR-0033): per-language folder declaration memory. Value =
+    /// (declared folders, server advertised changeNotifications). The nested
+    /// tuple shape is clippy type_complexity-waived at the field site.
+    #[allow(clippy::type_complexity)]
     folder_state: Mutex<HashMap<LspLanguageId, (Vec<(String, String)>, bool)>>,
     /// Database path for config persistence. `None` = in-memory only (tests).
     db_path: Option<PathBuf>,

@@ -7980,6 +7980,15 @@ pub async fn impl_workspace_focus_directory(
     .map_err(join_err)??;
     state.set_active_directory(&view.entry.id, &directory_id, &abs_path);
     let active = effective_active_directory_id(state, &view.entry.id, &view.directories);
+    // A3-2 (ADR-0033): focus switch → live servers re-declare their folder
+    // set (add new focus dir / remove the old one). Best-effort.
+    let new_root = state.workspace_root.read().unwrap().clone();
+    state
+        .lsp_manager
+        .on_workspace_folders_changed(
+            &nuomi_core::lsp::uri::path_to_uri(&new_root).unwrap_or_default(),
+        )
+        .await;
     Ok(workspace_view_to_dto(&view, active.as_deref()))
 }
 
