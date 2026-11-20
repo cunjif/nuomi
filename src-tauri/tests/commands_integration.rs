@@ -612,9 +612,18 @@ async fn workspace_v2_directory_lifecycle() {
     assert_eq!(ipc_code(&err), "workspace.directory_missing");
 
     // Empty state + unowned path → fresh workspace with one directory, open.
+    // ADR-0024 semantic sync: add_directory requires an open workspace — the
+    // fixture creates (with the initial directory) and switches first.
     let alpha = dir.path().join("alpha");
     std::fs::create_dir_all(&alpha).unwrap();
-    let ws1 = commands::impl_workspace_add_directory(&state, alpha.to_string_lossy().to_string())
+    let ws1 = commands::impl_workspace_create(
+        &state,
+        "alpha".into(),
+        Some(alpha.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    commands::impl_workspace_switch(&state, ws1.id.clone())
         .await
         .unwrap();
     assert!(ws1.is_open.unwrap());
@@ -696,7 +705,16 @@ async fn workspace_v2_directory_lifecycle() {
         .is_none());
     let gamma = dir.path().join("gamma");
     std::fs::create_dir_all(&gamma).unwrap();
-    let ws2 = commands::impl_workspace_add_directory(&state, gamma.to_string_lossy().to_string())
+    // ADR-0024: a third path opens a second workspace via create (the
+    // auto-create-on-add behavior was removed with the naming model).
+    let ws2 = commands::impl_workspace_create(
+        &state,
+        "gamma".into(),
+        Some(gamma.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    commands::impl_workspace_switch(&state, ws2.id.clone())
         .await
         .unwrap();
     assert_ne!(ws2.id, ws1.id);
@@ -739,11 +757,13 @@ async fn workspace_v2_directory_lifecycle() {
         .unwrap()
         .is_none());
 
-    // An emptied workspace cannot be opened or switched to.
-    let err = commands::impl_workspace_switch(&state, ws1.id.clone())
+    // ADR-0024: emptied workspaces are openable/switchable (the
+    // NoDirectories guard was an ADR-0021 relic) — switching back to the
+    // emptied workspace succeeds and shows zero directories.
+    let emptied = commands::impl_workspace_switch(&state, ws1.id.clone())
         .await
-        .expect_err("workspace without directories must be rejected");
-    assert_eq!(ipc_code(&err), "workspace.no_directories");
+        .unwrap();
+    assert_eq!(emptied.directories.as_ref().unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -756,7 +776,14 @@ async fn workspace_v2_focus_directory() {
     let alpha = dir.path().join("alpha");
     std::fs::create_dir_all(&alpha).unwrap();
     std::fs::write(alpha.join("a.txt"), "a").unwrap();
-    let _ws = commands::impl_workspace_add_directory(&state, alpha.to_string_lossy().to_string())
+    let _ws = commands::impl_workspace_create(
+        &state,
+        "alpha".into(),
+        Some(alpha.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    commands::impl_workspace_switch(&state, _ws.id.clone())
         .await
         .unwrap();
     let beta = dir.path().join("beta");
@@ -823,7 +850,14 @@ async fn workspace_v2_recent_list_derived_labels() {
     // ws1 with two directories; opening it touches workspace_recent.
     let alpha = dir.path().join("alpha");
     std::fs::create_dir_all(&alpha).unwrap();
-    let ws1 = commands::impl_workspace_add_directory(&state, alpha.to_string_lossy().to_string())
+    let ws1 = commands::impl_workspace_create(
+        &state,
+        "alpha".into(),
+        Some(alpha.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    commands::impl_workspace_switch(&state, ws1.id.clone())
         .await
         .unwrap();
     let beta = dir.path().join("beta");
@@ -838,7 +872,14 @@ async fn workspace_v2_recent_list_derived_labels() {
     // A second workspace used afterwards.
     let gamma = dir.path().join("gamma");
     std::fs::create_dir_all(&gamma).unwrap();
-    let ws2 = commands::impl_workspace_add_directory(&state, gamma.to_string_lossy().to_string())
+    let ws2 = commands::impl_workspace_create(
+        &state,
+        "gamma".into(),
+        Some(gamma.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    commands::impl_workspace_switch(&state, ws2.id.clone())
         .await
         .unwrap();
     commands::impl_workspace_close(&state, ws2.id.clone(), None)
@@ -893,7 +934,14 @@ async fn workspace_v2_migration_anomaly_flags() {
 
     let alpha = dir.path().join("alpha");
     std::fs::create_dir_all(&alpha).unwrap();
-    let ws1 = commands::impl_workspace_add_directory(&state, alpha.to_string_lossy().to_string())
+    let ws1 = commands::impl_workspace_create(
+        &state,
+        "alpha".into(),
+        Some(alpha.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    commands::impl_workspace_switch(&state, ws1.id.clone())
         .await
         .unwrap();
     commands::impl_workspace_close(&state, ws1.id.clone(), None)
@@ -901,7 +949,14 @@ async fn workspace_v2_migration_anomaly_flags() {
         .unwrap();
     let gamma = dir.path().join("gamma");
     std::fs::create_dir_all(&gamma).unwrap();
-    let ws2 = commands::impl_workspace_add_directory(&state, gamma.to_string_lossy().to_string())
+    let ws2 = commands::impl_workspace_create(
+        &state,
+        "gamma".into(),
+        Some(gamma.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    commands::impl_workspace_switch(&state, ws2.id.clone())
         .await
         .unwrap();
     commands::impl_workspace_close(&state, ws2.id.clone(), None)
@@ -1002,7 +1057,14 @@ async fn workspace_v2_conversation_filter_covers_all_directories() {
     // ownership key is the workspace, not the directory.
     let alpha = dir.path().join("alpha");
     std::fs::create_dir_all(&alpha).unwrap();
-    let ws1 = commands::impl_workspace_add_directory(&state, alpha.to_string_lossy().to_string())
+    let ws1 = commands::impl_workspace_create(
+        &state,
+        "alpha".into(),
+        Some(alpha.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    commands::impl_workspace_switch(&state, ws1.id.clone())
         .await
         .unwrap();
     let beta = dir.path().join("beta");
@@ -1017,7 +1079,14 @@ async fn workspace_v2_conversation_filter_covers_all_directories() {
     // A second workspace opened afterwards.
     let gamma = dir.path().join("gamma");
     std::fs::create_dir_all(&gamma).unwrap();
-    let ws2 = commands::impl_workspace_add_directory(&state, gamma.to_string_lossy().to_string())
+    let ws2 = commands::impl_workspace_create(
+        &state,
+        "gamma".into(),
+        Some(gamma.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    commands::impl_workspace_switch(&state, ws2.id.clone())
         .await
         .unwrap();
 
@@ -1079,7 +1148,14 @@ async fn get_conversation_exposes_bound_work_directory_id() {
     let (state, dir) = boot(vec![]).await;
     let alpha = dir.path().join("alpha");
     std::fs::create_dir_all(&alpha).unwrap();
-    let ws = commands::impl_workspace_add_directory(&state, alpha.to_string_lossy().to_string())
+    let ws = commands::impl_workspace_create(
+        &state,
+        "alpha".into(),
+        Some(alpha.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    commands::impl_workspace_switch(&state, ws.id.clone())
         .await
         .unwrap();
     let dir_id = ws.directories.as_ref().unwrap()[0].id.clone();

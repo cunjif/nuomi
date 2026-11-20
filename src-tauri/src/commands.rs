@@ -7700,6 +7700,7 @@ pub async fn impl_workspace_create(
     )
     .await
     .map_err(join_err)??;
+    sync_root_to_view(state, &view);
     let active = effective_active_directory_id(state, &view.entry.id, &view.directories);
     Ok(workspace_view_to_dto(&view, active.as_deref()))
 }
