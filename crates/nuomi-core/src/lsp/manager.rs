@@ -1813,8 +1813,8 @@ permissions = ["resolve-virtual-document"]
         let alpha_uri = crate::lsp::uri::path_to_uri(&dir.join("alpha")).unwrap();
         let folders = mgr.folders_for_root(&alpha_uri);
         assert_eq!(folders.len(), 2, "{folders:?}");
-        assert!(folders.iter().any(|(uri, name)| uri.ends_with("/alpha")));
-        assert!(folders.iter().any(|(uri, name)| uri.ends_with("/beta")));
+        assert!(folders.iter().any(|(uri, _name)| uri.ends_with("/alpha")));
+        assert!(folders.iter().any(|(uri, _name)| uri.ends_with("/beta")));
 
         std::fs::remove_dir_all(&dir).ok();
     }
