@@ -1141,6 +1141,7 @@
       "gotoDefinition": "转到定义",
       "findReferences": "查找引用",
       "callers": "调用方",
+      "expandChildren": "展开调用/类型层级子级",
       "callees": "被调用方",
       "noCalls": "未找到调用",
       "supertypes": "父类型",

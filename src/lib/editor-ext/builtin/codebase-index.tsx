@@ -129,6 +129,11 @@ interface NavHit {
   path: string;
   line: number;
   text: string;
+  /** B2: serialized CallHierarchyItem — present only on hierarchy hits; the
+   * expand button feeds it back as the direction query's item. */
+  itemJson?: string;
+  /** B2: tree depth (0 = root level). Depth 3 is the recursion cap. */
+  depth?: number;
 }
 
 /** Wire shape of `lsp_references_stream` channel messages (ADR-0032 R4-3f;
@@ -166,6 +171,8 @@ interface NavPanelState {
   finalize: (total: number, emitted: number) => void;
   /** Backfills a line snippet once fetched from disk. */
   updateHitText: (path: string, line: number, text: string) => void;
+  /** B2 tree expansion: inserts child hits right after the parent hit. */
+  insertChildren: (parentIndex: number, children: NavHit[]) => void;
 }
 
 export const useNavPanelStore = create<NavPanelState>((set) => ({
@@ -196,6 +203,13 @@ export const useNavPanelStore = create<NavPanelState>((set) => ({
     set((s) => ({
       hits: s.hits.map((h) => (h.path === path && h.line === line && h.text === "" ? { ...h, text } : h)),
     })),
+  insertChildren: (parentIndex, children) =>
+    set((s) => {
+      if (!s.open) return {};
+      const hits = [...s.hits];
+      hits.splice(parentIndex + 1, 0, ...children);
+      return { hits };
+    }),
 }));
 
 function toNavHits(hits: ReferenceHit[]): NavHit[] {
@@ -317,24 +331,59 @@ function NavPanel(): ReactNode {
                 {group.path} · {group.items.length}
               </div>
               <ul>
-                {group.items.map((hit, i) => (
-                  <li key={`${hit.path}-${hit.line}-${i}`}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        close();
-                        requestOpenSymbol(hit.path, hit.line);
-                      }}
-                      className="flex w-full items-baseline gap-2 rounded px-1 py-0.5 text-left text-xs hover:bg-surface-overlay focus-visible:ring-2 focus-visible:ring-ink-accent"
-                      title={`${hit.path}:${hit.line + 1}`}
-                    >
-                      {hit.text !== "" && (
-                        <span className="min-w-0 flex-1 truncate font-mono text-ink">{hit.text}</span>
-                      )}
-                      <span className="shrink-0 font-mono text-ink-muted">:{hit.line + 1}</span>
-                    </button>
-                  </li>
-                ))}
+                {group.items.map((hit, i) => {
+                  const expandable =
+                    (kind === "incoming" || kind === "outgoing" || kind === "supertypes" || kind === "subtypes") &&
+                    hit.itemJson !== undefined &&
+                    (hit.depth ?? 0) < 3;
+                  return (
+                    <li key={`${hit.path}-${hit.line}-${i}`}>
+                      <div
+                        className="flex w-full items-baseline gap-1 rounded px-1 py-0.5 text-left text-xs hover:bg-surface-overlay"
+                        style={{ paddingLeft: `${8 + (hit.depth ?? 0) * 14}px` }}
+                        title={`${hit.path}:${hit.line + 1}`}
+                      >
+                        {expandable && (
+                          <button
+                            type="button"
+                            aria-label={t("editor.nav.expandChildren")}
+                            onClick={() => {
+                              const flatIdx = hits.findIndex(
+                                (h) =>
+                                  h.path === hit.path && h.line === hit.line && h.depth === hit.depth,
+                              );
+                              if (flatIdx >= 0) {
+                                void expandHierarchyEntry(
+                                  boundEditor,
+                                  flatIdx,
+                                  hit as NavHit & { itemJson: string },
+                                  kind as "incoming" | "outgoing" | "supertypes" | "subtypes",
+                                  kind === "supertypes" || kind === "subtypes" ? "type" : "call",
+                                );
+                              }
+                            }}
+                            className="shrink-0 px-0.5 text-ink-muted hover:text-ink focus-visible:ring-2 focus-visible:ring-ink-accent"
+                          >
+                            ▸
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            close();
+                            requestOpenSymbol(hit.path, hit.line);
+                          }}
+                          className="flex min-w-0 flex-1 items-baseline gap-2 text-left focus-visible:ring-2 focus-visible:ring-ink-accent"
+                        >
+                          {hit.text !== "" && (
+                            <span className="min-w-0 flex-1 truncate font-mono text-ink">{hit.text}</span>
+                          )}
+                          <span className="shrink-0 font-mono text-ink-muted">:{hit.line + 1}</span>
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
             </li>
           ))}
@@ -349,9 +398,65 @@ function NavPanel(): ReactNode {
   );
 }
 
+/** B2: the live editor bound by bindEditorCommands — the tree expansion
+ * needs the model's URI as the doc context for direction queries. */
+let boundEditor: Monaco.editor.IStandaloneCodeEditor | null = null;
+
+/** B2 tree expansion: query the direction for an existing hit's item and
+ * insert the children right after it (depth + 1, capped at 3). Reuses the
+ * same language/root plumbing as the initial hierarchy query. Module-level
+ * so the NavPanel (outside bindEditorCommands) can reach it. */
+async function expandHierarchyEntry(
+  editor: Monaco.editor.IStandaloneCodeEditor | null,
+  hitIndex: number,
+  hit: NavHit & { itemJson: string },
+  direction: "incoming" | "outgoing" | "supertypes" | "subtypes",
+  family: "call" | "type",
+): Promise<void> {
+  if ((hit.depth ?? 0) >= 3) return;
+  const language = editor?.getModel()?.getLanguageId() ?? "";
+  if (!LSP_LANGUAGES.includes(language) || lspBlocked(language)) return;
+  try {
+    const ws = await ipc.getWorkspace();
+    const root = ws.root ?? "";
+    if (root === "") return;
+    const rootUri = `file:///${root.replaceAll("\\", "/")}`;
+    const model = editor?.getModel() ?? null;
+    const docUri = model?.uri.toString() ?? rootUri;
+    const req = { id: nextReqId(), seq: seqOfDoc(docUri), line: 0, character: 0 };
+    const item = JSON.parse(hit.itemJson) as LspCallHierarchyItemDto;
+    const raw: Array<{ item: LspCallHierarchyItemDto }> =
+      family === "call"
+        ? direction === "incoming"
+          ? await ipc.lspIncomingCalls(language, rootUri, docUri, req, item)
+          : await ipc.lspOutgoingCalls(language, rootUri, docUri, req, item)
+        : direction === "supertypes"
+          ? (await ipc.lspSupertypes(language, rootUri, docUri, req, item)).map((i) => ({ item: i }))
+          : (await ipc.lspSubtypes(language, rootUri, docUri, req, item)).map((i) => ({ item: i }));
+    const { Uri } = await import("monaco-editor");
+    const children: NavHit[] = raw.map((entry) => {
+      const fsPath = Uri.parse(entry.item.uri).fsPath.replaceAll("\\", "/");
+      const rel = fsPath.toLowerCase().startsWith(`${root.toLowerCase()}/`)
+        ? fsPath.slice(root.length + 1)
+        : fsPath;
+      return {
+        path: rel,
+        line: entry.item.selectionRange.start.line,
+        text: entry.item.name,
+        itemJson: JSON.stringify(entry.item),
+        depth: (hit.depth ?? 0) + 1,
+      };
+    });
+    useNavPanelStore.getState().insertChildren(hitIndex, children);
+  } catch {
+    // Expansion failure degrades silently — the parent hit stays visible.
+  }
+}
+
 /** Editor command surface: F12 definition jump/picker, Alt+F1 references,
  * Alt+←/→ navigation history (ADR-0031). */
 function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStandaloneCodeEditor): void {
+  boundEditor = editor;
   const currentWord = (): string | null => {
     const model = editor.getModel();
     if (model === null) return null;
@@ -459,6 +564,7 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
       source: "index",
     });
   }
+
   editor.addCommand(monaco.KeyCode.F12, jumpToDefinition);
   editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.F1, findReferences);
 
@@ -543,7 +649,15 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
         const rel = fsPath.toLowerCase().startsWith(`${root.toLowerCase()}/`)
           ? fsPath.slice(root.length + 1)
           : fsPath;
-        hits.push({ path: rel, line: entry.item.selectionRange.start.line, text: entry.item.name });
+        hits.push({
+          path: rel,
+          line: entry.item.selectionRange.start.line,
+          text: entry.item.name,
+          // B2: carry the wire item so the panel can expand this entry into
+          // its own direction query (recursive closure navigation).
+          itemJson: JSON.stringify(entry.item),
+          depth: 0,
+        });
       }
       useNavPanelStore.getState().show(word, hits, { kind: direction, source: "lsp" });
     } catch {

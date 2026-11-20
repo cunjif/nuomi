@@ -1134,6 +1134,7 @@
       "gotoDefinition": "Go to Definition",
       "findReferences": "Find References",
       "callers": "Callers",
+      "expandChildren": "Expand call/type hierarchy children",
       "callees": "Callees",
       "noCalls": "No calls found",
       "supertypes": "Parent Types",
