@@ -36,9 +36,10 @@ import type { EditorExtContext } from "../types";
 import { ipc } from "../../../lib/ipc/client";
 import type { JsonValue } from "../../ipc/bindings.gen";
 import { requestOpenSymbol, updateFileIndex } from "../indexer/workspace-index";
+import { useToastStore } from "../../../lib/store/toastStore";
 import { useUiStore } from "../../../lib/store/uiStore";
 import { toast } from "../../../lib/store/toastStore";
-import { i18n } from "../../../i18n";
+import { describeError, i18n } from "../../../i18n";
 import { useClickOutside } from "../../../components/ui/useClickOutside";
 import { extractSymbols } from "./outline-symbols";
 
@@ -677,6 +678,11 @@ const DID_CHANGE_DEBOUNCE_MS = 200;
 
 const docSeqByUri = new Map<string, number>();
 
+// VS-3 (ADR-0034 后续): LSP install offer — one toast per language per app
+// session when the server is not running and not user-disabled. The install
+// action reuses the registry installer (R4-c) and refreshes detect state.
+const sessionOffered = new Set<string>();
+
 /** Resets the sequence on open (didOpen is always seq 1). */
 export function resetDocSeq(uri: string): void {
   docSeqByUri.set(uri, 1);
@@ -729,6 +735,73 @@ function cancelRequest(id: number): void {
   void ipc.lspCancel(id).catch(() => {});
 }
 
+/**
+ * VS-3 (对标 VSCode 的"打开文件时提示安装语言服务器"): when a file of an
+ * LSP-backed language is opened while its server is not running and not
+ * user-disabled, offer a one-click install reusing the registry installer
+ * (R4-c). One offer per language per app session; installing refreshes the
+ * detect state so the lazy-start picks the server up on the next open.
+ */
+/** Test-only: clears the per-session offer memory (same pattern as
+ * resetIpcCommands). */
+export function resetInstallOffers(): void {
+  sessionOffered.clear();
+}
+
+export async function maybeOfferLspInstall(language: string): Promise<void> {
+  if (!LSP_LANGUAGES.includes(language) || sessionOffered.has(language)) return;
+  if (lspBlocked(language)) return; // disabled by user config — never nag
+  try {
+    // Status cache only (the status poll feeds it before any editor opens a
+    // file). A cache miss means the poll has not covered this language —
+    // treat it as "not started" (offer install) rather than doing a live
+    // fetch here, which could hang on test doubles / flaky plumbing.
+    const status = lspStatusCache.get(language) ?? "not_started";
+    // Offer only when the server is not started or failed (with reason
+    // suffix "failed: ..." — hence startsWith). ready/initializing/disabled
+    // never nag.
+    const offerable = status === "not_started" || status.startsWith("failed");
+    if (!offerable) {
+      sessionOffered.add(language);
+      return;
+    }
+
+    sessionOffered.add(language);
+    const { t } = i18n;
+    useToastStore.getState().push("info", t("editor.nav.lspOffer", { language }), {
+      action: {
+        label: t("editor.nav.lspOfferInstall"),
+        onClick: () => {
+          void installFromOffer(language);
+        },
+      },
+      durationMs: 12000,
+    });
+  } catch {
+    // Status probe failure: silently skip — never nag on flaky plumbing.
+  }
+}
+
+/** Install action for the offer toast: registry install → redetect → refresh
+ * the status cache so the lazy start picks the server up immediately. */
+async function installFromOffer(language: string): Promise<void> {
+  const { t } = i18n;
+  try {
+    const report = await ipc.lspInstall(language);
+    await ipc.lspRedetect(language);
+    // Refresh the status cache so the next provider call starts the server.
+    const statuses = await ipc.lspGetStatuses();
+    const map: Record<string, string> = {};
+    for (const s of statuses) {
+      map[s.language] = s.status;
+    }
+    updateLspStatusCache(map);
+    toast.success(t("settings.lsp.installDone", { server: report.serverId, version: report.version }));
+  } catch (e) {
+    toast.error(t("settings.lsp.installFailed", { message: describeError(e) }));
+  }
+}
+
 function bindFileSync(editor: Monaco.editor.IStandaloneCodeEditor): void {
   const model = editor.getModel();
   if (model === null) return;
@@ -748,6 +821,9 @@ function bindFileSync(editor: Monaco.editor.IStandaloneCodeEditor): void {
     void ipc
       .lspDidOpen(language, fileUri, model.uri.toString(), language, seqOfDoc(model.uri.toString()), model.getValue())
       .catch(() => {});
+    // VS-3: opening a file of an LSP language is the natural trigger point
+    // for the "install language server?" offer (VSCode parity).
+    void maybeOfferLspInstall(language);
   });
 
   editor.onDidChangeModelContent((e) => {

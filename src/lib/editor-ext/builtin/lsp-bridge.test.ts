@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { injectIpcCommands, resetIpcCommands } from "../../ipc/client";
 import { testDoubleCommands, tdState } from "../../ipc/test-double";
+import { useToastStore } from "../../../lib/store/toastStore";
+import { maybeOfferLspInstall, resetInstallOffers } from "./lsp-bridge";
 import { useUiStore } from "../../store/uiStore";
 import {
   applyLspTextEdits,
@@ -514,5 +516,68 @@ describe("lsp-bridge monacoChangesToLsp (ADR-0032 R1)", () => {
     expect(result[0]?.text).toBe("a");
     expect(result[1]?.range).toEqual([4, 1, 5, 1]);
     expect(result[1]?.text).toBe("");
+  });
+});
+
+describe("lsp-bridge install offer (VS-3, VSCode parity)", () => {
+  beforeEach(() => {
+    resetInstallOffers();
+  });
+
+  afterEach(() => {
+    useToastStore.setState({ toasts: [] });
+  });
+
+  function toastItems() {
+    return useToastStore.getState().toasts;
+  }
+  function lastToast() {
+    const t = useToastStore.getState().toasts;
+    return t[t.length - 1];
+  }
+
+  afterEach(() => {
+    resetIpcCommands();
+    updateLspStatusCache({});
+  });
+
+  it("offers install when the server failed, with an install action", async () => {
+    updateLspStatusCache({ python: "failed: spawn ENOENT" });
+    await maybeOfferLspInstall("python");
+    const t = lastToast();
+    expect(t).toBeDefined();
+    expect(t?.message).toContain("python");
+    expect(t?.action?.label).toBeTruthy();
+  });
+
+  it("offers install when the server is not_started", async () => {
+    updateLspStatusCache({ go: "not_started" });
+    await maybeOfferLspInstall("go");
+    expect(lastToast()).toBeDefined();
+  });
+
+  it("never offers when ready, initializing, or user-disabled", async () => {
+    for (const status of ["ready", "initializing", "disabled"]) {
+      updateLspStatusCache({ rust: status });
+      await maybeOfferLspInstall("rust");
+      // Vitest toBe takes a single argument (no jest-style message param) —
+      // the failure output already shows got/received.
+      expect(toastItems().length).toBe(0);
+    }
+  });
+
+  it("offers once per language per session", async () => {
+    updateLspStatusCache({ python: "not_started" });
+    await maybeOfferLspInstall("python");
+    const count = toastItems().length;
+    await maybeOfferLspInstall("python");
+    await maybeOfferLspInstall("python");
+    expect(toastItems().length).toBe(count);
+  });
+
+  it("non-LSP languages never nag", async () => {
+    updateLspStatusCache({ plaintext: "not_started" });
+    await maybeOfferLspInstall("plaintext");
+    expect(toastItems().length).toBe(0);
   });
 });

@@ -1148,6 +1148,8 @@
       "virtualBadge": "virtual document",
       "virtualHint": "Read-only: this URI does not exist on disk — content is provided by an editor plugin and served to the language server only.",
       "virtualReadonly": "Virtual documents are read-only",
+      "lspOffer": "The {{language}} language server is not installed. Install it for code intelligence?",
+      "lspOfferInstall": "Install",
       "jumpBack": "Back (jump history)",
       "jumpForward": "Forward (jump history)",
       "goToTypeDefinition": "Go to Type Definition",

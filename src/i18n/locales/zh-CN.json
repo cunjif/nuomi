@@ -1155,6 +1155,8 @@
       "virtualBadge": "虚拟文档",
       "virtualHint": "只读：该 URI 不存在于磁盘——内容由编辑器插件提供，仅向语言服务器供稿。",
       "virtualReadonly": "虚拟文档为只读",
+      "lspOffer": "{{language}} 语言服务器未安装，是否安装以获得代码智能支持？",
+      "lspOfferInstall": "安装",
       "jumpBack": "后退（跳转历史）",
       "jumpForward": "前进（跳转历史）",
       "goToTypeDefinition": "转到类型定义",
