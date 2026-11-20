@@ -1,6 +1,7 @@
 # ADR 0033: LSP 多根 workspace folders 支持
 
-- **状态**: Accepted
+- **状态**: Accepted（实施收官 2026-11-20：A3-1 initialize 多根 ✓ / A3-2 focus 动态增删 ✓ / A3-3 集成验证 ✓——提交 8966f44/efd3d34/53bc431；探针常驻回归，ra 现版本不可靠的已知限制不变）
+  - **实现记录**: client.initialize 扩第三参 `workspace_folders: &[(String, String)]`（workspaceFolders 数组，rootUri 兼容行保持）；manager `folders_for_root`（with_db 自读 work_directories：uri_to_path → **dunce canonicalize 归一** → find_by_path 精确反查 → list_by_workspace_with_availability；三级降级 [(root,"root")]）；`notify_did_change_workspace_folders`（client）；folder_state per-language 记忆（last_folders + server changeNotifications capability，initialize result 解析）；`on_workspace_folders_changed(new_root_uri)`（遍历已启动语言重算 diff → notify → 记录新集；不支持/未变化 no-op）；focus 命令尾部广播（workspace_root RwLock 读当前 root）；type_complexity 字段位豁免；folders_for_root 双用例（bare new 降级/with_db 收集）
 - **日期**: 2026-11-19
 - **决策者**: user + core-engineer/bridge-engineer
 - **依赖**: ADR-0021（两级工作区模型）、ADR-0032（LSP 深度集成——单根形态）
