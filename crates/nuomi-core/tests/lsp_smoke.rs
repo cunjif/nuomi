@@ -97,7 +97,7 @@ async fn run_flow(
     let root_uri = nuomi_core::lsp::uri::path_to_uri(root).map_err(|e| format!("root uri: {e}"))?;
     let token = CancellationToken::new();
     client
-        .initialize(&root_uri, &serde_json::json!({}))
+        .initialize(&root_uri, &serde_json::json!({}), &[])
         .await
         .map_err(|e| format!("initialize failed: {e}"))?;
     println!("[{language}] initialized");
@@ -236,10 +236,14 @@ edition = \"2021\"
     .unwrap();
     // beta = a sibling dir OUTSIDE the first root.
     let beta_root = temp_fixture_root("multiroot-beta");
-    std::fs::write(beta_root.join("beta.rs"), "pub fn beta_fn() -> u32 {
+    std::fs::write(
+        beta_root.join("beta.rs"),
+        "pub fn beta_fn() -> u32 {
     7
 }
-").unwrap();
+",
+    )
+    .unwrap();
     std::fs::write(
         src.join("main.rs"),
         "fn compute(x: u32) -> u32 {
@@ -313,7 +317,6 @@ fn main() {
     std::fs::remove_dir_all(&beta_root).ok();
     let _ = token;
 }
-
 
 #[tokio::test]
 #[ignore = "requires gopls on PATH; run with -- --ignored"]

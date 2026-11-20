@@ -333,11 +333,17 @@ impl LspClient {
         &self,
         root_uri: &str,
         initialization_options: &Value,
+        workspace_folders: &[(String, String)],
     ) -> Result<Value, LspError> {
+        let folders_json: Vec<Value> = workspace_folders
+            .iter()
+            .map(|(uri, name)| json!({ "uri": uri, "name": name }))
+            .collect();
         let params = json!({
             "processId": std::process::id(),
             "rootUri": root_uri,
             "initializationOptions": initialization_options,
+            "workspaceFolders": folders_json,
             "capabilities": {
                 "textDocument": {
                     "completion": { "completionItem": { "snippetSupport": true } },
@@ -370,6 +376,25 @@ impl LspClient {
         self.initialized.store(true, Ordering::Relaxed);
 
         Ok(result)
+    }
+
+    /// Send `workspace/didChangeWorkspaceFolders` (ADR-0033 A3-2): focus
+    /// switches add/remove folders dynamically on a live server.
+    pub async fn notify_did_change_workspace_folders(
+        &self,
+        added: &[(String, String)],
+        removed: &[String],
+    ) -> Result<(), LspError> {
+        let added_json: Vec<Value> = added
+            .iter()
+            .map(|(uri, name)| json!({ "uri": uri, "name": name }))
+            .collect();
+        let removed_json: Vec<Value> = removed.iter().map(|uri| json!({ "uri": uri })).collect();
+        self.notify(
+            "workspace/didChangeWorkspaceFolders",
+            json!({ "event": { "added": added_json, "removed": removed_json } }),
+        )
+        .await
     }
 
     /// Send `textDocument/didOpen` notification.
@@ -1248,10 +1273,10 @@ mod tests {
         // Drive the client in the background: a plain future would never be
         // polled while `server.recv()` occupies the single-threaded executor.
         let c2 = Arc::clone(&client);
-        let init_fut =
-            tokio::spawn(
-                async move { c2.initialize("file:///proj", &serde_json::json!({})).await },
-            );
+        let init_fut = tokio::spawn(async move {
+            c2.initialize("file:///proj", &serde_json::json!({}), &[])
+                .await
+        });
 
         // Client sends initialize request.
         let req = server.recv().await;
@@ -1291,10 +1316,10 @@ mod tests {
         let (client, mut server) = make_pair(4096).await;
         let client = Arc::new(client);
         let c2 = Arc::clone(&client);
-        let init_fut =
-            tokio::spawn(
-                async move { c2.initialize("file:///proj", &serde_json::json!({})).await },
-            );
+        let init_fut = tokio::spawn(async move {
+            c2.initialize("file:///proj", &serde_json::json!({}), &[])
+                .await
+        });
 
         let req = server.recv().await;
         let req_id = req["id"].as_u64().unwrap();
@@ -1344,10 +1369,10 @@ mod tests {
         let (client, mut server) = make_pair(4096).await;
         let client = Arc::new(client);
         let c2 = Arc::clone(&client);
-        let init_fut =
-            tokio::spawn(
-                async move { c2.initialize("file:///proj", &serde_json::json!({})).await },
-            );
+        let init_fut = tokio::spawn(async move {
+            c2.initialize("file:///proj", &serde_json::json!({}), &[])
+                .await
+        });
 
         let req = server.recv().await;
         let req_id = req["id"].as_u64().unwrap();

@@ -127,6 +127,10 @@ pub struct LspManager {
     /// the synchronized payload (ls-command rewrite / init options / hover
     /// transform), fuel metered and hook-face allowlisted per manifest.
     plugins: Arc<PluginHost>,
+    /// A3-2 (ADR-0033): per-language workspace folder state — the folders
+    /// last declared at initialize, and whether the server advertised
+    /// `workspaceFolders.changeNotifications` (initialize result capability).
+    folder_state: Mutex<HashMap<LspLanguageId, (Vec<(String, String)>, bool)>>,
     /// Database path for config persistence. `None` = in-memory only (tests).
     db_path: Option<PathBuf>,
 }
@@ -145,6 +149,7 @@ impl LspManager {
             watchers: Mutex::new(HashMap::new()),
             scip: Mutex::new(None),
             plugins: Arc::new(PluginHost::load_from(Path::new("editor-plugins-none"))),
+            folder_state: Mutex::new(HashMap::new()),
             db_path: None,
         }
     }
@@ -176,6 +181,7 @@ impl LspManager {
                     .map(|p| p.join("editor-plugins"))
                     .unwrap_or_else(|| Path::new("editor-plugins-none").to_path_buf()),
             )),
+            folder_state: Mutex::new(HashMap::new()),
             db_path: Some(db_path),
         }
     }
@@ -471,12 +477,26 @@ impl LspManager {
 
         if !client.is_initialized() {
             let options = self.initialization_options(language).await;
-            client
-                .initialize(root_uri, &options)
+            let folders = self.folders_for_root(root_uri);
+            let init_result = client
+                .initialize(root_uri, &options, &folders)
                 .await
                 .map_err(|e| LspError::InitializeFailed(e.to_string()))?;
             self.replay_open_docs(&client).await;
             self.setup_watchers(language, &client, root_uri).await;
+            // A3-2 (ADR-0033): record whether the server accepts dynamic
+            // folder changes, and remember the folders we declared.
+            let change_supported = init_result
+                .get("capabilities")
+                .and_then(|c| c.get("workspace"))
+                .and_then(|w| w.get("workspaceFolders"))
+                .and_then(|wf| wf.get("changeNotifications"))
+                .map(|v| !v.is_null() && v.as_bool().unwrap_or(true))
+                .unwrap_or(false);
+            self.folder_state
+                .lock()
+                .await
+                .insert(language.clone(), (folders, change_supported));
         }
 
         Ok(client)
@@ -550,6 +570,57 @@ impl LspManager {
         Ok(report)
     }
 
+    /// A3-1 (ADR-0033): collect the workspace folder list for a root URI.
+    /// With a database: root path → the work_directories row it belongs to →
+    /// its workspace's available directories → (uri, display_name) pairs.
+    /// Without a database (tests / bare `new()`): degrade to the root itself.
+    fn folders_for_root(&self, root_uri: &str) -> Vec<(String, String)> {
+        let Some(db_path) = &self.db_path else {
+            return vec![(root_uri.to_string(), "root".into())];
+        };
+        let Ok(root_path) = super::uri::uri_to_path(root_uri) else {
+            return vec![(root_uri.to_string(), "root".into())];
+        };
+        let Ok(conn) = rusqlite::Connection::open(db_path) else {
+            return vec![(root_uri.to_string(), "root".into())];
+        };
+
+        // Find the workspace owning the root path (exact registered directory).
+        // Canonicalize first: the URI-derived path may differ in separator
+        // form or case from the registered abs_path (Windows temp dirs).
+        let canonical = dunce::canonicalize(&root_path).unwrap_or(root_path);
+        let dir_entry = crate::store::repos::work_directories::find_by_path(
+            &conn,
+            &canonical.to_string_lossy(),
+        )
+        .ok()
+        .flatten();
+
+        let Some(ws_id) = dir_entry.map(|d| d.workspace_id) else {
+            return vec![(root_uri.to_string(), "root".into())];
+        };
+
+        // All available directories of that workspace, as (uri, name).
+        let dirs = crate::store::repos::work_directories::list_by_workspace_with_availability(
+            &conn, &ws_id,
+        )
+        .unwrap_or_default();
+        let mut folders: Vec<(String, String)> = dirs
+            .iter()
+            .filter(|d| d.available)
+            .filter_map(|d| {
+                let p = PathBuf::from(&d.directory.abs_path);
+                crate::lsp::uri::path_to_uri(&p)
+                    .ok()
+                    .map(|uri| (uri, d.directory.display_name.clone()))
+            })
+            .collect();
+        if folders.is_empty() {
+            folders.push((root_uri.to_string(), "root".into()));
+        }
+        folders
+    }
+
     /// Re-send `didOpen` for every open document (crash recovery).
     async fn replay_open_docs(&self, client: &LspClient) {
         let docs = self.docs.lock().await.open_docs();
@@ -578,6 +649,7 @@ impl LspManager {
         drop(registry);
         self.providers.lock().await.remove(language);
         self.watchers.lock().await.remove(language);
+        self.folder_state.lock().await.remove(language);
         Ok(())
     }
 
@@ -928,6 +1000,60 @@ impl LspManager {
             )));
         }
         Ok(providers)
+    }
+
+    /// A3-2 (ADR-0033): the focus directory changed — for every running
+    /// language server, recompute the folder set for the new root and send
+    /// `workspace/didChangeWorkspaceFolders` with the add/remove diff (only
+    /// when the server advertised `changeNotifications`). Server-unsupported
+    /// or unchanged sets degrade to a no-op.
+    pub async fn on_workspace_folders_changed(&self, new_root_uri: &str) {
+        let registry = self.registry.lock().await;
+        let started: Vec<(LspLanguageId, Arc<LspClient>)> = registry
+            .iter()
+            .filter_map(|(lang, entry)| entry.client.clone().map(|c| (lang.clone(), c)))
+            .collect();
+        drop(registry);
+
+        for (lang, client) in started {
+            let folders = self.folders_for_root(new_root_uri);
+            let Some((last_folders, change_supported)) =
+                self.folder_state.lock().await.get(&lang).cloned()
+            else {
+                continue; // Not initialized yet — initialize will declare fresh.
+            };
+            if !change_supported {
+                continue;
+            }
+
+            let last: Vec<&(String, String)> = last_folders.iter().collect();
+            let added: Vec<(String, String)> = folders
+                .iter()
+                .filter(|f| !last.iter().any(|l| l.0 == f.0))
+                .cloned()
+                .collect();
+            let removed: Vec<String> = last
+                .iter()
+                .filter(|l| !folders.iter().any(|f| f.0 == l.0))
+                .map(|l| l.0.clone())
+                .collect();
+            if added.is_empty() && removed.is_empty() {
+                continue;
+            }
+
+            if let Err(e) = client
+                .notify_did_change_workspace_folders(&added, &removed)
+                .await
+            {
+                tracing::warn!(target: "nuomi::lsp", "didChangeWorkspaceFolders for {lang} failed: {e}");
+            }
+            // Record the new declared set (removed folders leave, added stay).
+            self.folder_state
+                .lock()
+                .await
+                .insert(lang.clone(), (folders, change_supported));
+            tracing::info!(target: "nuomi::lsp", "workspace folders changed for {lang}: +{} -{}", added.len(), removed.len());
+        }
     }
 
     /// Run the registry-declared SCIP indexer for a language in `root`, then
@@ -1622,6 +1748,78 @@ permissions = ["resolve-virtual-document"]
     }
 
     #[tokio::test]
+    async fn folders_for_root_degrades_without_db() {
+        let mgr = LspManager::new();
+        // Bare `new()` has no database — degrade to the root itself.
+        let folders = mgr.folders_for_root("file:///C:/proj");
+        assert_eq!(
+            folders,
+            vec![("file:///C:/proj".to_string(), "root".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn folders_for_root_collects_workspace_directories() {
+        let dir = std::env::temp_dir().join(format!(
+            "nuomi_folders_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("alpha")).unwrap();
+        std::fs::create_dir_all(dir.join("beta")).unwrap();
+        let db_path = dir.join("t.db");
+        let mgr = LspManager::with_db(db_path.clone());
+
+        // Register alpha + beta under one workspace via the v2 pipeline.
+        let _alpha = dir.join("alpha");
+
+        // Direct repo seed (bypasses the shell): insert workspace + dirs.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            crate::store::migrations::run(&conn).unwrap();
+            let ws_id = "ws-folders";
+            crate::store::repos::workspaces::insert(
+                &conn,
+                &crate::store::repos::workspaces::WorkspaceEntry {
+                    root_path: ws_id.to_string(),
+                    id: ws_id.to_string(),
+                    color_tag: "ink-blue".into(),
+                    created_at: 1,
+                    is_active: false,
+                    is_pinned: false,
+                    name: Some("folders".into()),
+                },
+            )
+            .unwrap();
+            crate::store::repos::work_directories::add(
+                &conn,
+                ws_id,
+                dir.join("alpha").to_str().unwrap(),
+                "alpha",
+            )
+            .unwrap();
+            crate::store::repos::work_directories::add(
+                &conn,
+                ws_id,
+                dir.join("beta").to_str().unwrap(),
+                "beta",
+            )
+            .unwrap();
+        }
+
+        // Root URI = alpha → folders must cover alpha + beta.
+        let alpha_uri = crate::lsp::uri::path_to_uri(&dir.join("alpha")).unwrap();
+        let folders = mgr.folders_for_root(&alpha_uri);
+        assert_eq!(folders.len(), 2, "{folders:?}");
+        assert!(folders.iter().any(|(uri, name)| uri.ends_with("/alpha")));
+        assert!(folders.iter().any(|(uri, name)| uri.ends_with("/beta")));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn resolve_virtual_content_answers_for_missing_files() {
         let mgr = manager_with_resolver();
         let resolved = mgr
@@ -1650,7 +1848,7 @@ permissions = ["resolve-virtual-document"]
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("real.py");
         std::fs::write(&file, "print('real')").unwrap();
-        let uri = super::super::uri::path_to_uri(&file).unwrap();
+        let uri = crate::lsp::uri::path_to_uri(&file).unwrap();
         let resolved = mgr
             .resolve_virtual_content(&LspLanguageId::new("python"), &uri)
             .await

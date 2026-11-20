@@ -1,6 +1,6 @@
 # ADR 0033: LSP 多根 workspace folders 支持
 
-- **状态**: Proposed
+- **状态**: Accepted
 - **日期**: 2026-11-19
 - **决策者**: user + core-engineer/bridge-engineer
 - **依赖**: ADR-0021（两级工作区模型）、ADR-0032（LSP 深度集成——单根形态）
