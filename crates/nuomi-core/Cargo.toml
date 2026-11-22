@@ -35,6 +35,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 notify.workspace = true
 globset.workspace = true
 flate2.workspace = true
+# tar.gz directory distributions (eclipse.jdt.ls github-release install).
+tar.workspace = true
 protobuf.workspace = true
 scip.workspace = true
 tree-sitter.workspace = true
