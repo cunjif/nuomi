@@ -1839,11 +1839,24 @@ async lspLogTail(n: number) : Promise<Result<string[], IpcError>> {
 /**
  * Install the registry default LSP server for a language (ADR-0032 R4-c).
  * npm/pypi/go-install land on PATH; github-release downloads into the
- * app-data `lsp/` dir and registers the binary as the user config.
+ * app-data `lsp/` dir and registers the binary as the user config. Progress
+ * and outcome broadcast on the global `lsp://install` event channel.
  */
 async lspInstall(language: string) : Promise<Result<LspInstallReportDto, IpcError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("lsp_install", { language }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Languages with an LSP install currently in flight (backend-side registry —
+ * survives page switches, used by Settings to resume progress display).
+ */
+async lspInstallStatus() : Promise<Result<string[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_install_status") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

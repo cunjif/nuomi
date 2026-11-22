@@ -906,6 +906,15 @@
       "indexNoWorkspace": "Open a workspace first",
       "indexHint": "Run the registry SCIP indexer, then serve offline-precise navigation while the server cold-starts",
       "installDone": "{{server}} {{version}} installed",
+      "installFailed": "Install failed: {{message}}",
+      "installDownloadProgress": "Downloading {{done}} / {{total}}",
+      "installStage": {
+        "resolve": "Resolving {{detail}}",
+        "packageManager": "Running package manager: {{detail}}",
+        "download": "Downloading {{detail}}",
+        "verify": "Verifying {{detail}}",
+        "extract": "Extracting to {{detail}}"
+      },
       "installHint": "Install the default server via its registry source (npm / pip / go / GitHub release)"
     },
     "navLabel": "Settings sections",

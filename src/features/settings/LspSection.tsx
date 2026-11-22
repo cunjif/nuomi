@@ -11,9 +11,15 @@ import { useState, useEffect, useCallback, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ipc } from "../../lib/ipc/client";
+import { lspFileUri } from "../../lib/editor-ext/builtin/lsp-uri";
 import { describeError } from "../../i18n";
 import { toast } from "../../lib/store/toastStore";
 import type { LspServerConfigDto, LspServerStatusDto } from "../../lib/ipc/client";
+import {
+  installProgressText,
+  LSP_INSTALL_EVENT,
+  type LspInstallEventMsg,
+} from "../../lib/lsp-install-progress";
 import { Spinner } from "../../components/ui/Spinner";
 
 const LANGUAGE_LABELS: Record<string, string> = {
@@ -174,7 +180,7 @@ export function LspSection(): ReactNode {
       }
       setIndexing(language);
       try {
-        const report = await ipc.lspIndex(language, `file:///${root.replaceAll("\\", "/")}`);
+        const report = await ipc.lspIndex(language, lspFileUri(root));
         toast.success(t("settings.lsp.indexDone", { documents: report.documents }));
       } catch (e) {
         toast.error(describeError(e));
@@ -186,23 +192,75 @@ export function LspSection(): ReactNode {
   );
 
   // Registry-driven install (ADR-0032 R4-c): npm/pypi/go-install land on
-  // PATH; github-release downloads into the app-data lsp/ dir.
-  const [installing, setInstalling] = useState<string | null>(null);
+  // PATH; github-release downloads into the app-data lsp/ dir. The install
+  // runs backend-side: progress/outcome toasts are owned by the app-level
+  // lsp://install listener, and this row additionally shows the inline
+  // progress line. In-flight installs survive page switches — re-entering
+  // Settings re-hydrates them from the backend registry (lspInstallStatus).
+  const [clickedInstall, setClickedInstall] = useState<string | null>(null);
+  const [installProgress, setInstallProgress] = useState<string | null>(null);
+  const inflightQuery = useQuery({
+    queryKey: ["lsp-install-inflight"],
+    queryFn: () => ipc.lspInstallStatus(),
+    // Poll only while an install is actually running (page-switch resume
+    // path); the done event drives the primary UI updates.
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      return data !== undefined && data.length > 0 ? 3000 : false;
+    },
+  });
+  const installing = clickedInstall ?? inflightQuery.data?.[0] ?? null;
+
+  // Inline progress line: listen to the same global install events (a no-op
+  // without a Tauri runtime — tests drive the in-flight query instead).
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+      return undefined;
+    }
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<LspInstallEventMsg>(LSP_INSTALL_EVENT, (e) => {
+          const msg = e.payload;
+          if (!msg) return;
+          if (msg.kind === "done") {
+            setInstallProgress(null);
+            setClickedInstall(null);
+            void loadStatuses();
+          } else {
+            setInstallProgress(installProgressText(msg, t));
+          }
+        }),
+      )
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [loadStatuses, t]);
+
   const installServer = useCallback(
     async (language: string): Promise<void> => {
-      setInstalling(language);
+      setClickedInstall(language);
+      setInstallProgress(null);
       try {
-        const report = await ipc.lspInstall(language);
-        toast.success(t("settings.lsp.installDone", { server: report.serverId, version: report.version }));
-        void loadConfigs();
-        void loadStatuses();
+        await ipc.lspInstall(language);
+        // Outcome arrives via the global lsp://install done event (toast +
+        // inline-state reset); the invoke result is intentionally not used.
       } catch (e) {
+        // Same-language re-click and other failures surface through the done
+        // event too; the local click state clears there. Fall back on error
+        // here only for environments without the event channel.
         toast.error(describeError(e));
-      } finally {
-        setInstalling(null);
+        setClickedInstall(null);
+        setInstallProgress(null);
       }
     },
-    [loadConfigs, loadStatuses, t],
+    [],
   );
 
   const redetect = useCallback(
@@ -317,6 +375,11 @@ export function LspSection(): ReactNode {
                   >
                     {installing === cfg.language ? t("settings.lsp.installing") : t("settings.lsp.install")}
                   </button>
+                  {installing === cfg.language && installProgress !== null && (
+                    <span className="text-xs text-ink-muted" aria-live="polite">
+                      {installProgress}
+                    </span>
+                  )}
                   <button
                     type="button"
                     onClick={() => void redetect(cfg.language)}

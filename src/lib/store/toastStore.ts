@@ -26,7 +26,10 @@ export interface ToastItem {
 
 interface ToastState {
   toasts: ToastItem[];
-  push: (kind: ToastKind, message: string, opts?: ToastPushOpts) => void;
+  /** Returns the toast id so callers can `update` it (progress toasts). */
+  push: (kind: ToastKind, message: string, opts?: ToastPushOpts) => number;
+  /** Replace the message of an in-flight toast (e.g. install progress). */
+  update: (id: number, message: string) => void;
   dismiss: (id: number) => void;
 }
 
@@ -51,14 +54,19 @@ export const useToastStore = create<ToastState>((set) => ({
     setTimeout(() => {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
     }, durationMs);
+    return id;
   },
+  update: (id, message) =>
+    set((s) => ({
+      toasts: s.toasts.map((t) => (t.id === id ? { ...t, message } : t)),
+    })),
   dismiss: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 }));
 
 export const toast = {
-  error: (message: string): void => useToastStore.getState().push("error", message),
-  success: (message: string): void => useToastStore.getState().push("success", message),
-  warn: (message: string): void => useToastStore.getState().push("warn", message),
-  info: (message: string, opts?: ToastPushOpts): void =>
+  error: (message: string): number => useToastStore.getState().push("error", message),
+  success: (message: string): number => useToastStore.getState().push("success", message),
+  warn: (message: string): number => useToastStore.getState().push("warn", message),
+  info: (message: string, opts?: ToastPushOpts): number =>
     useToastStore.getState().push("info", message, opts),
 };

@@ -2160,6 +2160,9 @@ export function testDoubleCommands(): CommandSet {
         args: ["--stdio"],
       });
     },
+    async lspInstallStatus() {
+      return ok([] as string[]);
+    },
     async lspReferencesStream(
       _language: string,
       _rootUri: string,

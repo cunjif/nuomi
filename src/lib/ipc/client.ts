@@ -64,6 +64,7 @@ import {
   type LspCodeActionReq,
   type LspWsSymbolReq,
   type LspRefStreamMessageDto,
+  type LspInstallReportDto,
   type LspCallHierarchyItemDto,
   type ConfigSourceDto,
 } from "./bindings.gen";
@@ -471,6 +472,7 @@ export const ipc = {
   lspRestart: (language: string, rootUri: string) => unwrap(current.lspRestart(language, rootUri)),
   lspLogTail: (n: number) => unwrap(current.lspLogTail(n)),
   lspInstall: (language: string) => unwrap(current.lspInstall(language)),
+  lspInstallStatus: () => unwrap(current.lspInstallStatus()),
   lspIndex: (language: string, rootUri: string) => unwrap(current.lspIndex(language, rootUri)),
   lspPluginsList: () => unwrap(current.lspPluginsList()),
   lspOpenVirtual: (language: string, rootUri: string, uri: string) =>
@@ -577,5 +579,6 @@ export type {
   LspServerConfigDto,
   LspServerStatusDto,
   LspContentChangeDto,
+  LspInstallReportDto,
   ConfigSourceDto,
 };

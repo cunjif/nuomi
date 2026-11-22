@@ -34,32 +34,29 @@ import { create } from "zustand";
 import type * as Monaco from "monaco-editor";
 import type { EditorExtContext } from "../types";
 import { ipc } from "../../../lib/ipc/client";
+import {
+  lspBlocked,
+  lspCachedStatus,
+  lspReady,
+  updateLspStatusCache,
+} from "../../../lib/lsp-status-cache";
 import type { JsonValue } from "../../ipc/bindings.gen";
 import { requestOpenSymbol, updateFileIndex } from "../indexer/workspace-index";
 import { useToastStore } from "../../../lib/store/toastStore";
 import { useUiStore } from "../../../lib/store/uiStore";
 import { toast } from "../../../lib/store/toastStore";
-import { describeError, i18n } from "../../../i18n";
-import { useClickOutside } from "../../../components/ui/useClickOutside";
+import { i18n } from "../../../i18n";import { useClickOutside } from "../../../components/ui/useClickOutside";
 import { extractSymbols } from "./outline-symbols";
+import { absoluteDocUri, lspFileUri } from "./lsp-uri";
 
 export const EXT_ID = "builtin.lsp-bridge";
 
 /** Monaco language ids with LSP wiring (also drives the Alt+F1 references
- * panel and the MonacoTab outline LSP preference, ADR-0032 R3). */
-export const LSP_LANGUAGES = [
-  "typescript",
-  "javascript",
-  "rust",
-  "python",
-  "java",
-  "go",
-  "c",
-  "cpp",
-  "html",
-  "css",
-  "json",
-];
+ * panel and the MonacoTab outline LSP preference, ADR-0032 R3). Definition
+ * lives at lib level so shell chrome can branch on it without importing this
+ * module (and its monaco dependency). */
+export { LSP_LANGUAGES } from "../../../lib/lsp-languages";
+import { LSP_LANGUAGES } from "../../../lib/lsp-languages";
 
 // Timeout tiers (ADR-0031): completion stays tight (typing latency), hover /
 // signature / formatting get a mid budget, cross-file navigation gets the
@@ -69,24 +66,10 @@ const REQUEST_TIMEOUT_MS = 2000;
 const NAVIGATION_TIMEOUT_MS = 3000;
 
 // --- status cache (fast-fail when the LS is known dead/disabled) ---------------
+// Implementation lives in lib/lsp-status-cache.ts (shared with the app-level
+// install-event listener); re-exported here for the editor-bridge consumers.
 
-const lspStatusCache = new Map<string, string>();
-
-/**
- * Feeds the provider fast-fail cache from the status poll (also imported by
- * tests to stage a known status without a live Tauri runtime).
- */
-export function updateLspStatusCache(entries: Record<string, string>): void {
-  for (const [language, status] of Object.entries(entries)) {
-    lspStatusCache.set(language, status);
-  }
-}
-
-/** True when the LS is known to be unusable — providers return undefined immediately. */
-export function lspBlocked(language: string): boolean {
-  const status = lspStatusCache.get(language);
-  return status === "failed" || status === "disabled";
-}
+export { lspBlocked, lspReady, updateLspStatusCache };
 
 interface LspRange {
   start: { line: number; character: number };
@@ -98,8 +81,17 @@ interface LspLocation {
   range: LspRange;
 }
 
-function toFileUri(root: string): string {
-  return `file:///${root.replaceAll("\\", "/")}`;
+/**
+ * Per-request LSP context: the absolute workspace root URI plus the absolute
+ * document URI. Model URIs are workspace-relative (`file:///src/foo.ts`), so
+ * they must be rebased onto the root before reaching the server.
+ */
+async function resolveDocContext(
+  model: Monaco.editor.ITextModel,
+): Promise<{ root: string; rootUri: string; docUri: string } | null> {
+  const root = await getWorkspaceRoot();
+  if (root === "") return null;
+  return { root, rootUri: lspFileUri(root), docUri: absoluteDocUri(root, model.uri.toString()) };
 }
 
 export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -181,12 +173,12 @@ function makeCompletionProvider(monaco: typeof Monaco, language: string): Monaco
   return {
     triggerCharacters: [".", ":", "<", ">", "(", "["],
     async provideCompletionItems(model, position, _ctx, token): Promise<Monaco.languages.CompletionList | undefined> {
-      const root = await getWorkspaceRoot();
-      if (root === "") return undefined;
+      const ctx = await resolveDocContext(model);
+      if (ctx === null) return undefined;
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspCompletion(language, toFileUri(root), model.uri.toString(), {
+        ipc.lspCompletion(language, ctx.rootUri, ctx.docUri, {
           id,
           seq: seqOfDoc(model.uri.toString()),
           line: position.lineNumber - 1,
@@ -237,12 +229,12 @@ function makeSignatureHelpProvider(language: string): Monaco.languages.Signature
     signatureHelpTriggerCharacters: ["(", ","],
     async provideSignatureHelp(model, position, token): Promise<Monaco.languages.SignatureHelpResult | undefined> {
       if (lspBlocked(language)) return undefined;
-      const root = await getWorkspaceRoot();
-      if (root === "") return undefined;
+      const ctx = await resolveDocContext(model);
+      if (ctx === null) return undefined;
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspSignatureHelp(language, toFileUri(root), model.uri.toString(), {
+        ipc.lspSignatureHelp(language, ctx.rootUri, ctx.docUri, {
           id,
           seq: seqOfDoc(model.uri.toString()),
           line: position.lineNumber - 1,
@@ -292,12 +284,12 @@ function makeHoverProvider(language: string): Monaco.languages.HoverProvider {
   return {
     async provideHover(model, position, token): Promise<Monaco.languages.Hover | undefined> {
       if (lspBlocked(language)) return undefined;
-      const root = await getWorkspaceRoot();
-      if (root === "") return undefined;
+      const ctx = await resolveDocContext(model);
+      if (ctx === null) return undefined;
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspHover(language, toFileUri(root), model.uri.toString(), {
+        ipc.lspHover(language, ctx.rootUri, ctx.docUri, {
           id,
           seq: seqOfDoc(model.uri.toString()),
           line: position.lineNumber - 1,
@@ -333,12 +325,12 @@ export function makeDefinitionProvider(monaco: typeof Monaco, language: string):
   return {
     async provideDefinition(model, position, token): Promise<Monaco.languages.Definition | undefined> {
       if (lspBlocked(language)) return undefined;
-      const root = await getWorkspaceRoot();
-      if (root === "") return undefined;
+      const ctx = await resolveDocContext(model);
+      if (ctx === null) return undefined;
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspDefinition(language, toFileUri(root), model.uri.toString(), {
+        ipc.lspDefinition(language, ctx.rootUri, ctx.docUri, {
           id,
           seq: seqOfDoc(model.uri.toString()),
           line: position.lineNumber - 1,
@@ -360,12 +352,12 @@ function makeReferenceProvider(monaco: typeof Monaco, language: string): Monaco.
   return {
     async provideReferences(model, position, _ctx, token): Promise<Monaco.languages.Location[] | undefined> {
       if (lspBlocked(language)) return undefined;
-      const root = await getWorkspaceRoot();
-      if (root === "") return undefined;
+      const ctx = await resolveDocContext(model);
+      if (ctx === null) return undefined;
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspReferences(language, toFileUri(root), model.uri.toString(), {
+        ipc.lspReferences(language, ctx.rootUri, ctx.docUri, {
           id,
           seq: seqOfDoc(model.uri.toString()),
           line: position.lineNumber - 1,
@@ -387,12 +379,12 @@ function makeFormattingProvider(monaco: typeof Monaco, language: string): Monaco
   return {
     async provideDocumentFormattingEdits(model, _opts, token): Promise<Monaco.languages.TextEdit[] | undefined> {
       if (lspBlocked(language)) return undefined;
-      const root = await getWorkspaceRoot();
-      if (root === "") return undefined;
+      const ctx = await resolveDocContext(model);
+      if (ctx === null) return undefined;
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspFormatting(language, toFileUri(root), model.uri.toString(), {
+        ipc.lspFormatting(language, ctx.rootUri, ctx.docUri, {
           id,
           seq: seqOfDoc(model.uri.toString()),
         }),
@@ -521,12 +513,12 @@ export function makeDocumentSymbolProvider(language: string): Monaco.languages.D
   return {
     async provideDocumentSymbols(model, token): Promise<Monaco.languages.DocumentSymbol[] | undefined> {
       if (lspBlocked(language)) return regexSymbolsToMonaco(model);
-      const root = await getWorkspaceRoot();
-      if (root === "") return regexSymbolsToMonaco(model);
+      const ctx = await resolveDocContext(model);
+      if (ctx === null) return regexSymbolsToMonaco(model);
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspDocumentSymbols(language, toFileUri(root), model.uri.toString(), {
+        ipc.lspDocumentSymbols(language, ctx.rootUri, ctx.docUri, {
           id,
           seq: seqOfDoc(model.uri.toString()),
         }),
@@ -678,6 +670,15 @@ const DID_CHANGE_DEBOUNCE_MS = 200;
 
 const docSeqByUri = new Map<string, number>();
 
+/** Absolute LSP doc URI → Monaco model URI. Diagnostics arrive keyed by the
+ * absolute URI we sent the server, while models are workspace-relative. */
+const docModelUriByAbs = new Map<string, string>();
+
+/** Test-only: clears the absolute→model diagnostic mapping. */
+export function resetDocModelRegistry(): void {
+  docModelUriByAbs.clear();
+}
+
 // VS-3 (ADR-0034 后续): LSP install offer — one toast per language per app
 // session when the server is not running and not user-disabled. The install
 // action reuses the registry installer (R4-c) and refreshes detect state.
@@ -756,7 +757,7 @@ export async function maybeOfferLspInstall(language: string): Promise<void> {
     // file). A cache miss means the poll has not covered this language —
     // treat it as "not started" (offer install) rather than doing a live
     // fetch here, which could hang on test doubles / flaky plumbing.
-    const status = lspStatusCache.get(language) ?? "not_started";
+    const status = lspCachedStatus(language) ?? "not_started";
     // Offer only when the server is not started or failed (with reason
     // suffix "failed: ..." — hence startsWith). ready/initializing/disabled
     // never nag.
@@ -782,23 +783,17 @@ export async function maybeOfferLspInstall(language: string): Promise<void> {
   }
 }
 
-/** Install action for the offer toast: registry install → redetect → refresh
- * the status cache so the lazy start picks the server up immediately. */
+/** Install action for the offer toast: fires the backend install and returns.
+ * Progress and the final outcome are owned by the app-level install-event
+ * listener (lib/lsp-install-events.ts) — a page switch or WebView reload
+ * during a long download no longer orphans the progress display, and the
+ * post-install redetect runs backend-side regardless of what the UI does. */
 async function installFromOffer(language: string): Promise<void> {
-  const { t } = i18n;
   try {
-    const report = await ipc.lspInstall(language);
-    await ipc.lspRedetect(language);
-    // Refresh the status cache so the next provider call starts the server.
-    const statuses = await ipc.lspGetStatuses();
-    const map: Record<string, string> = {};
-    for (const s of statuses) {
-      map[s.language] = s.status;
-    }
-    updateLspStatusCache(map);
-    toast.success(t("settings.lsp.installDone", { server: report.serverId, version: report.version }));
-  } catch (e) {
-    toast.error(t("settings.lsp.installFailed", { message: describeError(e) }));
+    await ipc.lspInstall(language);
+  } catch {
+    // Outcome toast arrives via the global lsp://install done event (also
+    // covers invoke-level failures); nothing to do here.
   }
 }
 
@@ -816,10 +811,19 @@ function bindFileSync(editor: Monaco.editor.IStandaloneCodeEditor): void {
   void getWorkspaceRoot().then((r) => {
     if (disposed || r === "") return;
     root = r;
-    const fileUri = toFileUri(root);
-    resetDocSeq(model.uri.toString());
+    const modelUri = model.uri.toString();
+    const docUri = absoluteDocUri(root, modelUri);
+    docModelUriByAbs.set(docUri, modelUri);
+    resetDocSeq(modelUri);
     void ipc
-      .lspDidOpen(language, fileUri, model.uri.toString(), language, seqOfDoc(model.uri.toString()), model.getValue())
+      .lspDidOpen(
+        language,
+        lspFileUri(root),
+        docUri,
+        language,
+        seqOfDoc(modelUri),
+        model.getValue(),
+      )
       .catch(() => {});
     // VS-3: opening a file of an LSP language is the natural trigger point
     // for the "install language server?" offer (VSCode parity).
@@ -836,11 +840,12 @@ function bindFileSync(editor: Monaco.editor.IStandaloneCodeEditor): void {
     debounceTimer = setTimeout(() => {
       debounceTimer = undefined;
       if (disposed || root === "" || pendingChanges.length === 0) return;
-      const docUri = model.uri.toString();
-      const seq = bumpDocSeq(docUri);
+      const modelUri = model.uri.toString();
+      const docUri = absoluteDocUri(root, modelUri);
+      const seq = bumpDocSeq(modelUri);
       const batch = pendingChanges;
       pendingChanges = [];
-      void ipc.lspDidChange(language, toFileUri(root), docUri, seq, batch).catch(() => {});
+      void ipc.lspDidChange(language, lspFileUri(root), docUri, seq, batch).catch(() => {});
     }, DID_CHANGE_DEBOUNCE_MS);
   });
 
@@ -848,8 +853,11 @@ function bindFileSync(editor: Monaco.editor.IStandaloneCodeEditor): void {
     disposed = true;
     if (debounceTimer !== undefined) clearTimeout(debounceTimer);
     if (root === "") return;
-    releaseDocSeq(model.uri.toString());
-    void ipc.lspDidClose(language, toFileUri(root), model.uri.toString()).catch(() => {});
+    const modelUri = model.uri.toString();
+    const docUri = absoluteDocUri(root, modelUri);
+    docModelUriByAbs.delete(docUri);
+    releaseDocSeq(modelUri);
+    void ipc.lspDidClose(language, lspFileUri(root), docUri).catch(() => {});
   });
 }
 
@@ -861,7 +869,9 @@ export function notifyDocSaved(language: string, docUri: string, text: string): 
   if (!LSP_LANGUAGES.includes(language)) return;
   void getWorkspaceRoot().then((root) => {
     if (root === "") return;
-    void ipc.lspDidSave(language, toFileUri(root), docUri, text).catch(() => {});
+    void ipc
+      .lspDidSave(language, lspFileUri(root), absoluteDocUri(root, docUri), text)
+      .catch(() => {});
   });
 }
 
@@ -869,6 +879,8 @@ export function notifyDocSaved(language: string, docUri: string, text: string): 
 
 interface RenameContext {
   modelUri: string;
+  /** Absolute document URI (what the server knows the document by). */
+  docUri: string;
   language: string;
   root: string;
   line: number;
@@ -888,8 +900,12 @@ export const useRenamePanelStore = create<RenamePanelState>((set) => ({
   oldName: "",
   ctx: null,
   close: () => set({ open: false, ctx: null }),
-  begin: ({ oldName, modelUri, language, root, line, character }) =>
-    set({ open: true, oldName, ctx: { modelUri, language, root, line, character } }),
+  begin: ({ oldName, modelUri, docUri, language, root, line, character }) =>
+    set({
+      open: true,
+      oldName,
+      ctx: { modelUri, docUri, language, root, line, character },
+    }),
 }));
 
 /** F2 entry: validate with prepareRename, then open the inline rename panel. */
@@ -905,10 +921,11 @@ export async function startRename(editor: Monaco.editor.IStandaloneCodeEditor): 
     return;
   }
   const prepareId = nextReqId();
+  const modelUri = model.uri.toString();
   const prepare = await withTimeout(
-    ipc.lspPrepareRename(language, toFileUri(root), model.uri.toString(), {
+    ipc.lspPrepareRename(language, lspFileUri(root), absoluteDocUri(root, modelUri), {
       id: prepareId,
-      seq: seqOfDoc(model.uri.toString()),
+      seq: seqOfDoc(modelUri),
       line: position.lineNumber - 1,
       character: position.column - 1,
     }),
@@ -936,7 +953,8 @@ export async function startRename(editor: Monaco.editor.IStandaloneCodeEditor): 
         });
   useRenamePanelStore.getState().begin({
     oldName,
-    modelUri: model.uri.toString(),
+    modelUri,
+    docUri: absoluteDocUri(root, modelUri),
     language,
     root,
     line: position.lineNumber - 1,
@@ -949,10 +967,10 @@ async function confirmRename(monaco: typeof Monaco, newName: string): Promise<vo
   const { ctx, close } = useRenamePanelStore.getState();
   if (ctx === null) return;
   close();
-  const { modelUri, language, root, line, character } = ctx;
+  const { modelUri, docUri, language, root, line, character } = ctx;
   const renameId = nextReqId();
   const result = await withTimeout(
-    ipc.lspRename(language, toFileUri(root), modelUri, {
+    ipc.lspRename(language, lspFileUri(root), docUri, {
       id: renameId,
       seq: seqOfDoc(modelUri),
       line,
@@ -1072,12 +1090,12 @@ export function makeTypeDefinitionProvider(monaco: typeof Monaco, language: stri
   return {
     async provideTypeDefinition(model, position, token): Promise<Monaco.languages.Definition | undefined> {
       if (lspBlocked(language)) return undefined;
-      const root = await getWorkspaceRoot();
-      if (root === "") return undefined;
+      const ctx = await resolveDocContext(model);
+      if (ctx === null) return undefined;
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspTypeDefinition(language, toFileUri(root), model.uri.toString(), {
+        ipc.lspTypeDefinition(language, ctx.rootUri, ctx.docUri, {
           id,
           seq: seqOfDoc(model.uri.toString()),
           line: position.lineNumber - 1,
@@ -1103,12 +1121,12 @@ export function makeImplementationProvider(monaco: typeof Monaco, language: stri
   return {
     async provideImplementation(model, position, token): Promise<Monaco.languages.Definition | undefined> {
       if (lspBlocked(language)) return undefined;
-      const root = await getWorkspaceRoot();
-      if (root === "") return undefined;
+      const ctx = await resolveDocContext(model);
+      if (ctx === null) return undefined;
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspImplementation(language, toFileUri(root), model.uri.toString(), {
+        ipc.lspImplementation(language, ctx.rootUri, ctx.docUri, {
           id,
           seq: seqOfDoc(model.uri.toString()),
           line: position.lineNumber - 1,
@@ -1198,14 +1216,14 @@ export function makeCodeActionProvider(monaco: typeof Monaco, language: string):
   return {
     async provideCodeActions(model, range, _ctx, token): Promise<Monaco.languages.CodeActionList | undefined> {
       if (lspBlocked(language)) return undefined;
-      const root = await getWorkspaceRoot();
-      if (root === "") return undefined;
+      const ctx = await resolveDocContext(model);
+      if (ctx === null) return undefined;
       const markers = monaco.editor.getModelMarkers({ resource: model.uri });
       const diagnostics = markersToLspDiagnostics(markers);
       const id = nextReqId();
       token.onCancellationRequested(() => cancelRequest(id));
       const result = await withTimeout(
-        ipc.lspCodeAction(language, toFileUri(root), model.uri.toString(), {
+        ipc.lspCodeAction(language, ctx.rootUri, ctx.docUri, {
           id,
           seq: seqOfDoc(model.uri.toString()),
           line: range.startLineNumber - 1,
@@ -1282,8 +1300,11 @@ function LspDiagnosticsListener(): ReactNode {
           const uri = payload.params?.uri;
           const diagnostics = payload.params?.diagnostics;
           if (uri === undefined || !Array.isArray(diagnostics)) return;
+          // The server keys diagnostics by the absolute URI we sent it; map
+          // back onto the workspace-relative model.
+          const modelUri = docModelUriByAbs.get(uri) ?? uri;
           void import("monaco-editor").then((monaco) => {
-            const model = monaco.editor.getModel(monaco.Uri.parse(uri));
+            const model = monaco.editor.getModel(monaco.Uri.parse(modelUri));
             if (model === null) return;
             const markers: Monaco.editor.IMarkerData[] = [];
             for (const diag of diagnostics) {
@@ -1305,119 +1326,6 @@ function LspDiagnosticsListener(): ReactNode {
     };
   }, []);
   return null;
-}
-
-const STATUS_POLL_MS = 2000;
-
-function classifyEditorStatus(status: string): "not_started" | "initializing" | "ready" | "failed" | "disabled" {
-  if (status.startsWith("failed")) return "failed";
-  if (status === "ready") return "ready";
-  if (status === "initializing") return "initializing";
-  if (status === "disabled") return "disabled";
-  return "not_started";
-}
-
-const STATUS_DOT_BG: Record<string, string> = {
-  not_started: "bg-ink-muted/50",
-  initializing: "bg-yellow-500",
-  ready: "bg-green-500",
-  failed: "bg-red-500",
-  disabled: "bg-ink-muted/20",
-};
-
-function LspStatusIndicator(): ReactNode {
-  const [statusMap, setStatusMap] = useState<Record<string, string>>({});
-  const [activeLang, setActiveLang] = useState<string | null>(null);
-  const [progressPct, setProgressPct] = useState<number | null>(null);
-
-  // Work-done progress (ADR-0032 R3): $/progress notifications flow through
-  // the shell's `lsp://` event channel — show the latest percentage while a
-  // server reports an indexing/analysis token, clear it on `end`.
-  useEffect(() => {
-    if (!hasTauriRuntime()) return undefined;
-    let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    void import("@tauri-apps/api/event")
-      .then(({ listen }) =>
-        listen<{
-          language: string;
-          method: string;
-          params: { token?: string; value?: { kind?: string; percentage?: number } };
-        }>("lsp://$/progress", (e) => {
-          const value = e.payload.params?.value;
-          if (value === undefined || value === null) return;
-          if (value.kind === "end") {
-            setProgressPct(null);
-          } else if (typeof value.percentage === "number") {
-            setProgressPct(Math.max(0, Math.min(100, Math.round(value.percentage))));
-          }
-        }),
-      )
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      });
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!hasTauriRuntime()) return undefined;
-    let cancelled = false;
-
-    const pollStatuses = async (): Promise<void> => {
-      try {
-        const statuses = await ipc.lspGetStatuses();
-        if (cancelled) return;
-        const map: Record<string, string> = {};
-        for (const s of statuses) {
-          map[s.language] = s.status;
-        }
-        setStatusMap(map);
-        updateLspStatusCache(map);
-      } catch {
-        // best-effort
-      }
-    };
-
-    const pollActiveLang = (): void => {
-      void import("monaco-editor").then((monaco) => {
-        if (cancelled) return;
-        const editors = monaco.editor.getEditors();
-        const focused = editors.find((e) => e.hasTextFocus()) ?? editors[0];
-        const model = focused?.getModel();
-        const lang = model?.getLanguageId() ?? null;
-        setActiveLang(lang);
-      });
-    };
-
-    void pollStatuses();
-    pollActiveLang();
-    const statusTimer = setInterval(() => void pollStatuses(), STATUS_POLL_MS);
-    const langTimer = setInterval(pollActiveLang, 1000);
-    return () => {
-      cancelled = true;
-      clearInterval(statusTimer);
-      clearInterval(langTimer);
-    };
-  }, []);
-
-  if (activeLang === null || !LSP_LANGUAGES.includes(activeLang)) return null;
-  const raw = statusMap[activeLang] ?? "not_started";
-  const kind = classifyEditorStatus(raw);
-  const label = kind === "ready" ? "LSP" : kind === "initializing" ? "LSP…" : kind === "failed" ? "LSP!" : "LSP";
-  return (
-    <div
-      className="pointer-events-none absolute bottom-1 right-2 z-10 flex items-center gap-1 rounded bg-surface-overlay/80 px-1.5 py-0.5 text-[10px] text-ink-muted"
-      title={`LSP: ${raw}`}
-    >
-      <span className={`inline-block h-1.5 w-1.5 rounded-full ${STATUS_DOT_BG[kind]}`} />
-      {label}
-      {progressPct !== null && <span className="font-mono">…{progressPct}%</span>}
-    </div>
-  );
 }
 
 export const lspBridgeExtension = {
@@ -1480,7 +1388,8 @@ export const lspBridgeExtension = {
       }
     });
     ctx.registerOverlay({ id: `${EXT_ID}.diagnostics`, Component: LspDiagnosticsListener });
-    ctx.registerOverlay({ id: `${EXT_ID}.status`, Component: LspStatusIndicator });
+    // The status badge moved into the editor status bar (MonacoTab bottom
+    // strip, via lib/lsp-status-badge.ts) — no overlay here anymore.
     ctx.registerOverlay({ id: `${EXT_ID}.rename`, Component: LspRenamePanel });
     ctx.reportCapability("lsp.completion");
     ctx.reportCapability("lsp.signatureHelp");

@@ -906,6 +906,15 @@
       "indexNoWorkspace": "请先打开工作区",
       "indexHint": "运行注册表声明的 SCIP 索引器，服务器冷启动期间提供离线精确导航",
       "installDone": "{{server}} {{version}} 安装完成",
+      "installFailed": "安装失败：{{message}}",
+      "installDownloadProgress": "下载中 {{done}} / {{total}}",
+      "installStage": {
+        "resolve": "解析 {{detail}}",
+        "packageManager": "运行包管理器：{{detail}}",
+        "download": "下载 {{detail}}",
+        "verify": "校验 {{detail}}",
+        "extract": "解压到 {{detail}}"
+      },
       "installHint": "按注册表声明的来源安装默认服务器（npm / pip / go / GitHub release）"
     },
     "navLabel": "设置分类",

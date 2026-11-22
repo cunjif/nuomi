@@ -147,7 +147,9 @@ export function Composer({
         const base64 = result.split(",")[1] ?? "";
         attachMut.mutate({ name: file.name, mime, dataBase64: base64 });
       };
-      reader.onerror = (): void => toast.error(t("composer.attachmentFailed"));
+      reader.onerror = (): void => {
+        toast.error(t("composer.attachmentFailed"));
+      };
       reader.readAsDataURL(file);
     }
   };
