@@ -271,6 +271,7 @@ impl From<nuomi_core::lsp::LspError> for IpcError {
             E::ServerError { .. } => "lsp.server_error",
             E::NotAvailable(_) => "lsp.not_available",
             E::InitializeFailed(_) => "lsp.initialize_failed",
+            E::InstallInProgress(_) => "lsp.install_in_progress",
         };
         Self::new(code, e.to_string())
     }

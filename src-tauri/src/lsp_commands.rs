@@ -489,21 +489,128 @@ impl From<nuomi_core::lsp::installer::InstallReport> for LspInstallReportDto {
     }
 }
 
+/// Install lifecycle event broadcast on the global `lsp://install` channel
+/// (progress stages, throttled download bytes, and the final outcome). The
+/// frontend listens app-wide, so installs stay visible across tab/page
+/// switches and WebView reloads — unlike the one-shot invoke promise this
+/// event channel survives both.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LspInstallEventDto {
+    #[serde(rename_all = "camelCase")]
+    Stage {
+        language: String,
+        stage: String,
+        detail: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Download {
+        language: String,
+        bytes_done: i64,
+        bytes_total: Option<i64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Done {
+        language: String,
+        success: bool,
+        server_id: Option<String>,
+        version: Option<String>,
+        message: Option<String>,
+    },
+}
+
+impl LspInstallEventDto {
+    fn stage(language: &str, p: &nuomi_core::lsp::installer::InstallProgress) -> Self {
+        if let nuomi_core::lsp::installer::InstallProgress::Stage { stage, detail } = p {
+            return Self::Stage {
+                language: language.to_string(),
+                stage: stage.clone(),
+                detail: detail.clone(),
+            };
+        }
+        unreachable!("stage() called with a download progress value")
+    }
+
+    fn download(language: &str, p: &nuomi_core::lsp::installer::InstallProgress) -> Self {
+        if let nuomi_core::lsp::installer::InstallProgress::Download {
+            bytes_done,
+            bytes_total,
+        } = p
+        {
+            return Self::Download {
+                language: language.to_string(),
+                bytes_done: *bytes_done as i64,
+                bytes_total: bytes_total.map(|t| t as i64),
+            };
+        }
+        unreachable!("download() called with a stage progress value")
+    }
+}
+
 /// Install the registry default server for a language. `dest_root` is the
 /// app-data `lsp/` directory (computed by the shell). github-release installs
-/// register the extracted binary as the user config.
+/// register the extracted binary as the user config, and the backend runs a
+/// fresh detection pass afterwards. Progress and outcome stream as global
+/// `lsp://install` events; the invoke result stays the final report.
 pub async fn impl_lsp_install(
     state: &AppState,
+    app: &tauri::AppHandle,
     language: String,
     dest_root: String,
 ) -> Result<LspInstallReportDto, IpcError> {
-    let lang = LspLanguageId::new(language);
-    let report = state
+    use tauri::Emitter;
+    let lang = LspLanguageId::new(language.clone());
+    let emit_progress = |p: &nuomi_core::lsp::installer::InstallProgress| {
+        let event = match p {
+            nuomi_core::lsp::installer::InstallProgress::Stage { .. } => {
+                LspInstallEventDto::stage(&language, p)
+            }
+            nuomi_core::lsp::installer::InstallProgress::Download { .. } => {
+                LspInstallEventDto::download(&language, p)
+            }
+        };
+        if let Err(e) = app.emit("lsp://install", &event) {
+            tracing::warn!(error = %e, "lsp install progress emit failed");
+        }
+    };
+    let result = state
         .lsp_manager
-        .install_server(&lang, std::path::Path::new(&dest_root))
-        .await
-        .map_err(IpcError::from)?;
+        .install_server(&lang, std::path::Path::new(&dest_root), &emit_progress)
+        .await;
+    match &result {
+        Ok(report) => {
+            let _ = app.emit(
+                "lsp://install",
+                &LspInstallEventDto::Done {
+                    language: language.clone(),
+                    success: true,
+                    server_id: Some(report.server_id.clone()),
+                    version: Some(report.version.clone()),
+                    message: None,
+                },
+            );
+        }
+        Err(e) => {
+            let _ = app.emit(
+                "lsp://install",
+                &LspInstallEventDto::Done {
+                    language: language.clone(),
+                    success: false,
+                    server_id: None,
+                    version: None,
+                    message: Some(e.to_string()),
+                },
+            );
+        }
+    }
+    let report = result.map_err(IpcError::from)?;
     Ok(report.into())
+}
+
+/// Languages with an install currently in flight (Settings page resume
+/// display — installs run backend-side and outlive any mounted view).
+pub async fn impl_lsp_install_status(state: &AppState) -> Vec<String> {
+    state.lsp_manager.install_in_flight().await
 }
 
 /// SCIP index report (ADR-0032 R4-4).

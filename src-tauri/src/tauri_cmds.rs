@@ -2138,7 +2138,8 @@ pub async fn lsp_restart(
 
 /// Install the registry default LSP server for a language (ADR-0032 R4-c).
 /// npm/pypi/go-install land on PATH; github-release downloads into the
-/// app-data `lsp/` dir and registers the binary as the user config.
+/// app-data `lsp/` dir and registers the binary as the user config. Progress
+/// and outcome broadcast on the global `lsp://install` event channel.
 #[tauri::command]
 #[specta::specta]
 pub async fn lsp_install(
@@ -2151,7 +2152,23 @@ pub async fn lsp_install(
         .app_data_dir()
         .unwrap_or_else(|_| std::path::PathBuf::from("."))
         .join("lsp");
-    lsp_commands::impl_lsp_install(&state, language, dest_root.to_string_lossy().into_owned()).await
+    lsp_commands::impl_lsp_install(
+        &state,
+        &app,
+        language,
+        dest_root.to_string_lossy().into_owned(),
+    )
+    .await
+}
+
+/// Languages with an LSP install currently in flight (backend-side registry —
+/// survives page switches, used by Settings to resume progress display).
+#[tauri::command]
+#[specta::specta]
+pub async fn lsp_install_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<String>, IpcError> {
+    Ok(lsp_commands::impl_lsp_install_status(&state).await)
 }
 
 /// Tail of the LSP log ring buffer (stderr lines, oldest last).
