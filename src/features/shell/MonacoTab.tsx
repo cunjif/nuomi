@@ -18,6 +18,8 @@ import type { DocumentSymbol, EditorWysiwygApi } from "../../lib/editor-ext";
 import { WysiwygMarkdownEditor } from "../../lib/editor-ext/builtin/wysiwyg-markdown";
 import { extractSymbols, lspDocSymbolsToOutline } from "../../lib/editor-ext/builtin/outline-symbols";
 import { LSP_LANGUAGES, lspBlocked, nextReqId, seqOfDoc, notifyDocSaved } from "../../lib/editor-ext/builtin/lsp-bridge";
+import { LSP_STATUS_DOT_BG, useLspStatusBadge } from "../../lib/lsp-status-badge";
+import { absoluteDocUri, lspFileUri } from "../../lib/editor-ext/builtin/lsp-uri";
 import { ipc } from "../../lib/ipc/client";
 import { monoFontStack } from "../../lib/theme/monoFont";
 import { useTheme } from "../../lib/store/useTheme";
@@ -124,8 +126,8 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
     queryFn: () =>
       ipc.lspOpenVirtual(
         virtualLanguage,
-        `file:///${virtualRoot}`,
-        `file:///${virtualRoot}/${effectivePath.replaceAll("\\", "/")}`,
+        lspFileUri(virtualRoot),
+        lspFileUri(`${virtualRoot}/${effectivePath.replaceAll("\\", "/")}`),
       ),
     enabled: fileQuery.isError && productId === null && LSP_LANGUAGES.includes(virtualLanguage),
     staleTime: Infinity,
@@ -180,6 +182,9 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
   const [mdSourceMode, setMdSourceMode] = useState(false);
   const wysiwygActive = wysiwyg !== null && !mdSourceMode;
   const language = languageForPath(path);
+  // LSP status element for the bottom status row (per-tab: this file's
+  // language server status + $/progress percentage).
+  const lspBadge = useLspStatusBadge(language);
   // Plugin symbol providers fill their cache asynchronously (ADR 0010); the
   // version bump on cache fill re-runs this memo so the outline populates.
   const extVersion = useEditorExtVersion();
@@ -214,7 +219,7 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
       const root = ws.root ?? "";
       if (root === "") return null;
       const docUri = model.uri.toString();
-      const nav = await ipc.lspDocumentSymbols(language, `file:///${root.replaceAll("\\", "/")}`, docUri, {
+      const nav = await ipc.lspDocumentSymbols(language, lspFileUri(root), absoluteDocUri(root, docUri), {
         id: nextReqId(),
         seq: seqOfDoc(docUri),
       });
@@ -573,6 +578,19 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
             <span>
               {t("editor.languageLabel")}: <span className="font-mono">{language}</span>
             </span>
+            {LSP_LANGUAGES.includes(language) && (
+              <span
+                className="flex items-center gap-1"
+                title={`LSP: ${lspBadge.raw}`}
+                data-testid="status-lsp"
+              >
+                <span className={`inline-block h-1.5 w-1.5 rounded-full ${LSP_STATUS_DOT_BG[lspBadge.kind]}`} />
+                {lspBadge.kind === "initializing" ? "LSP…" : lspBadge.kind === "failed" ? "LSP!" : "LSP"}
+                {lspBadge.progressPct !== null && (
+                  <span className="font-mono">…{lspBadge.progressPct}%</span>
+                )}
+              </span>
+            )}
           </span>
         </div>
       )}

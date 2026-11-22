@@ -143,3 +143,32 @@ describe("MonacoTab — edit + Ctrl+S save flow (AC10)", () => {
     expect(source).toContain('gotoLocation: { multipleDefinitions: "peek", multipleReferences: "peek" }');
   });
 });
+
+describe("MonacoTab — bottom status row LSP element", () => {
+  it("renders the LSP status element for an LSP-wired language", async () => {
+    tdSeedFiles({ "main.ts": "const x = 1;\n" });
+    const base = testDoubleCommands();
+    injectIpcCommands(base);
+
+    renderTab("main.ts");
+
+    // No Tauri runtime in jsdom → the badge settles on not_started, but the
+    // element must be present in the status row (dot + label side by side).
+    const badge = await screen.findByTestId("status-lsp");
+    expect(badge).toHaveTextContent("LSP");
+    expect(badge.querySelector("span.rounded-full")).not.toBeNull();
+  });
+
+  it("omits the LSP element for a non-LSP language", async () => {
+    tdSeedFiles({ "notes.txt": "plain" });
+    const base = testDoubleCommands();
+    injectIpcCommands(base);
+
+    renderTab("notes.txt");
+
+    await screen.findByLabelText("editor");
+    expect(screen.queryByTestId("status-lsp")).toBeNull();
+    // The language is still shown in the same row.
+    expect(screen.getByText(/语言/)).toHaveTextContent("plaintext");
+  });
+});
