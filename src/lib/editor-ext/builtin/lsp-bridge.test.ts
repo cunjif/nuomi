@@ -10,6 +10,7 @@ import {
   ensureLspEditorOpener,
   lspCodeActionsToMonaco,
   lspDocumentSymbolsToMonaco,
+  lspReady,
   lspUriToRelativePath,
   makeCodeActionProvider,
   makeDefinitionProvider,
@@ -579,5 +580,14 @@ describe("lsp-bridge install offer (VS-3, VSCode parity)", () => {
     updateLspStatusCache({ plaintext: "not_started" });
     await maybeOfferLspInstall("plaintext");
     expect(toastItems().length).toBe(0);
+  });
+});
+
+describe("lspReady", () => {
+  it("is true only for the ready status (builtin providers stand down)", () => {
+    updateLspStatusCache({ typescript: "ready" });
+    expect(lspReady("typescript")).toBe(true);
+    updateLspStatusCache({ typescript: "initializing" });
+    expect(lspReady("typescript")).toBe(false);
   });
 });
