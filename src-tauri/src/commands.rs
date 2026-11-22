@@ -8703,13 +8703,14 @@ pub async fn impl_reclaim_orphan_sessions(
 // ---------- workspace switch (legacy compat) ----------
 
 pub async fn impl_get_workspace(state: &AppState) -> Result<WorkspaceInfo, IpcError> {
-    // Compose from the new registry: root from the active workspace (or the
-    // in-memory fallback), configured = registry non-empty OR env pinned.
+    // Compose from the new registry: `root` is the focused work directory's
+    // absolute path (the in-memory root maintained by `sync_root_to_view` at
+    // boot / switch / add / focus — see ADR-0021). It must NOT come from the
+    // registry `root_path` column: v2 workspaces store a uuid placeholder
+    // there, which would hand LSP/terminal/drag-drop a non-path root.
+    // `configured` = registry non-empty OR env pinned.
     let active = impl_get_active_workspace(state).await?;
-    let root = active
-        .as_ref()
-        .map(|ws| ws.root_path.clone())
-        .unwrap_or_else(|| state.current_workspace().to_string_lossy().to_string());
+    let root = state.current_workspace().to_string_lossy().to_string();
     let configured =
         active.is_some() || state.workspace_env_configured || workspace_persisted(state)?;
     Ok(WorkspaceInfo { root, configured })

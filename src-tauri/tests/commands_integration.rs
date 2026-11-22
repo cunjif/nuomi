@@ -804,12 +804,28 @@ async fn workspace_v2_focus_directory() {
     assert!(entries.iter().any(|e| e.name == "b.txt"));
     assert!(!entries.iter().any(|e| e.name == "a.txt"));
 
+    // get_workspace must hand out the focused directory's absolute path, not
+    // the registry `root_path` uuid placeholder (ADR-0021) — LSP roots,
+    // terminal cwd and drag-drop all consume this value.
+    let info = commands::impl_get_workspace(&state).await.unwrap();
+    assert!(
+        info.root.ends_with("beta"),
+        "get_workspace root should track the focused directory, got {}",
+        info.root
+    );
+
     // Focus back to alpha: root + FileTree re-point, DTO marks alpha.
     let focused = commands::impl_workspace_focus_directory(&state, ws.id.clone(), alpha_id)
         .await
         .unwrap();
     assert!(focused.directories.as_ref().unwrap()[0].is_active);
     assert!(state.current_workspace().ends_with("alpha"));
+    let info = commands::impl_get_workspace(&state).await.unwrap();
+    assert!(
+        info.root.ends_with("alpha"),
+        "get_workspace root should follow focus back to alpha, got {}",
+        info.root
+    );
     let entries = commands::impl_list_dir(&state, "".to_string(), Some(ws.id.clone()))
         .await
         .unwrap();
