@@ -8,6 +8,7 @@ import {
   setEditorExtensionEnabled,
 } from "../index";
 import { hoverDocsExtension } from "./hover-docs";
+import { updateLspStatusCache } from "./lsp-bridge";
 
 // Register builtin extensions so outline-symbols feeds the hover provider.
 activateBuiltinEditorExtensions();
@@ -97,5 +98,17 @@ describe("EnhancedHoverProvider — toggle fallback", () => {
     expect(result).not.toBeNull();
     const joined = (result?.contents ?? []).map((c) => c.value).join("\n");
     expect(joined).toContain("function add");
+  });
+});
+
+describe("EnhancedHoverProvider — LSP ownership", () => {
+  it("stands down once the language server is ready (Monaco merges providers)", () => {
+    updateLspStatusCache({ rust: "ready" });
+    const model = makeModel("fn add(a: i32) -> i32 { a }", "rust", {
+      word: "add",
+      column: 4,
+    });
+    const provider = captureProvider();
+    expect(provider.provideHover(model, pos, cancelToken)).toBeNull();
   });
 });

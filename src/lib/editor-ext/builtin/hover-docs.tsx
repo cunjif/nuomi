@@ -18,6 +18,7 @@ import { i18n } from "../../../i18n";
 import { useUiStore } from "../../../lib/store/uiStore";
 import { extractDocComment, getWorkspaceIndex } from "../indexer/workspace-index";
 import { composeHoverContent, parseParameters, parseReturnValue } from "./hover-parse";
+import { lspReady } from "./lsp-bridge";
 
 export const EXT_ID = "builtin.hover-docs";
 
@@ -32,6 +33,11 @@ const hoverProvider: Monaco.languages.HoverProvider = {
     const word = model.getWordAtPosition(position);
     if (word === null) return null;
     const language = model.getLanguageId();
+    // Monaco merges every hover provider's result, so while the language
+    // server is ready this regex/index hover would duplicate (or misplace)
+    // the server's answer. Stand down; the offline baseline resumes when the
+    // server is not ready.
+    if (lspReady(language)) return null;
     const content = model.getValue();
     const lines = content.split(/\r?\n/);
     // In-file symbols come from the outline registry; the workspace index

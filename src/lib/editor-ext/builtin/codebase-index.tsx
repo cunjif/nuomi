@@ -32,7 +32,8 @@ import {
   requestOpenSymbol,
   type ReferenceHit,
 } from "../indexer/workspace-index";
-import { LSP_LANGUAGES, lspBlocked, nextReqId, seqOfDoc } from "./lsp-bridge";
+import { LSP_LANGUAGES, lspBlocked, lspReady, nextReqId, seqOfDoc } from "./lsp-bridge";
+import { absoluteDocUri, lspFileUri } from "./lsp-uri";
 import type { LspCallHierarchyItemDto } from "../../../lib/ipc/client";
 import { groupByPath } from "./outline-symbols";
 
@@ -81,6 +82,9 @@ async function fileLocation(path: string, range: { startLineNumber: number; endC
 
 const definitionProvider: Monaco.languages.DefinitionProvider = {
   async provideDefinition(model, position) {
+    // The server's definition wins when it is ready — Monaco collects every
+    // provider's locations, so index hits would pollute the peek list.
+    if (lspReady(model.getLanguageId())) return null;
     const word = wordAt(model, position);
     if (word === null) return null;
     let hits = getWorkspaceIndex().data?.definitions.get(word) ?? [];
@@ -115,6 +119,7 @@ const definitionProvider: Monaco.languages.DefinitionProvider = {
 
 const referenceProvider: Monaco.languages.ReferenceProvider = {
   async provideReferences(model, position) {
+    if (lspReady(model.getLanguageId())) return null;
     const word = wordAt(model, position);
     if (word === null) return null;
     const hits = getWorkspaceIndex().data?.references.get(word);
@@ -420,9 +425,9 @@ async function expandHierarchyEntry(
     const ws = await ipc.getWorkspace();
     const root = ws.root ?? "";
     if (root === "") return;
-    const rootUri = `file:///${root.replaceAll("\\", "/")}`;
+    const rootUri = lspFileUri(root);
     const model = editor?.getModel() ?? null;
-    const docUri = model?.uri.toString() ?? rootUri;
+    const docUri = model !== null ? absoluteDocUri(root, model.uri.toString()) : rootUri;
     const req = { id: nextReqId(), seq: seqOfDoc(docUri), line: 0, character: 0 };
     const item = JSON.parse(hit.itemJson) as LspCallHierarchyItemDto;
     const raw: Array<{ item: LspCallHierarchyItemDto }> =
@@ -465,6 +470,16 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
     return word === null ? null : word.word;
   };
   const jumpToDefinition = (): void => {
+    const model = editor.getModel();
+    const language = model?.getLanguageId() ?? "";
+    // ADR-0032 follow-up: F12 and Ctrl+Click must use the same source. Once
+    // the server is ready the index providers stood down, so delegating to
+    // Monaco's built-in action resolves through the LSP definition path
+    // (including cross-file jumps through the editor opener).
+    if (model !== null && LSP_LANGUAGES.includes(language) && lspReady(language)) {
+      void editor.getAction("editor.action.goToDefinition")?.run();
+      return;
+    }
     const word = currentWord();
     if (word === null) return;
     const defs = getWorkspaceIndex().data?.definitions.get(word) ?? [];
@@ -505,7 +520,7 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
         const ws = await ipc.getWorkspace();
         const root = ws.root ?? "";
         if (root !== "") {
-          const rootUri = `file:///${root.replaceAll("\\", "/")}`;
+          const rootUri = lspFileUri(root);
           const [{ Channel }, { Uri }] = await Promise.all([
             import("@tauri-apps/api/core"),
             import("monaco-editor"),
@@ -543,7 +558,7 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
           await ipc.lspReferencesStream(
             language,
             rootUri,
-            model.uri.toString(),
+            absoluteDocUri(root, model.uri.toString()),
             {
               id: nextReqId(),
               seq: seqOfDoc(model.uri.toString()),
@@ -611,8 +626,8 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
         useNavPanelStore.getState().show(word, [], { kind: direction, source: null });
         return;
       }
-      const rootUri = `file:///${root.replaceAll("\\", "/")}`;
-      const docUri = model.uri.toString();
+      const rootUri = lspFileUri(root);
+      const docUri = absoluteDocUri(root, model.uri.toString());
       const req = {
         id: nextReqId(),
         seq: seqOfDoc(docUri),

@@ -18,6 +18,7 @@ import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import { listWorkspaceFiles, requestOpenSymbol, triggerActiveEditorFind } from "../../lib/editor-ext/indexer/workspace-index";
 import { lspUriToRelativePath, nextReqId } from "../../lib/editor-ext/builtin/lsp-bridge";
+import { lspFileUri } from "../../lib/editor-ext/builtin/lsp-uri";
 
 /** Fire-and-forget LSP request cancellation (ADR-0032 R1). */
 function cancelRequest(id: number): void {
@@ -257,7 +258,7 @@ export function QuickOpen(): ReactNode {
       if (root === "") return [];
       const id = nextReqId();
       signal.addEventListener("abort", () => cancelRequest(id), { once: true });
-      const result = await ipc.lspWorkspaceSymbols(symbolLang, `file:///${root.replaceAll("\\", "/")}`, {
+      const result = await ipc.lspWorkspaceSymbols(symbolLang, lspFileUri(root), {
         id,
         query: debouncedQuery,
       });
