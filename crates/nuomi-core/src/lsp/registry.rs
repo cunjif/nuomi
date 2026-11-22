@@ -29,6 +29,11 @@ pub struct RegistryInstall {
     /// when the install is version-pinned; latest-tag installs skip it).
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Asset name glob for releases whose assets don't embed the rust host
+    /// triple (e.g. eclipse.jdt.ls ships `jdt-language-server-*.tar.gz`).
+    /// When absent, the installer falls back to host-triple matching.
+    #[serde(default)]
+    pub asset_glob: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -220,7 +225,16 @@ mod tests {
         assert_eq!(cpp.command, "clangd");
         let jdtls = r.server("jdtls").unwrap();
         assert_eq!(jdtls.requires_runtime.as_deref(), Some("jdk"));
-        assert!(jdtls.install.is_none(), "jdtls has no scripted install yet");
+        let install = jdtls
+            .install
+            .as_ref()
+            .expect("jdtls github-release install");
+        assert_eq!(install.source, "github-release");
+        assert_eq!(
+            install.repo.as_deref(),
+            Some("redhat-developer/vscode-java")
+        );
+        assert_eq!(install.asset_glob.as_deref(), Some("java-*.vsix"));
     }
 
     #[test]

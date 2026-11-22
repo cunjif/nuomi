@@ -53,6 +53,14 @@ install = { source = "npm", package = "pyright" }
 languages = ["java"]
 command = "jdtls"
 requires_runtime = "jdk"
+# eclipse.jdt.ls publishes no GitHub releases of its own — the distribution
+# ships inside redhat.java's platform vsix assets (a zip of the extension,
+# containing extension/server/{plugins,config_*,bin}). asset_glob matches the
+# multi-platform asset set and the installer picks the host variant
+# (`java-windows-x64-...`), extracts the zip, and builds the
+# `java -jar <equinox launcher> -configuration <config_*>` launch config
+# from `extension/server`.
+install = { source = "github-release", repo = "redhat-developer/vscode-java", asset_glob = "java-*.vsix" }
 
 [servers.gopls]
 languages = ["go"]

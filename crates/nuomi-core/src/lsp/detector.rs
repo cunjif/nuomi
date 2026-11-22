@@ -8,7 +8,7 @@
 //! candidate is found, letting the caller fall back to the hardcoded default
 //! (which will fail at spawn time if the command truly doesn't exist).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::types::{LspLanguageId, LspServerConfig};
 use crate::adapters::spawn_candidates;
@@ -81,11 +81,12 @@ fn detect_java() -> Option<LspServerConfig> {
             return Some(LspServerConfig::new("java", cmd));
         }
     }
-    if let Some(path) = find_vscode_jdtls() {
-        return Some(LspServerConfig::new(
-            "java",
-            path.to_string_lossy().into_owned(),
-        ));
+    // redhat.java extension: java-direct launch (python-free), gated on a
+    // resolvable `java` — without a JDK nothing here can run anyway.
+    if is_in_path("java") {
+        if let Some(config) = find_vscode_jdtls() {
+            return Some(config);
+        }
     }
     None
 }
@@ -266,30 +267,102 @@ fn detect_clangd(language: &str) -> Option<LspServerConfig> {
 
 // ---------- vscode-java extension scan ----------
 
-/// Scans `~/.vscode/extensions/redhat.java-*/server/` for the jdtls launch
-/// script (`jdtls` on Unix, `jdtls.cmd` on Windows). Returns the first match.
+/// Scans `~/.vscode/extensions/redhat.java-*/server/` for an eclipse.jdt.ls
+/// distribution and builds a **java-direct launch config** for it:
+/// `java -jar {plugins/org.eclipse.equinox.launcher_*.jar} -configuration
+/// {config_*} -data {temp}/nuomi-jdtls-ws`. The bundled `bin/jdtls.bat`
+/// launcher needs python, which we deliberately don't require — every
+/// extension version ships the equinox launcher jar + config dirs.
 ///
-/// Cross-platform home resolution: `$HOME` (Unix) → `%USERPROFILE%` (Windows).
-fn find_vscode_jdtls() -> Option<PathBuf> {
+/// The caller (`detect_java`) gates this behind `java` being on PATH.
+/// Returns `None` when no redhat.java extension (or usable layout) exists.
+fn find_vscode_jdtls() -> Option<LspServerConfig> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let ext_dir = PathBuf::from(home).join(".vscode").join("extensions");
     let entries = std::fs::read_dir(&ext_dir).ok()?;
-    let script = if cfg!(windows) { "jdtls.cmd" } else { "jdtls" };
 
-    let mut matching: Vec<PathBuf> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with("redhat.java-") {
-            let server_script = entry.path().join("server").join(script);
-            if server_script.is_file() {
-                matching.push(server_script);
-            }
+    let mut server_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("redhat.java-"))
+        .map(|e| e.path().join("server"))
+        .filter(|p| p.is_dir())
+        .collect();
+    // Sort for deterministic selection (newest version first by dir name).
+    server_dirs.sort();
+    server_dirs.reverse();
+
+    for server_dir in server_dirs {
+        if let Some(config) = jdtls_java_config(&server_dir, &default_jdtls_data_dir()) {
+            return Some(config);
         }
     }
-    // Sort for deterministic selection (newest version first by dir name).
-    matching.sort_by(|a, b| b.cmp(a));
-    matching.into_iter().next()
+    None
+}
+
+/// Stable jdtls `-data` workspace directory (per-language server singleton;
+/// contents are caches, safe to lose).
+fn default_jdtls_data_dir() -> PathBuf {
+    std::env::temp_dir().join("nuomi-jdtls-ws")
+}
+
+/// eclipse.jdt.ls's per-platform config directory (sibling of plugins/).
+pub(crate) fn jdtls_config_dir_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "config_win"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "config_mac_arm"
+        } else {
+            "config_mac"
+        }
+    } else {
+        "config_linux"
+    }
+}
+
+/// java-direct launch config from an eclipse.jdt.ls server layout (the
+/// shape shipped by both the redhat.java extension and the github-release
+/// distribution). Shared by the extension scan and the installer report.
+pub(crate) fn jdtls_java_config(server_dir: &Path, data_dir: &Path) -> Option<LspServerConfig> {
+    let launcher = std::fs::read_dir(server_dir.join("plugins"))
+        .ok()
+        .and_then(|entries| {
+            let mut jars: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with("org.eclipse.equinox.launcher_") && n.ends_with(".jar")
+                    })
+                })
+                .collect();
+            jars.sort();
+            jars.into_iter().next()
+        })?;
+    let config_dir = server_dir.join(jdtls_config_dir_name());
+    if !config_dir.is_dir() {
+        return None;
+    }
+    // eclipse.jdt.ls's official manual-launch shape: the three JVM system
+    // properties MUST precede `-jar` (OSGi identity — without them the
+    // process starts and immediately exits, probe-verified), and the module
+    // opens follow as program arguments.
+    Some(LspServerConfig::new("java", "java").with_args(vec![
+        "-Declipse.application=org.eclipse.jdt.ls.core.id1".into(),
+        "-Dosgi.bundles.defaultStartLevel=4".into(),
+        "-Declipse.product=org.eclipse.jdt.ls.core.product".into(),
+        "-jar".into(),
+        launcher.to_string_lossy().into_owned(),
+        "-configuration".into(),
+        config_dir.to_string_lossy().into_owned(),
+        "-data".into(),
+        data_dir.to_string_lossy().into_owned(),
+        "--add-modules=ALL-SYSTEM".into(),
+        "--add-opens".into(),
+        "java.base/java.util=ALL-UNNAMED".into(),
+        "--add-opens".into(),
+        "java.base/java.lang=ALL-UNNAMED".into(),
+    ]))
 }
 
 #[cfg(test)]
@@ -580,10 +653,11 @@ mod tests {
         let tmp = std::env::temp_dir().join("nuomi_lsp_test_vscode_jdtls");
         let ext_dir = tmp.join(".vscode").join("extensions");
         let server_dir = ext_dir.join("redhat.java-1.0.0").join("server");
-        std::fs::create_dir_all(&server_dir).unwrap();
-        let script_name = if cfg!(windows) { "jdtls.cmd" } else { "jdtls" };
-        let script_path = server_dir.join(script_name);
-        std::fs::write(&script_path, "#!/bin/sh\n").unwrap();
+        let plugins = server_dir.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let jar = plugins.join("org.eclipse.equinox.launcher_1.6.0.jar");
+        std::fs::write(&jar, b"fake jar").unwrap();
+        std::fs::create_dir_all(server_dir.join(jdtls_config_dir_name())).unwrap();
 
         let old_home = std::env::var_os("HOME");
         std::env::set_var("HOME", &tmp);
@@ -594,19 +668,34 @@ mod tests {
         }
         std::fs::remove_dir_all(&tmp).ok();
 
-        assert_eq!(result, Some(script_path));
+        let config = result.expect("found jdtls via redhat.java extension");
+        assert_eq!(config.command, "java");
+        assert!(
+            config
+                .args
+                .iter()
+                .any(|a| a.ends_with(".jar") && a.contains("equinox.launcher")),
+            "{:?}",
+            config.args
+        );
+        assert!(config.args.contains(&"-configuration".to_string()));
+        assert!(config
+            .args
+            .iter()
+            .any(|a| a.contains(jdtls_config_dir_name())));
     }
 
     #[test]
     fn find_vscode_jdtls_picks_newest_version() {
         let tmp = std::env::temp_dir().join("nuomi_lsp_test_vscode_jdtls_multi");
         let ext_dir = tmp.join(".vscode").join("extensions");
-        let script_name = if cfg!(windows) { "jdtls.cmd" } else { "jdtls" };
 
         for ver in ["1.0.0", "1.2.0", "1.1.0"] {
             let server_dir = ext_dir.join(format!("redhat.java-{ver}")).join("server");
-            std::fs::create_dir_all(&server_dir).unwrap();
-            std::fs::write(server_dir.join(script_name), "#!/bin/sh\n").unwrap();
+            let plugins = server_dir.join("plugins");
+            std::fs::create_dir_all(&plugins).unwrap();
+            std::fs::write(plugins.join("org.eclipse.equinox.launcher_1.6.0.jar"), b"x").unwrap();
+            std::fs::create_dir_all(server_dir.join(jdtls_config_dir_name())).unwrap();
         }
 
         let old_home = std::env::var_os("HOME");
@@ -619,9 +708,14 @@ mod tests {
         std::fs::remove_dir_all(&tmp).ok();
 
         let found = result.expect("found jdtls");
+        let jar_arg = found
+            .args
+            .iter()
+            .find(|a| a.ends_with(".jar"))
+            .expect("launcher jar in args");
         assert!(
-            found.to_string_lossy().contains("redhat.java-1.2.0"),
-            "expected newest version, got {found:?}"
+            jar_arg.contains("redhat.java-1.2.0"),
+            "expected newest version, got {jar_arg}"
         );
     }
 }
