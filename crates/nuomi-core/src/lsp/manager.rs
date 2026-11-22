@@ -5,7 +5,7 @@
 //! handles discovery (user config → persisted autodetect → live detect →
 //! default), health checks, and graceful shutdown.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -137,6 +137,11 @@ pub struct LspManager {
     folder_state: Mutex<HashMap<LspLanguageId, (Vec<(String, String)>, bool)>>,
     /// Database path for config persistence. `None` = in-memory only (tests).
     db_path: Option<PathBuf>,
+    /// Languages with an install currently in flight. An entry is taken at
+    /// `install_server` entry and released on completion (success or failure),
+    /// so re-clicking install for the same language fails fast instead of
+    /// racing two install tasks into the same target dir.
+    install_inflight: Mutex<HashSet<String>>,
 }
 
 impl LspManager {
@@ -155,6 +160,7 @@ impl LspManager {
             plugins: Arc::new(PluginHost::load_from(Path::new("editor-plugins-none"))),
             folder_state: Mutex::new(HashMap::new()),
             db_path: None,
+            install_inflight: Mutex::new(HashSet::new()),
         }
     }
 
@@ -187,6 +193,7 @@ impl LspManager {
             )),
             folder_state: Mutex::new(HashMap::new()),
             db_path: Some(db_path),
+            install_inflight: Mutex::new(HashSet::new()),
         }
     }
 
@@ -545,14 +552,65 @@ impl LspManager {
         }
     }
 
+    /// Marks an install as started for `language`. Fails with
+    /// `InstallInProgress` when one is already running — install tasks write
+    /// into a shared target dir, so concurrent runs of the same language are
+    /// never allowed.
+    async fn try_begin_install(&self, language: &LspLanguageId) -> Result<(), LspError> {
+        let mut inflight = self.install_inflight.lock().await;
+        if !inflight.insert(language.as_str().to_string()) {
+            return Err(LspError::InstallInProgress(language.as_str().to_string()));
+        }
+        Ok(())
+    }
+
+    /// Releases the in-flight marker (called on every exit path of the
+    /// install, success or failure).
+    async fn end_install(&self, language: &LspLanguageId) {
+        self.install_inflight.lock().await.remove(language.as_str());
+    }
+
+    /// Languages with an install currently in flight (Settings UI resume
+    /// display after a page switch — the install itself keeps running in the
+    /// backend regardless of which view is mounted).
+    pub async fn install_in_flight(&self) -> Vec<String> {
+        let mut langs: Vec<String> = self.install_inflight.lock().await.iter().cloned().collect();
+        langs.sort();
+        langs
+    }
+
     /// Install the registry default server for a language (ADR-0032 R4-c).
     /// github-release installs register the extracted binary path as the
     /// user config; package-manager installs leave the config untouched (the
-    /// command lands on PATH).
+    /// command lands on PATH). Progress streams through `on_progress` so the
+    /// shell can mirror it into a UI toast. Concurrency-guarded per language;
+    /// on success a fresh detection pass runs so the new install is picked up
+    /// without waiting for the next redetect.
     pub async fn install_server(
         &self,
         language: &LspLanguageId,
         dest_root: &std::path::Path,
+        on_progress: super::installer::InstallProgressFn<'_>,
+    ) -> Result<super::installer::InstallReport, LspError> {
+        self.try_begin_install(language).await?;
+        let result = self
+            .install_server_inner(language, dest_root, on_progress)
+            .await;
+        self.end_install(language).await;
+        if result.is_ok() {
+            // Post-install wiring lives in the backend (not the caller's
+            // promise): a page switch that drops the frontend invoke still
+            // leaves the install detected and registered.
+            self.redetect(language).await;
+        }
+        result
+    }
+
+    async fn install_server_inner(
+        &self,
+        language: &LspLanguageId,
+        dest_root: &std::path::Path,
+        on_progress: super::installer::InstallProgressFn<'_>,
     ) -> Result<super::installer::InstallReport, LspError> {
         let reg = registry::Registry::get();
         let Some(server_id) = reg.default_server_id(language) else {
@@ -561,12 +619,15 @@ impl LspManager {
         let server = reg
             .server(server_id)
             .ok_or_else(|| LspError::NotAvailable(server_id.to_string()))?;
-        let report = super::installer::install(server, dest_root).await?;
+        let report = super::installer::install(server, dest_root, on_progress).await?;
         if report.install_dir.is_some() {
-            // Extracted binary outside PATH: register it as the user config.
+            // Extracted outside PATH: register it as the user config. Args
+            // come from the report (jdtls's java launch config differs from
+            // the registry's bare `jdtls`); single-binary servers carry the
+            // registry args unchanged.
             self.set_user_config(
                 LspServerConfig::new(language.as_str().to_string(), report.command.clone())
-                    .with_args(server.args.clone())
+                    .with_args(report.args.clone())
                     .with_enabled(true),
             )
             .await;
@@ -761,6 +822,11 @@ impl LspManager {
                 if !stderr_lines.is_empty() {
                     let mut buf = self.log_buffer.lock().await;
                     for line in stderr_lines {
+                        // Mirror into the global tracing log so the file layer
+                        // captures server stderr beyond the in-memory ring
+                        // buffer (the Settings panel only shows the tail, and
+                        // packaged GUI runs have no console to watch).
+                        tracing::info!(target: "nuomi::lsp::stderr", "{line}");
                         if buf.len() >= LOG_BUFFER_CAPACITY {
                             buf.pop_front();
                         }
@@ -1073,14 +1139,17 @@ impl LspManager {
                 "no SCIP indexer declared for {language} in the registry"
             )));
         };
-        if !super::detector::is_in_path(&indexer.command) {
+        // Resolve the bare command through PATH (Windows: `scip-typescript`
+        // only exists as a `.cmd` shim, which CreateProcess cannot run from
+        // the bare name).
+        let Some(indexer_path) = super::detector::find_in_path(&indexer.command) else {
             return Err(LspError::NotAvailable(format!(
                 "{} not found on PATH — install the {} SCIP indexer, then retry",
                 indexer.command, language
             )));
-        }
+        };
 
-        let mut cmd = tokio::process::Command::new(&indexer.command);
+        let mut cmd = tokio::process::Command::new(&indexer_path);
         cmd.args(&indexer.args).current_dir(root);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -1091,7 +1160,14 @@ impl LspManager {
             .map_err(|e| LspError::ProcessSpawn(format!("indexer spawn failed: {e}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let tail = stderr.lines().last().unwrap_or("").to_string();
+            let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+            let start = lines.len().saturating_sub(5);
+            let tail = lines[start..].join(" | ");
+            let tail = if tail.is_empty() {
+                "(no stderr output)".to_string()
+            } else {
+                tail
+            };
             return Err(LspError::ProcessSpawn(format!(
                 "scip indexer failed: {tail}"
             )));
@@ -1437,6 +1513,47 @@ mod tests {
             mgr.status(&LspLanguageId::new("python")).await,
             LspServerStatus::NotStarted
         );
+    }
+
+    #[tokio::test]
+    async fn install_inflight_is_reentrant_guarded_per_language() {
+        let mgr = LspManager::new();
+        let lang = LspLanguageId::new("python");
+        let other = LspLanguageId::new("rust");
+
+        assert!(mgr.install_in_flight().await.is_empty());
+        mgr.try_begin_install(&lang).await.unwrap();
+        // Same language: second begin must fail fast (no racing installs).
+        assert!(matches!(
+            mgr.try_begin_install(&lang).await,
+            Err(LspError::InstallInProgress(ref l)) if l == "python"
+        ));
+        // A different language is independent.
+        mgr.try_begin_install(&other).await.unwrap();
+        assert_eq!(mgr.install_in_flight().await, vec!["python", "rust"]);
+
+        // End releases the marker; the other language stays held.
+        mgr.end_install(&lang).await;
+        assert_eq!(mgr.install_in_flight().await, vec!["rust"]);
+        mgr.try_begin_install(&lang).await.unwrap();
+        mgr.end_install(&lang).await;
+        mgr.end_install(&other).await;
+        assert!(mgr.install_in_flight().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn install_server_releases_inflight_on_failure() {
+        // clangd has no scripted install → install fails fast with no network,
+        // but the in-flight marker must still be released on the error path
+        // (and the post-install redetect must not fire).
+        let mgr = LspManager::new();
+        let lang = LspLanguageId::new("c");
+        let err = mgr
+            .install_server(&lang, Path::new("."), &|_| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no scripted install"), "{err}");
+        assert!(mgr.install_in_flight().await.is_empty());
     }
 
     #[tokio::test]

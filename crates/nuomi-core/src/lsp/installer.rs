@@ -20,6 +20,30 @@ use serde::Serialize;
 use super::registry::{RegistryInstall, RegistryServer};
 use super::LspError;
 
+/// Progress of an install run, reported through a callback so the shell can
+/// stream it to the UI (right-bottom toast) while the install is in flight.
+/// `stage` is a stable machine key (`resolve` / `package-manager` /
+/// `download` / `verify` / `extract`) the frontend maps to localized copy.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum InstallProgress {
+    #[serde(rename_all = "camelCase")]
+    Stage { stage: String, detail: String },
+    #[serde(rename_all = "camelCase")]
+    Download {
+        bytes_done: u64,
+        bytes_total: Option<u64>,
+    },
+}
+
+/// Progress callback shared by every install path. `Send + Sync` because the
+/// shell passes a closure capturing the Tauri channel across awaits.
+pub type InstallProgressFn<'a> = &'a (dyn Fn(&InstallProgress) + Send + Sync);
+
+/// Minimum byte delta between two `Download` progress reports (throttles the
+/// IPC channel on large assets; the final size is always reported).
+const DOWNLOAD_REPORT_CHUNK: u64 = 256 * 1024;
+
 /// Result of a successful install — what got installed, where, and how to
 /// start it (absolute path for github-release, bare command for package
 /// managers).
@@ -43,8 +67,24 @@ const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300
 
 /// Install a registry server. `dest_root` is the app data dir's `lsp/`
 /// subdirectory (created on demand). A failed github-release install cleans
-/// up its partial target dir (best-effort rollback).
-pub async fn install(server: &RegistryServer, dest_root: &Path) -> Result<InstallReport, LspError> {
+/// up its partial target dir (best-effort rollback). Progress is reported
+/// through `on_progress` (stages + download bytes).
+pub async fn install(
+    server: &RegistryServer,
+    dest_root: &Path,
+    on_progress: InstallProgressFn<'_>,
+) -> Result<InstallReport, LspError> {
+    on_progress(&InstallProgress::Stage {
+        stage: "resolve".into(),
+        detail: server.id.clone(),
+    });
+    // Runtime prerequisite (npm/node 特判同型): jdtls needs a JDK on PATH —
+    // fail fast with an actionable hint instead of a cryptic spawn error.
+    if server.requires_runtime.as_deref() == Some("jdk") && !super::detector::is_in_path("java") {
+        return Err(LspError::NotAvailable(
+            "java not found on PATH — install JDK 17+ from https://adoptium.net, then retry".into(),
+        ));
+    }
     let Some(install) = server.install.as_ref() else {
         return Err(LspError::NotAvailable(format!(
             "`{}` has no scripted install — install it manually and configure the command in Settings",
@@ -53,10 +93,10 @@ pub async fn install(server: &RegistryServer, dest_root: &Path) -> Result<Instal
     };
 
     let outcome = match install.source.as_str() {
-        "npm" => install_via_package_manager(server, install, "npm", dest_root).await,
-        "pypi" => install_via_package_manager(server, install, "pip", dest_root).await,
-        "go-install" => install_via_package_manager(server, install, "go", dest_root).await,
-        "github-release" => install_from_github(server, install, dest_root).await,
+        "npm" => install_via_package_manager(server, install, "npm", on_progress).await,
+        "pypi" => install_via_package_manager(server, install, "pip", on_progress).await,
+        "go-install" => install_via_package_manager(server, install, "go", on_progress).await,
+        "github-release" => install_from_github(server, install, dest_root, on_progress).await,
         other => Err(LspError::NotAvailable(format!(
             "`{}` declares unknown install source `{other}`",
             server.id
@@ -78,11 +118,15 @@ pub async fn install(server: &RegistryServer, dest_root: &Path) -> Result<Instal
 /// package-manager command with a generous timeout, surface stderr on failure.
 /// The installed command is afterwards reachable on PATH, so the user config
 /// keeps the registry's bare command.
+///
+/// The spawned path is the one `find_in_path` resolved, not the bare name:
+/// on Windows `npm` only exists as `npm.cmd` and `CreateProcess` (used by
+/// `std::process::Command`) does not apply PATHEXT to a text-less name.
 async fn install_via_package_manager(
     server: &RegistryServer,
     install: &RegistryInstall,
     tool: &str,
-    _dest_root: &Path,
+    on_progress: InstallProgressFn<'_>,
 ) -> Result<InstallReport, LspError> {
     let package = install.package.clone().ok_or_else(|| {
         LspError::NotAvailable(format!(
@@ -91,13 +135,18 @@ async fn install_via_package_manager(
         ))
     })?;
 
+    on_progress(&InstallProgress::Stage {
+        stage: "package-manager".into(),
+        detail: format!("{tool} install {package}"),
+    });
+
     // Runtime check: npm needs node too (its CLI itself runs on node).
     if tool == "npm" && !super::detector::is_in_path("node") {
         return Err(LspError::NotAvailable(
             "node not found on PATH — install Node.js LTS from https://nodejs.org (or let the installer manage it), then retry".into(),
         ));
     }
-    if !super::detector::is_in_path(tool) {
+    let Some(tool_path) = super::detector::find_in_path(tool) else {
         let hint = match tool {
             "npm" => "npm not found on PATH — Node.js LTS from https://nodejs.org ships it",
             "pip" => "pip not found on PATH — install Python from https://python.org or via your package manager",
@@ -105,26 +154,26 @@ async fn install_via_package_manager(
             _ => unreachable!("only npm/pip/go reach install_via_package_manager"),
         };
         return Err(LspError::NotAvailable(hint.into()));
-    }
-
-    let mut cmd = tokio::process::Command::new(tool);
-    match tool {
-        "npm" => cmd.args(["install", "-g", &package]),
-        "pip" => cmd.args(["install", "--user", &package]),
-        "go" => cmd.args(["install", &package]),
-        _ => unreachable!(),
     };
+
+    let mut cmd = tokio::process::Command::new(&tool_path);
+    cmd.args(package_manager_args(tool, &package));
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
     let output = tokio::time::timeout(PACKAGE_MANAGER_TIMEOUT, cmd.output())
         .await
         .map_err(|_| LspError::ProcessSpawn(format!("{tool} install timed out after 10 minutes")))?
-        .map_err(|e| LspError::ProcessSpawn(format!("{tool} spawn failed: {e}")))?;
+        .map_err(|e| {
+            LspError::ProcessSpawn(format!(
+                "{tool} spawn failed ({}): {e}",
+                tool_path.display()
+            ))
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail = stderr.lines().last().unwrap_or("").to_string();
+        let tail = stderr_tail(&stderr, 5);
         return Err(LspError::ProcessSpawn(format!(
             "{tool} install failed for `{}`: {tail}",
             server.id
@@ -140,6 +189,37 @@ async fn install_via_package_manager(
     })
 }
 
+/// Build the package-manager argv. A registry `package` may list several
+/// packages separated by whitespace (npm's
+/// `typescript-language-server typescript` installs both in one call);
+/// passing the string as one argument makes npm look for a single package
+/// whose name contains a space and fail with ETARGET/404.
+fn package_manager_args(tool: &str, package: &str) -> Vec<String> {
+    let packages = package.split_whitespace().map(str::to_string);
+    let mut args: Vec<String> = match tool {
+        "npm" => vec!["install".into(), "-g".into()],
+        "pip" => vec!["install".into(), "--user".into()],
+        "go" => vec!["install".into()],
+        _ => unreachable!("only npm/pip/go reach package_manager_args"),
+    };
+    args.extend(packages);
+    args
+}
+
+/// Last `n` non-empty stderr lines, joined for a single-line error message.
+/// The final line alone is usually npm's "complete log" pointer, which hides
+/// the actual failure reason.
+fn stderr_tail(stderr: &str, n: usize) -> String {
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(n);
+    let tail = lines[start..].join(" | ");
+    if tail.is_empty() {
+        "(no stderr output)".to_string()
+    } else {
+        tail
+    }
+}
+
 /// GitHub release install: query the latest release, pick the asset matching
 /// this platform, download, (verify SHA-256 if declared), extract into
 /// `{dest_root}/{server_id}/{tag}/`, return the absolute command path.
@@ -147,6 +227,7 @@ async fn install_from_github(
     server: &RegistryServer,
     install: &RegistryInstall,
     dest_root: &Path,
+    on_progress: InstallProgressFn<'_>,
 ) -> Result<InstallReport, LspError> {
     let repo = install.repo.clone().ok_or_else(|| {
         LspError::NotAvailable(format!(
@@ -154,27 +235,54 @@ async fn install_from_github(
             server.id
         ))
     })?;
+    on_progress(&InstallProgress::Stage {
+        stage: "resolve".into(),
+        detail: format!("{repo} latest release"),
+    });
     let tag = fetch_latest_tag(&repo).await?;
     let assets = fetch_release_assets(&repo, &tag).await?;
-    let asset = assets
-        .iter()
-        .find(|name| name.contains(host_triple()) && !name.contains("sha256"))
-        .ok_or_else(|| {
-            LspError::NotAvailable(format!(
-                "no {}/asset in `{repo}` release {tag} — install it manually from https://github.com/{repo}/releases/tag/{tag}",
-                host_triple()
-            ))
-        })?
-        .clone();
+    let asset = pick_asset(&assets, install).ok_or_else(|| {
+        LspError::NotAvailable(format!(
+            "no matching asset in `{repo}` release {tag} — install it manually from https://github.com/{repo}/releases/tag/{tag}"
+        ))
+    })?;
+    on_progress(&InstallProgress::Stage {
+        stage: "download".into(),
+        detail: asset.clone(),
+    });
 
-    let bytes = download_asset(&repo, &tag, &asset).await?;
+    let bytes = download_asset(&repo, &tag, &asset, on_progress).await?;
 
     if let Some(expected) = install_sha256(install) {
+        on_progress(&InstallProgress::Stage {
+            stage: "verify".into(),
+            detail: format!("sha256 {} bytes", bytes.len()),
+        });
         verify_sha256(&bytes, &expected).map_err(LspError::Protocol)?;
     }
 
     let install_dir = dest_root.join(&server.id).join(&tag);
+    on_progress(&InstallProgress::Stage {
+        stage: "extract".into(),
+        detail: install_dir.display().to_string(),
+    });
     extract_asset(&bytes, &asset, &install_dir).await?;
+
+    // jdtls (redhat.java vsix) extracts to `extension/server/{plugins,
+    // config_*}`; an eclipse.jdt.ls style distribution lays out directly
+    // under the install dir. Either way the launch config is
+    // `java -jar <equinox launcher> -configuration <config_*> -data
+    // <workspace>`, not a single extracted binary. Second case → extract a
+    // generic form.
+    if server.id == "jdtls" {
+        let dist_root = install_dir.join("extension").join("server");
+        let dist_root = if dist_root.is_dir() {
+            dist_root
+        } else {
+            install_dir
+        };
+        return jdtls_java_report(&dist_root, &tag, server);
+    }
 
     // The extracted artifact keeps the asset's base name (minus .gz/.zip).
     let base = asset
@@ -226,6 +334,78 @@ fn host_triple() -> &'static str {
     }
 }
 
+/// Platform keyword embedded in asset names that lack the rust host triple
+/// (redhat.java vsix assets: `java-windows-x64-...`, `java-darwin-arm64-...`).
+fn host_asset_hint() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows-x64"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "darwin-arm64"
+    } else if cfg!(target_os = "macos") {
+        "darwin-x64"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "linux-arm64"
+    } else {
+        "linux-x64"
+    }
+}
+
+/// Pick the release asset to download. `asset_glob` wins when declared
+/// (assets like redhat.java's `java-*.vsix` don't embed the rust host
+/// triple); otherwise fall back to host-triple matching. `sha256` sidecar
+/// assets are never picked. When a glob matches several platform variants,
+/// the one embedding the current host's keyword wins.
+fn pick_asset(assets: &[String], install: &RegistryInstall) -> Option<String> {
+    if let Some(glob) = install.asset_glob.as_deref() {
+        let matcher = globset::Glob::new(glob).ok()?.compile_matcher();
+        let candidates: Vec<String> = assets
+            .iter()
+            .filter(|name| !name.contains("sha256") && matcher.is_match(name))
+            .cloned()
+            .collect();
+        if candidates.len() > 1 {
+            let hint = host_asset_hint();
+            if let Some(hit) = candidates.iter().find(|n| n.contains(hint)).cloned() {
+                return Some(hit);
+            }
+        }
+        return candidates.into_iter().next();
+    }
+    assets
+        .iter()
+        .find(|name| name.contains(host_triple()) && !name.contains("sha256"))
+        .cloned()
+}
+
+/// Build the jdtls launch report from an extracted eclipse.jdt.ls directory
+/// distribution: `java -jar {plugins/org.eclipse.equinox.launcher_*.jar}
+/// -configuration {config_*} -data {install_dir}/workspace`. The registry
+/// `command = "jdtls"` is replaced by the resolved `java` launch — the
+/// distribution has no PATH-installed script (the bundled `bin/jdtls.bat`
+/// needs python, which we deliberately don't require). The layout parser is
+/// shared with the detector's redhat.java extension scan (`jdtls_java_config`).
+fn jdtls_java_report(
+    install_dir: &Path,
+    tag: &str,
+    server: &RegistryServer,
+) -> Result<InstallReport, LspError> {
+    let data_dir = install_dir.join("workspace");
+    let Some(config) = super::detector::jdtls_java_config(install_dir, &data_dir) else {
+        return Err(LspError::Protocol(format!(
+            "jdtls distribution incomplete: expected {} + plugins/org.eclipse.equinox.launcher_*.jar under {}",
+            super::detector::jdtls_config_dir_name(),
+            install_dir.display()
+        )));
+    };
+    Ok(InstallReport {
+        server_id: server.id.clone(),
+        version: tag.to_string(),
+        command: config.command,
+        args: config.args,
+        install_dir: Some(install_dir.to_path_buf()),
+    })
+}
+
 async fn github_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent("nuomi-lsp-installer")
@@ -247,7 +427,25 @@ async fn fetch_latest_tag(repo: &str) -> Result<String, LspError> {
         .get("tag_name")
         .and_then(|t| t.as_str())
         .map(String::from)
-        .ok_or_else(|| LspError::Protocol(format!("github release `{repo}` has no tag_name")))
+        .ok_or_else(|| {
+            // No tag_name usually means a GitHub error body (rate limit,
+            // missing endpoint) — surface it instead of a bare protocol note.
+            LspError::Protocol(format!(
+                "github release `{repo}` has no tag_name: {}",
+                json_message(&value)
+            ))
+        })
+}
+
+/// First 200 chars of a GitHub error body's `message` field, for diagnostics.
+fn json_message(value: &serde_json::Value) -> String {
+    value
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("(no message)")
+        .chars()
+        .take(200)
+        .collect()
 }
 
 async fn fetch_release_assets(repo: &str, tag: &str) -> Result<Vec<String>, LspError> {
@@ -272,25 +470,57 @@ async fn fetch_release_assets(repo: &str, tag: &str) -> Result<Vec<String>, LspE
         .unwrap_or_default();
     if names.is_empty() {
         return Err(LspError::Protocol(format!(
-            "github release `{repo}` {tag} lists no assets"
+            "github release `{repo}` {tag} lists no assets: {}",
+            json_message(&value)
         )));
     }
     Ok(names)
 }
 
-async fn download_asset(repo: &str, tag: &str, asset: &str) -> Result<Vec<u8>, LspError> {
+/// Stream the asset in chunks, reporting byte progress through `on_progress`
+/// (throttled by `DOWNLOAD_REPORT_CHUNK`; content-length drives the total —
+/// GitHub release downloads always send it, a missing header degrades to a
+/// byte count without a total).
+async fn download_asset(
+    repo: &str,
+    tag: &str,
+    asset: &str,
+    on_progress: InstallProgressFn<'_>,
+) -> Result<Vec<u8>, LspError> {
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
     let client = github_client().await;
-    let resp = client
+    let mut resp = client
         .get(&url)
         .send()
         .await
         .map_err(|e| LspError::Protocol(format!("download failed for `{asset}`: {e}")))?;
-    let bytes = resp
-        .bytes()
+    let bytes_total = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last_reported = 0u64;
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| LspError::Protocol(format!("download read failed for `{asset}`: {e}")))?;
-    Ok(bytes.to_vec())
+        .map_err(|e| LspError::Protocol(format!("download read failed for `{asset}`: {e}")))?
+    {
+        buf.extend_from_slice(&chunk);
+        let done = buf.len() as u64;
+        if done - last_reported >= DOWNLOAD_REPORT_CHUNK {
+            last_reported = done;
+            on_progress(&InstallProgress::Download {
+                bytes_done: done,
+                bytes_total,
+            });
+        }
+    }
+    on_progress(&InstallProgress::Download {
+        bytes_done: buf.len() as u64,
+        bytes_total,
+    });
+    Ok(buf)
 }
 
 fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
@@ -314,7 +544,56 @@ async fn extract_asset(bytes: &[u8], asset: &str, dest: &Path) -> Result<(), Lsp
         .map_err(|e| LspError::Protocol(format!("create install dir failed: {e}")))?;
 
     let lower = asset.to_ascii_lowercase();
-    if lower.ends_with(".gz") {
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        // Directory distribution (eclipse.jdt.ls). The whole archive pass
+        // runs in spawn_blocking for the same Send reason as the zip branch
+        // below; entry names are sanitized (no absolute/`..` segments) to
+        // block tar-slip writes outside `dest`.
+        let bytes_owned = bytes.to_vec();
+        let dest_owned = dest.to_path_buf();
+        let entries: Vec<(PathBuf, Vec<u8>)> = tokio::task::spawn_blocking(move || {
+            let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes_owned));
+            let mut archive = tar::Archive::new(gz);
+            let mut out: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+            for entry in archive
+                .entries()
+                .map_err(|e| LspError::Protocol(format!("tar archive open failed: {e}")))?
+            {
+                let mut entry =
+                    entry.map_err(|e| LspError::Protocol(format!("tar entry read failed: {e}")))?;
+                let path = entry
+                    .path()
+                    .map_err(|e| LspError::Protocol(format!("tar entry name invalid: {e}")))?
+                    .to_path_buf();
+                let name = path.to_string_lossy().replace('\\', "/");
+                if name.starts_with('/') || name.split('/').any(|seg| seg == "..") {
+                    continue; // tar-slip guard
+                }
+                if entry.header().entry_type().is_dir() {
+                    continue;
+                }
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut data)
+                    .map_err(|e| LspError::Protocol(format!("tar file read failed: {e}")))?;
+                out.push((path, data));
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| LspError::Protocol(format!("tar extract task failed: {e}")))??;
+
+        for (name, data) in entries {
+            let target = dest_owned.join(&name);
+            if let Some(parent) = target.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| LspError::Protocol(format!("tar mkdir failed: {e}")))?;
+            }
+            tokio::fs::write(&target, &data)
+                .await
+                .map_err(|e| LspError::Protocol(format!("tar write failed: {e}")))?;
+        }
+    } else if lower.ends_with(".gz") {
         let base = asset.trim_end_matches(".gz");
         let mut decoder = flate2::read::GzDecoder::new(bytes);
         let mut out = Vec::new();
@@ -326,7 +605,7 @@ async fn extract_asset(bytes: &[u8], asset: &str, dest: &Path) -> Result<(), Lsp
             .await
             .map_err(|e| LspError::Protocol(format!("write `{}` failed: {e}", target.display())))?;
         set_executable(&target).await;
-    } else if lower.ends_with(".zip") {
+    } else if lower.ends_with(".zip") || lower.ends_with(".vsix") {
         // zip::ZipFile borrows a non-Send `&mut dyn Read`; the whole archive
         // pass runs in spawn_blocking (owned, 'static data in) so only Send
         // data crosses the await boundary — required by tauri command futures.
@@ -441,8 +720,304 @@ mod tests {
             requires_runtime: Some("jdk".into()),
             install: None,
         };
-        let err = install(&server, Path::new(".")).await.unwrap_err();
+        let err = install(&server, Path::new("."), &|_| {}).await.unwrap_err();
         assert!(err.to_string().contains("install it manually"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn install_reports_resolve_stage_before_any_check() {
+        // The resolve stage fires before the runtime/metadata checks so the
+        // UI shows something immediately, even when the install fails fast.
+        let server = RegistryServer {
+            id: "rust-analyzer".into(),
+            languages: vec!["rust".into()],
+            command: "rust-analyzer".into(),
+            args: vec![],
+            requires_runtime: None,
+            install: None,
+        };
+        let seen: std::sync::Mutex<Vec<InstallProgress>> = std::sync::Mutex::new(Vec::new());
+        let err = install(&server, Path::new("."), &|p| {
+            seen.lock().unwrap().push(p.clone());
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("install it manually"), "{err}");
+        let events = seen.into_inner().unwrap();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [InstallProgress::Stage { stage, detail }]
+                    if stage == "resolve" && detail == "rust-analyzer"
+            ),
+            "events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn download_progress_report_is_throttled_by_chunk_size() {
+        // Mirror the throttle decision in download_asset: below the chunk
+        // threshold no report, at/above it one report per threshold step.
+        let threshold = DOWNLOAD_REPORT_CHUNK;
+        let mut reported = 0u64;
+        let mut reports = 0usize;
+        for done in [1u64, 100, threshold - 1, threshold, threshold * 2 + 7] {
+            if done - reported >= threshold {
+                reported = done;
+                reports += 1;
+            }
+        }
+        assert_eq!(reports, 2, "reports at exactly threshold and 2*threshold+7");
+    }
+
+    #[test]
+    fn package_manager_args_splits_multi_package() {
+        assert_eq!(
+            package_manager_args("npm", "typescript-language-server typescript"),
+            vec![
+                "install".to_string(),
+                "-g".to_string(),
+                "typescript-language-server".to_string(),
+                "typescript".to_string()
+            ]
+        );
+        assert_eq!(
+            package_manager_args("pip", "basedpyright"),
+            vec![
+                "install".to_string(),
+                "--user".to_string(),
+                "basedpyright".to_string()
+            ]
+        );
+        assert_eq!(
+            package_manager_args("go", "golang.org/x/tools/gopls@latest"),
+            vec![
+                "install".to_string(),
+                "golang.org/x/tools/gopls@latest".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn stderr_tail_keeps_the_actionable_lines() {
+        let stderr = "npm error code ETARGET\r\nnpm error notarget No matching version\r\nnpm error A complete log of this run can be found in: C:\\log\r\n";
+        let tail = stderr_tail(stderr, 5);
+        assert!(tail.contains("notarget"), "{tail}");
+        // The trailing log pointer must not be the only thing surfaced.
+        assert!(tail.contains("No matching version"), "{tail}");
+        assert_eq!(stderr_tail("\r\n  \r\n", 5), "(no stderr output)");
+    }
+
+    #[test]
+    fn pick_asset_prefers_asset_glob_over_host_triple() {
+        let install = RegistryInstall {
+            source: "github-release".into(),
+            package: None,
+            repo: Some("redhat-developer/vscode-java".into()),
+            sha256: None,
+            asset_glob: Some("java-*.vsix".into()),
+        };
+        // redhat.java ships one vsix per platform; the host variant must win.
+        let assets = vec![
+            "java-darwin-arm64-1.58.0-1114.vsix".to_string(),
+            "java-darwin-x64-1.58.0-1114.vsix".to_string(),
+            "java-linux-arm64-1.58.0-1114.vsix".to_string(),
+            "java-linux-x64-1.58.0-1114.vsix".to_string(),
+            "java-windows-x64-1.58.0-1114.vsix".to_string(),
+        ];
+        let picked = pick_asset(&assets, &install).unwrap();
+        assert!(picked.contains(host_asset_hint()), "picked {picked}");
+
+        // sha256 sidecars are never picked even when matching the glob.
+        let with_sum = {
+            let mut a = assets.clone();
+            a.push("java-windows-x64-1.58.0.sha256".to_string());
+            a
+        };
+        let picked2 = pick_asset(&with_sum, &install).unwrap();
+        assert!(
+            picked2.contains(host_asset_hint()) && !picked2.contains("sha256"),
+            "picked {picked2}"
+        );
+
+        // Without a glob, host-triple matching applies (sha256 still skipped).
+        let triple_assets = vec![
+            format!("tool-{}-debug.zip", host_triple()),
+            format!("tool-{}-debug.zip.sha256", host_triple()),
+        ];
+        let plain = RegistryInstall {
+            asset_glob: None,
+            ..install
+        };
+        assert_eq!(
+            pick_asset(&triple_assets, &plain).unwrap(),
+            format!("tool-{}-debug.zip", host_triple())
+        );
+    }
+
+    #[tokio::test]
+    async fn vsix_extracts_as_zip_for_jdtls_layout() {
+        // Build an in-memory vsix (zip) mirroring redhat.java's layout: the
+        // extension payload lives under extension/server/.
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options: zip::write::SimpleFileOptions = Default::default();
+        zip.start_file(
+            "extension/server/plugins/org.eclipse.equinox.launcher_1.8.0.jar",
+            options,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut zip, b"jar-bytes").unwrap();
+        zip.start_file("extension/server/config_win/config.ini", options)
+            .unwrap();
+        std::io::Write::write_all(&mut zip, b"x=1").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+
+        let dest = std::env::temp_dir().join(format!(
+            "nuomi_vsix_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        extract_asset(&bytes, "java-windows-x64-1.57.0.vsix", &dest)
+            .await
+            .unwrap();
+
+        assert!(dest
+            .join("extension/server/plugins/org.eclipse.equinox.launcher_1.8.0.jar")
+            .is_file());
+        assert!(dest
+            .join("extension/server/config_win/config.ini")
+            .is_file());
+        std::fs::remove_dir_all(&dest).ok();
+    }
+
+    #[tokio::test]
+    async fn tar_gz_extracts_with_tar_slip_guard() {
+        // Build an in-memory tar.gz: a normal nested file, a plugin jar and a
+        // traversal attempt ("../evil.txt") that must never be written. The
+        // malicious name bypasses tar::Builder's own guard via the raw GNU
+        // header name field — exercising exactly the bytes a hostile archive
+        // would carry.
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut add = |name: &str, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(data.len() as u64);
+            header.as_gnu_mut().expect("gnu header").name[..name.len()]
+                .copy_from_slice(name.as_bytes());
+            header.set_cksum();
+            builder.append(&header, data).unwrap();
+        };
+        add("config_win/config.ini", b"x=1");
+        add(
+            "plugins/org.eclipse.equinox.launcher_1.6.0.jar",
+            b"jar-bytes",
+        );
+        add("../evil.txt", b"nope");
+        let raw = builder.into_inner().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &raw).unwrap();
+        let tarball = encoder.finish().unwrap();
+
+        let dest = std::env::temp_dir().join(format!(
+            "nuomi_tar_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        extract_asset(&tarball, "jdt-language-server-1.41.0.tar.gz", &dest)
+            .await
+            .unwrap();
+
+        assert!(dest.join("config_win").join("config.ini").is_file());
+        assert!(dest
+            .join("plugins")
+            .join("org.eclipse.equinox.launcher_1.6.0.jar")
+            .is_file());
+        // tar-slip: the ../evil.txt entry is skipped entirely.
+        assert!(!dest.join("evil.txt").exists());
+        assert!(!std::env::temp_dir().join("evil.txt").exists());
+        std::fs::remove_dir_all(&dest).ok();
+    }
+
+    #[test]
+    fn jdtls_report_builds_java_launch() {
+        let dir = std::env::temp_dir().join(format!(
+            "nuomi_jdtls_report_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let plugins = dir.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(
+            plugins.join("org.eclipse.equinox.launcher_1.6.900.v20240307.jar"),
+            b"x",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join(crate::lsp::detector::jdtls_config_dir_name())).unwrap();
+        let server = RegistryServer {
+            id: "jdtls".into(),
+            languages: vec!["java".into()],
+            command: "jdtls".into(),
+            args: vec![],
+            requires_runtime: Some("jdk".into()),
+            install: None,
+        };
+        let report = jdtls_java_report(&dir, "1.41.0", &server).unwrap();
+        assert_eq!(report.command, "java");
+        // OSGi identity properties precede -jar (probe-verified requirement).
+        assert_eq!(
+            report.args[0],
+            "-Declipse.application=org.eclipse.jdt.ls.core.id1"
+        );
+        assert_eq!(report.args[1], "-Dosgi.bundles.defaultStartLevel=4");
+        assert_eq!(
+            report.args[2],
+            "-Declipse.product=org.eclipse.jdt.ls.core.product"
+        );
+        assert_eq!(report.args[3], "-jar");
+        assert!(report.args[4].contains("org.eclipse.equinox.launcher_1.6.900"));
+        assert_eq!(report.args[5], "-configuration");
+        assert!(report.args[6].contains(crate::lsp::detector::jdtls_config_dir_name()));
+        assert_eq!(report.args[7], "-data");
+        assert!(report.args[8].ends_with("workspace"));
+        assert_eq!(report.args[9], "--add-modules=ALL-SYSTEM");
+        assert!(report
+            .args
+            .contains(&"java.base/java.util=ALL-UNNAMED".to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn jdk_prerequisite_fails_fast_with_hint() {
+        // Without java on PATH the jdk runtime check fires before anything
+        // else; with java present, the bogus flow proceeds to the github
+        // query and still errors (offline-safe double branch).
+        let server = RegistryServer {
+            id: "jdtls".into(),
+            languages: vec!["java".into()],
+            command: "jdtls".into(),
+            args: vec![],
+            requires_runtime: Some("jdk".into()),
+            install: Some(RegistryInstall {
+                source: "github-release".into(),
+                package: None,
+                repo: Some("redhat-developer/vscode-java".into()),
+                sha256: None,
+                asset_glob: Some("java-*.vsix".into()),
+            }),
+        };
+        let result = install(&server, Path::new("."), &|_| {}).await;
+        if !crate::lsp::detector::is_in_path("java") {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("adoptium.net"), "{err}");
+        } else {
+            assert!(result.is_err());
+        }
     }
 
     #[tokio::test]
@@ -462,9 +1037,10 @@ mod tests {
                 package: Some("__nuomi_no_such_pkg_12345__".into()),
                 repo: None,
                 sha256: None,
+                asset_glob: None,
             }),
         };
-        let result = install(&server, Path::new(".")).await;
+        let result = install(&server, Path::new("."), &|_| {}).await;
         if crate::lsp::detector::is_in_path("npm") {
             // npm present: bogus package fails fast with a spawn error.
             assert!(result.is_err());

@@ -82,4 +82,7 @@ pub enum LspError {
 
     #[error("initialize handshake failed: {0}")]
     InitializeFailed(String),
+
+    #[error("install for '{0}' already in progress")]
+    InstallInProgress(String),
 }
