@@ -28,6 +28,7 @@ rusqlite = { version = "0.37", features = ["bundled", "serde_json"] }
 # observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
 
 # ids & time
 uuid = { version = "1", features = ["v7"] }
@@ -45,6 +46,9 @@ notify = "7"
 globset = "0.4"
 # gzip member extraction for github-release server assets (ADR-0032 R4-c).
 flate2 = "1"
+# tar archive extraction for jdtls github-release installs (eclipse.jdt.ls
+# ships .tar.gz directory distributions — no host-triple single binary).
+tar = "0.4"
 # SCIP offline index parsing (ADR-0032 R4-4): rust-protobuf aligned with scip 0.10.
 protobuf = "=3.7.2"
 scip = "0.10"

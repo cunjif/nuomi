@@ -268,6 +268,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         tauri_cmds::lsp_restart,
         tauri_cmds::lsp_log_tail,
         tauri_cmds::lsp_install,
+        tauri_cmds::lsp_install_status,
         tauri_cmds::lsp_index,
         tauri_cmds::lsp_plugins_list,
         tauri_cmds::lsp_prepare_call_hierarchy,
@@ -446,12 +447,62 @@ fn latest_change_seq(db: &nuomi_core::store::Db) -> i64 {
     .unwrap_or(0)
 }
 
-/// Installs the fmt tracing subscriber honoring `RUST_LOG` (default `info`).
-/// Safe to call multiple times; a second install is a no-op.
-fn init_tracing() {
+/// Log file retention: daily-rolled files older than this are removed at boot.
+const LOG_RETENTION_DAYS: u64 = 14;
+
+/// Installs the tracing subscriber with two layers sharing one filter:
+/// console (honoring `RUST_LOG`, default `info`) and a non-blocking daily
+/// file under `log_dir` (`nuomi.log.<date>`) so plugin/LSP/install errors are
+/// forensically available in packaged GUI runs — the console nobody watches.
+/// Must be called from `setup` (needs the app-data dir); a second install is
+/// a no-op. The worker guard is deliberately leaked: the writer thread lives
+/// as long as the process, which is exactly the log's lifetime.
+fn init_tracing(log_dir: &std::path::Path) {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let file_appender = tracing_appender::rolling::daily(log_dir, "nuomi.log");
+    let (writer, guard) = tracing_appender::non_blocking(file_appender);
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(writer),
+        )
+        .try_init();
+    std::mem::forget(guard);
+}
+
+/// Removes rolled log files older than `LOG_RETENTION_DAYS` from `log_dir`.
+/// Matches the `nuomi.log.<date>` naming the daily appender produces;
+/// best-effort (individual failures are ignored — a locked file on Windows
+/// must not block boot).
+pub fn cleanup_old_logs(log_dir: &std::path::Path, keep_days: u64) -> usize {
+    let cutoff =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(keep_days * 24 * 60 * 60);
+    let Ok(entries) = std::fs::read_dir(log_dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("nuomi.log.") {
+            continue;
+        }
+        let expired = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|mtime| mtime < cutoff)
+            .unwrap_or(false);
+        if expired && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Persists every panic (any thread) to `%TEMP%\nuomi-panic.log` before the
@@ -619,7 +670,6 @@ async fn boot_and_wire(
 }
 
 pub fn run() {
-    init_tracing();
     install_panic_hook();
     let builder = specta_builder();
     #[cfg(debug_assertions)]
@@ -635,6 +685,16 @@ pub fn run() {
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             builder.mount_events(app);
+            // File logging before anything else logs: the app-data dir is
+            // available here (run() runs before setup, where it is not).
+            let logs_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                .join("logs");
+            let _ = std::fs::create_dir_all(&logs_dir);
+            cleanup_old_logs(&logs_dir, LOG_RETENTION_DAYS);
+            init_tracing(&logs_dir);
             // OS-level fallbacks for white-screen recovery (tray + shortcut +
             // watchdog). Installed before kernel boot so they are active even
             // if boot_and_wire never completes.
@@ -733,4 +793,45 @@ pub fn run() {
             tauri::async_runtime::block_on(manager.stop_all());
         }
     });
+}
+
+#[cfg(test)]
+mod log_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_keeps_fresh_and_removes_expired_log_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("nuomi.log.2099-01-01");
+        let stale = dir.path().join("nuomi.log.2000-01-01");
+        let other = dir.path().join("nuomi.db");
+        for p in [&fresh, &stale, &other] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        // Backdate the stale file beyond the retention window.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        let file = std::fs::File::options().write(true).open(&stale).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(file);
+
+        let removed = cleanup_old_logs(dir.path(), LOG_RETENTION_DAYS);
+        assert_eq!(removed, 1, "only the stale rolled log is removed");
+        assert!(fresh.is_file(), "fresh log survives");
+        assert!(other.is_file(), "non-log files are never touched");
+        assert!(!stale.exists(), "stale log is gone");
+    }
+
+    #[test]
+    fn cleanup_is_tolerant_of_missing_dir_and_unparsable_names() {
+        // Nonexistent dir → zero removals, no panic.
+        let missing = std::env::temp_dir().join("nuomi_no_such_logs_dir_12345");
+        assert_eq!(cleanup_old_logs(&missing, 14), 0);
+        // A directory entry named like a log (directory, not file) is skipped.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("nuomi.log.not-a-date");
+        std::fs::create_dir(&fake).unwrap();
+        assert_eq!(cleanup_old_logs(dir.path(), 14), 0);
+        assert!(fake.is_dir());
+    }
 }
