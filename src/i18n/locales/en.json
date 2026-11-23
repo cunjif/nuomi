@@ -900,6 +900,7 @@
       "logsEmpty": "No log output yet",
       "install": "Install",
       "installing": "Installing…",
+      "installed": "Installed",
       "index": "Generate SCIP index",
       "indexing": "Indexing…",
       "indexDone": "Index built ({{documents}} files)",

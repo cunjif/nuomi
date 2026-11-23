@@ -8,7 +8,7 @@
  * auto-detected, or the hardcoded default.
  */
 import { useState, useEffect, useCallback, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ipc } from "../../lib/ipc/client";
 import { lspFileUri } from "../../lib/editor-ext/builtin/lsp-uri";
@@ -82,6 +82,7 @@ const SOURCE_I18N_KEY: Record<SourceKind, string> = {
 
 export function LspSection(): ReactNode {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const [configs, setConfigs] = useState<LspServerConfigDto[]>([]);
   const [statuses, setStatuses] = useState<LspServerStatusDto[]>([]);
   const [sources, setSources] = useState<Record<string, SourceKind>>({});
@@ -227,7 +228,16 @@ export function LspSection(): ReactNode {
           if (msg.kind === "done") {
             setInstallProgress(null);
             setClickedInstall(null);
+            // Drop the in-flight snapshot immediately (without this the
+            // stale query data keeps the row on "installing" until the
+            // next 3s poll sees an empty backend registry).
+            void queryClient.invalidateQueries({ queryKey: ["lsp-install-inflight"] });
+            // The backend post-install wiring (user-config registration +
+            // redetect) changes the config source — reload configs/sources
+            // so the row flips to its installed form without waiting for a
+            // manual refresh.
             void loadStatuses();
+            void loadConfigs();
           } else {
             setInstallProgress(installProgressText(msg, t));
           }
@@ -241,7 +251,7 @@ export function LspSection(): ReactNode {
       cancelled = true;
       unlisten?.();
     };
-  }, [loadStatuses, t]);
+  }, [loadConfigs, loadStatuses, queryClient, t]);
 
   const installServer = useCallback(
     async (language: string): Promise<void> => {
@@ -251,11 +261,10 @@ export function LspSection(): ReactNode {
         await ipc.lspInstall(language);
         // Outcome arrives via the global lsp://install done event (toast +
         // inline-state reset); the invoke result is intentionally not used.
-      } catch (e) {
-        // Same-language re-click and other failures surface through the done
-        // event too; the local click state clears there. Fall back on error
-        // here only for environments without the event channel.
-        toast.error(describeError(e));
+        // The invoke promise rejects on failure too — no toast here: the done
+        // event is the single outcome channel, otherwise every failed install
+        // surfaces two identical error toasts (event + invoke fallback).
+      } catch {
         setClickedInstall(null);
         setInstallProgress(null);
       }
@@ -330,6 +339,13 @@ export function LspSection(): ReactNode {
           const status = statuses.find((s) => s.language === cfg.language)?.status ?? "not_started";
           const kind = classifyStatus(status);
           const source: SourceKind = sources[cfg.language] ?? "default";
+          // Server already in place: a probe-confirmed autodetect, or a
+          // registered user config (github-release installs register the
+          // extracted binary as user config — outside PATH, so redetect
+          // never sees it). Re-installing the registry default would not
+          // take effect under a user config anyway (user > autodetected >
+          // default precedence).
+          const installed = source === "autodetected" || source === "user";
           return (
             <div
               key={cfg.language}
@@ -369,11 +385,15 @@ export function LspSection(): ReactNode {
                   <button
                     type="button"
                     onClick={() => void installServer(cfg.language)}
-                    disabled={installing !== null}
+                    disabled={installing !== null || installed}
                     className="rounded border border-ink-muted/40 px-2 py-0.5 text-xs text-ink-muted hover:bg-ink-muted/10 disabled:cursor-not-allowed disabled:opacity-40"
                     title={t("settings.lsp.installHint")}
                   >
-                    {installing === cfg.language ? t("settings.lsp.installing") : t("settings.lsp.install")}
+                    {installing === cfg.language
+                      ? t("settings.lsp.installing")
+                      : installed
+                        ? t("settings.lsp.installed")
+                        : t("settings.lsp.install")}
                   </button>
                   {installing === cfg.language && installProgress !== null && (
                     <span className="text-xs text-ink-muted" aria-live="polite">

@@ -900,6 +900,7 @@
       "logsEmpty": "暂无日志输出",
       "install": "安装",
       "installing": "安装中…",
+      "installed": "已安装",
       "index": "生成 SCIP 索引",
       "indexing": "索引生成中…",
       "indexDone": "索引已构建（{{documents}} 个文件）",
