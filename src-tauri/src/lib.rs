@@ -508,6 +508,18 @@ pub fn cleanup_old_logs(log_dir: &std::path::Path, keep_days: u64) -> usize {
 /// Persists every panic (any thread) to `%TEMP%\nuomi-panic.log` before the
 /// default handler prints it. A vanishing window with no console attached
 /// loses the panic text otherwise — the log is the only forensic trail left.
+/// Strip characters Tauri rejects in event names (anything outside
+/// alphanumeric, `-`, `/`, `:`, `_`). LSP methods like `$/progress` carry a
+/// `$` which makes `app.emit` fail for every notification — the sanitized
+/// tail rides as the event name while the original method stays in the
+/// payload for consumers that need to filter on it.
+fn event_name_part(method: &str) -> String {
+    method
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | ':' | '_'))
+        .collect()
+}
+
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -644,7 +656,7 @@ async fn boot_and_wire(
                 loop {
                     let notifications = manager.drain_notifications().await;
                     for (lang, notif) in notifications {
-                        let event_name = format!("lsp://{}", notif.method);
+                        let event_name = format!("lsp://{}", event_name_part(&notif.method));
                         let payload = serde_json::json!({
                             "language": lang.as_str(),
                             "method": notif.method,
@@ -833,5 +845,23 @@ mod log_cleanup_tests {
         std::fs::create_dir(&fake).unwrap();
         assert_eq!(cleanup_old_logs(dir.path(), 14), 0);
         assert!(fake.is_dir());
+    }
+}
+
+#[cfg(test)]
+mod event_name_tests {
+    use super::*;
+
+    #[test]
+    fn event_name_strips_chars_tauri_rejects() {
+        assert_eq!(event_name_part("$/progress"), "progress");
+        assert_eq!(
+            event_name_part("textDocument/publishDiagnostics"),
+            "textDocument/publishDiagnostics"
+        );
+        assert_eq!(event_name_part("window/showMessage"), "window/showMessage");
+        assert_eq!(event_name_part(""), "");
+        assert_eq!(event_name_part("$$$"), "");
+        assert_eq!(event_name_part("a$b_c-d/e:f"), "ab_c-d/e:f");
     }
 }

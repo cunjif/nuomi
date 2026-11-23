@@ -560,6 +560,7 @@ pub async fn impl_lsp_install(
 ) -> Result<LspInstallReportDto, IpcError> {
     use tauri::Emitter;
     let lang = LspLanguageId::new(language.clone());
+    tracing::info!(language = %language, "lsp install requested");
     let emit_progress = |p: &nuomi_core::lsp::installer::InstallProgress| {
         let event = match p {
             nuomi_core::lsp::installer::InstallProgress::Stage { .. } => {
@@ -579,6 +580,13 @@ pub async fn impl_lsp_install(
         .await;
     match &result {
         Ok(report) => {
+            tracing::info!(
+                language = %language,
+                server = %report.server_id,
+                version = %report.version,
+                command = %report.command,
+                "lsp install finished"
+            );
             let _ = app.emit(
                 "lsp://install",
                 &LspInstallEventDto::Done {
@@ -591,6 +599,7 @@ pub async fn impl_lsp_install(
             );
         }
         Err(e) => {
+            tracing::warn!(language = %language, error = %e, "lsp install failed");
             let _ = app.emit(
                 "lsp://install",
                 &LspInstallEventDto::Done {

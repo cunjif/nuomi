@@ -76,7 +76,9 @@ export function useLspStatusBadge(language: string | null): LspStatusBadge {
           language: string;
           method: string;
           params: { token?: string; value?: { kind?: string; percentage?: number } };
-        }>("lsp://$/progress", (e) => {
+        // Backend strips chars Tauri rejects in event names ($/progress →
+        // progress); the original method still rides in the payload.
+        }>("lsp://progress", (e) => {
           if (e.payload.language !== language) return;
           const value = e.payload.params?.value;
           if (value === undefined || value === null) return;
