@@ -76,6 +76,11 @@ install = { source = "github-release", repo = "rust-lang/rust-analyzer" }
 [servers.clangd]
 languages = ["c", "cpp"]
 command = "clangd"
+# Official distribution: clangd-{windows|mac|linux}-{ver}.zip (no rust host
+# triple, no arm64 mac variant). The zip unpacks clangd_{ver}/bin/clangd.exe
+# — resolved by the installer's nested-binary walk. No sha256 pin: the tag
+# moves, and GitHub's per-asset digest is not part of the registry contract.
+install = { source = "github-release", repo = "clangd/clangd", asset_glob = "clangd-*.zip" }
 
 [servers.vscode-html]
 languages = ["html"]

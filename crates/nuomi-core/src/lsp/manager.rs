@@ -1543,16 +1543,18 @@ mod tests {
 
     #[tokio::test]
     async fn install_server_releases_inflight_on_failure() {
-        // clangd has no scripted install → install fails fast with no network,
-        // but the in-flight marker must still be released on the error path
-        // (and the post-install redetect must not fire).
+        // An unknown language has no registry default → install fails fast
+        // with no network, but the in-flight marker must still be released
+        // on the error path (and the post-install redetect must not fire).
+        // (Formerly used clangd back when it had no scripted install; every
+        // language default is scripted-installable now.)
         let mgr = LspManager::new();
-        let lang = LspLanguageId::new("c");
+        let lang = LspLanguageId::new("bogus-language");
         let err = mgr
             .install_server(&lang, Path::new("."), &|_| {})
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("no scripted install"), "{err}");
+        assert!(matches!(err, LspError::NotAvailable(ref l) if l == "bogus-language"));
         assert!(mgr.install_in_flight().await.is_empty());
     }
 

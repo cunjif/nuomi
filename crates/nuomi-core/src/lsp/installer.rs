@@ -284,7 +284,10 @@ async fn install_from_github(
         return jdtls_java_report(&dist_root, &tag, server);
     }
 
-    // The extracted artifact keeps the asset's base name (minus .gz/.zip).
+    // The extracted artifact keeps the asset's base name (minus .gz/.zip)
+    // for flat layouts; directory distributions unpack a nested tree
+    // (clangd zip: `clangd_{ver}/bin/clangd.exe`) and are resolved by
+    // walking the extraction for the registry command name.
     let base = asset
         .trim_end_matches(".gz")
         .trim_end_matches(".zip")
@@ -292,13 +295,18 @@ async fn install_from_github(
         .next()
         .unwrap_or(&asset)
         .to_string();
-    #[cfg(windows)]
-    let command = install_dir
-        .join(format!("{base}.exe"))
-        .to_string_lossy()
-        .into_owned();
-    #[cfg(not(windows))]
-    let command = install_dir.join(&base).to_string_lossy().into_owned();
+    let binary = locate_launch_binary(&install_dir, &base, &server.command)
+        .await
+        .ok_or_else(|| {
+            LspError::Protocol(format!(
+                "`{}` extraction incomplete: no `{base}` nor `{cmd}` binary under {}",
+                server.id,
+                install_dir.display(),
+                cmd = server.command,
+            ))
+        })?;
+    set_executable(&binary).await;
+    let command = binary.to_string_lossy().into_owned();
 
     Ok(InstallReport {
         server_id: server.id.clone(),
@@ -307,6 +315,56 @@ async fn install_from_github(
         args: server.args.clone(),
         install_dir: Some(install_dir),
     })
+}
+
+/// Locate the launch binary inside an extracted distribution. Flat assets
+/// land directly under `install_dir`: zip/bare binaries carry the asset base
+/// name with an `.exe` suffix on windows, while single-file `.gz` restores
+/// keep the asset base name verbatim (no suffix added by the gz branch).
+/// Directory distributions instead unpack `{name}/bin/{command}` — those are
+/// found by walking the extraction for the registry command name.
+/// The extraction is installer-owned, so the walk sees a bounded tree.
+async fn locate_launch_binary(install_dir: &Path, base: &str, command: &str) -> Option<PathBuf> {
+    let mut names: Vec<String> = Vec::new();
+    if cfg!(windows) {
+        names.push(format!("{base}.exe"));
+    }
+    names.push(base.to_string());
+    for name in &names {
+        let candidate = install_dir.join(name);
+        if tokio::fs::metadata(&candidate)
+            .await
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
+            return Some(candidate);
+        }
+    }
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    let wanted = format!("{command}{exe}");
+    let root = install_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || walk_for_file_sync(&root, &wanted))
+        .await
+        .unwrap_or(None)
+}
+
+/// Depth-first walk over an extracted distribution looking for a file whose
+/// name is exactly `wanted`. Sync I/O is fine: the tree was just written by
+/// this installer and holds a handful of entries.
+fn walk_for_file_sync(dir: &Path, wanted: &str) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if path.file_name().is_some_and(|n| n == wanted) {
+                return Some(path);
+            }
+        } else if path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    subdirs.iter().find_map(|d| walk_for_file_sync(d, wanted))
 }
 
 fn install_sha256(install: &RegistryInstall) -> Option<String> {
@@ -334,27 +392,32 @@ fn host_triple() -> &'static str {
     }
 }
 
-/// Platform keyword embedded in asset names that lack the rust host triple
-/// (redhat.java vsix assets: `java-windows-x64-...`, `java-darwin-arm64-...`).
-fn host_asset_hint() -> &'static str {
+/// Platform keywords embedded in asset names that lack the rust host triple,
+/// in priority order. The first entry keeps the existing precise form
+/// (redhat.java vsix: `java-windows-x64-...`, `java-darwin-arm64-...`);
+/// the tail entries match looser platform words so projects whose assets
+/// only carry an OS name still resolve (clangd: `clangd-windows-23.1.0.zip`,
+/// `clangd-mac-23.1.0.zip`, `clangd-linux-23.1.0.zip`).
+fn host_asset_hints() -> &'static [&'static str] {
     if cfg!(target_os = "windows") {
-        "windows-x64"
+        &["windows-x64", "windows"]
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "darwin-arm64"
+        &["darwin-arm64", "mac-arm64", "macos-arm64", "mac"]
     } else if cfg!(target_os = "macos") {
-        "darwin-x64"
+        &["darwin-x64", "mac-x64", "macos-x64", "mac"]
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        "linux-arm64"
+        &["linux-arm64", "linux-arm", "linux"]
     } else {
-        "linux-x64"
+        &["linux-x64", "linux"]
     }
 }
 
 /// Pick the release asset to download. `asset_glob` wins when declared
-/// (assets like redhat.java's `java-*.vsix` don't embed the rust host
-/// triple); otherwise fall back to host-triple matching. `sha256` sidecar
-/// assets are never picked. When a glob matches several platform variants,
-/// the one embedding the current host's keyword wins.
+/// (assets like redhat.java's `java-*.vsix` or clangd's `clangd-*.zip` don't
+/// embed the rust host triple); otherwise fall back to host-triple matching.
+/// `sha256` sidecar assets are never picked. When a glob matches several
+/// platform variants, the first keyword in [`host_asset_hints`] that any
+/// candidate embeds wins.
 fn pick_asset(assets: &[String], install: &RegistryInstall) -> Option<String> {
     if let Some(glob) = install.asset_glob.as_deref() {
         let matcher = globset::Glob::new(glob).ok()?.compile_matcher();
@@ -364,9 +427,10 @@ fn pick_asset(assets: &[String], install: &RegistryInstall) -> Option<String> {
             .cloned()
             .collect();
         if candidates.len() > 1 {
-            let hint = host_asset_hint();
-            if let Some(hit) = candidates.iter().find(|n| n.contains(hint)).cloned() {
-                return Some(hit);
+            for hint in host_asset_hints() {
+                if let Some(hit) = candidates.iter().find(|n| n.contains(hint)).cloned() {
+                    return Some(hit);
+                }
             }
         }
         return candidates.into_iter().next();
@@ -826,7 +890,7 @@ mod tests {
             "java-windows-x64-1.58.0-1114.vsix".to_string(),
         ];
         let picked = pick_asset(&assets, &install).unwrap();
-        assert!(picked.contains(host_asset_hint()), "picked {picked}");
+        assert!(picked.contains(host_asset_hints()[0]), "picked {picked}");
 
         // sha256 sidecars are never picked even when matching the glob.
         let with_sum = {
@@ -836,7 +900,7 @@ mod tests {
         };
         let picked2 = pick_asset(&with_sum, &install).unwrap();
         assert!(
-            picked2.contains(host_asset_hint()) && !picked2.contains("sha256"),
+            picked2.contains(host_asset_hints()[0]) && !picked2.contains("sha256"),
             "picked {picked2}"
         );
 
@@ -852,6 +916,84 @@ mod tests {
         assert_eq!(
             pick_asset(&triple_assets, &plain).unwrap(),
             format!("tool-{}-debug.zip", host_triple())
+        );
+    }
+
+    #[test]
+    fn pick_asset_resolves_clangd_platform_assets() {
+        // Real clangd release asset set: one zip per OS, a debug-symbols .7z
+        // and `clangd_indexing_tools-*` sidecars that must never be picked.
+        let install = RegistryInstall {
+            source: "github-release".into(),
+            package: None,
+            repo: Some("clangd/clangd".into()),
+            sha256: None,
+            asset_glob: Some("clangd-*.zip".into()),
+        };
+        let assets = vec![
+            "clangd-debug-symbols-windows-23.1.0.7z".to_string(),
+            "clangd-linux-23.1.0.zip".to_string(),
+            "clangd-mac-23.1.0.zip".to_string(),
+            "clangd-windows-23.1.0.zip".to_string(),
+            "clangd_indexing_tools-linux-23.1.0.zip".to_string(),
+            "clangd_indexing_tools-mac-23.1.0.zip".to_string(),
+            "clangd_indexing_tools-windows-23.1.0.zip".to_string(),
+        ];
+        let picked = pick_asset(&assets, &install).unwrap();
+        assert!(picked.starts_with("clangd-"), "picked {picked}");
+        assert!(!picked.contains("indexing"), "picked {picked}");
+        assert!(!picked.contains("debug-symbols"), "picked {picked}");
+        // The loose tail of host_asset_hints must discriminate the platform
+        // word (windows/mac/linux) even though assets lack the rust triple.
+        let platform_word = if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "mac"
+        } else {
+            "linux"
+        };
+        assert!(picked.contains(platform_word), "picked {picked}");
+    }
+
+    #[tokio::test]
+    async fn locate_launch_binary_finds_nested_and_flat_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // clangd-style nested distribution: clangd_{ver}/bin/clangd(.exe).
+        let nested = dir.path().join("clangd_23.1.0").join("bin");
+        std::fs::create_dir_all(&nested).unwrap();
+        let bin_name = if cfg!(windows) {
+            "clangd.exe"
+        } else {
+            "clangd"
+        };
+        let nested_bin = nested.join(bin_name);
+        std::fs::write(&nested_bin, b"binary").unwrap();
+        let hit = locate_launch_binary(dir.path(), "clangd-windows-23.1.0", "clangd")
+            .await
+            .unwrap();
+        assert_eq!(hit, nested_bin);
+
+        // Flat single-file .gz restore keeps the asset base name verbatim
+        // (no .exe added by the gz branch) — the regression the old hard
+        // coded `{base}.exe` join silently broke on windows.
+        let flat = dir.path().join("rust-analyzer-x86_64-pc-windows-msvc");
+        std::fs::write(&flat, b"binary").unwrap();
+        let hit2 = locate_launch_binary(
+            dir.path(),
+            "rust-analyzer-x86_64-pc-windows-msvc",
+            "rust-analyzer",
+        )
+        .await
+        .unwrap();
+        assert_eq!(hit2, flat);
+
+        // No binary anywhere → None rather than a fabricated path.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(
+            locate_launch_binary(empty.path(), "clangd-99.0.0", "clangd")
+                .await
+                .is_none()
         );
     }
 
@@ -995,8 +1137,9 @@ mod tests {
     #[tokio::test]
     async fn jdk_prerequisite_fails_fast_with_hint() {
         // Without java on PATH the jdk runtime check fires before anything
-        // else; with java present, the bogus flow proceeds to the github
-        // query and still errors (offline-safe double branch).
+        // else; with java present, the flow proceeds to the github query of
+        // a repo that does not exist and still errors — deterministic in
+        // both online and offline environments (never downloads anything).
         let server = RegistryServer {
             id: "jdtls".into(),
             languages: vec!["java".into()],
@@ -1006,7 +1149,7 @@ mod tests {
             install: Some(RegistryInstall {
                 source: "github-release".into(),
                 package: None,
-                repo: Some("redhat-developer/vscode-java".into()),
+                repo: Some("nuomi-nonexistent/bogus-repo".into()),
                 sha256: None,
                 asset_glob: Some("java-*.vsix".into()),
             }),
