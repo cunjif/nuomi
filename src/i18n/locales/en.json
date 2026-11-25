@@ -1163,7 +1163,9 @@
       "jumpBack": "Back (jump history)",
       "jumpForward": "Forward (jump history)",
       "goToTypeDefinition": "Go to Type Definition",
-      "goToImplementation": "Go to Implementations"
+      "goToImplementation": "Go to Implementations",
+      "goToDeclaration": "Go to Declaration",
+      "goToReferences": "Go to References"
     },
     "rename": {
       "menuLabel": "Rename Symbol",

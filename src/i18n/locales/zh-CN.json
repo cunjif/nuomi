@@ -1170,7 +1170,9 @@
       "jumpBack": "后退（跳转历史）",
       "jumpForward": "前进（跳转历史）",
       "goToTypeDefinition": "转到类型定义",
-      "goToImplementation": "转到实现"
+      "goToImplementation": "转到实现",
+      "goToDeclaration": "转到声明",
+      "goToReferences": "转到引用"
     },
     "rename": {
       "menuLabel": "重命名符号",
