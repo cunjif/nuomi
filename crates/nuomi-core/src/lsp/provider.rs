@@ -63,6 +63,11 @@ pub trait LanguageProvider: Send + Sync {
         req: &NavRequest,
         token: &CancellationToken,
     ) -> Result<Vec<LocationDto>, LspError>;
+    async fn declaration(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError>;
     async fn type_definition(
         &self,
         req: &NavRequest,
@@ -182,6 +187,18 @@ impl LanguageProvider for LspProvider {
         let raw = self
             .client
             .definition(&req.uri, req.line, req.character, token)
+            .await?;
+        Ok(parse_locations(&raw))
+    }
+
+    async fn declaration(
+        &self,
+        req: &NavRequest,
+        token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError> {
+        let raw = self
+            .client
+            .declaration(&req.uri, req.line, req.character, token)
             .await?;
         Ok(parse_locations(&raw))
     }

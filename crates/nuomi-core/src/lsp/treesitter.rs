@@ -348,6 +348,14 @@ impl LanguageProvider for TreeSitterProvider {
         Ok(Vec::new())
     }
 
+    async fn declaration(
+        &self,
+        _req: &NavRequest,
+        _token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError> {
+        Ok(Vec::new())
+    }
+
     async fn implementation(
         &self,
         _req: &NavRequest,

@@ -116,6 +116,16 @@ impl LanguageProvider for ScipProvider {
         Ok(Vec::new())
     }
 
+    async fn declaration(
+        &self,
+        _req: &NavRequest,
+        _token: &CancellationToken,
+    ) -> Result<Vec<LocationDto>, LspError> {
+        // SCIP does not distinguish declaration from definition in its
+        // relationship model; let LSP answer.
+        Ok(Vec::new())
+    }
+
     async fn implementation(
         &self,
         req: &NavRequest,

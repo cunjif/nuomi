@@ -351,6 +351,7 @@ impl LspClient {
                     "signatureHelp": { "signatureInformation": { "parameterInformation": { "labelOffsetSupport": true } } },
                     "synchronization": { "didSave": true, "willSave": false, "willSaveWaitUntil": false },
                     "definition": { "linkSupport": true },
+                    "declaration": { "linkSupport": true },
                     "references": {},
                     "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                     "formatting": {},
@@ -522,6 +523,25 @@ impl LspClient {
     ) -> Result<Value, LspError> {
         self.request_cancellable(
             "textDocument/definition",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+            }),
+            token,
+        )
+        .await
+    }
+
+    /// Request `textDocument/declaration`.
+    pub async fn declaration(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+        token: &CancellationToken,
+    ) -> Result<Value, LspError> {
+        self.request_cancellable(
+            "textDocument/declaration",
             json!({
                 "textDocument": { "uri": uri },
                 "position": { "line": line, "character": character },

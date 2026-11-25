@@ -108,6 +108,7 @@ pub async fn first_non_empty_locations(
     for p in supporting(&list) {
         let result = match kind {
             LocationKind::Definition => p.definition(req, token).await,
+            LocationKind::Declaration => p.declaration(req, token).await,
             LocationKind::TypeDefinition => p.type_definition(req, token).await,
             LocationKind::Implementation => p.implementation(req, token).await,
         };
@@ -127,6 +128,7 @@ pub async fn first_non_empty_locations(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocationKind {
     Definition,
+    Declaration,
     TypeDefinition,
     Implementation,
 }
@@ -323,6 +325,13 @@ mod tests {
             }))
         }
         async fn definition(
+            &self,
+            _req: &NavRequest,
+            _token: &CancellationToken,
+        ) -> Result<Vec<LocationDto>, LspError> {
+            Ok(self.locations.clone())
+        }
+        async fn declaration(
             &self,
             _req: &NavRequest,
             _token: &CancellationToken,
