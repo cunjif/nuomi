@@ -342,8 +342,30 @@ export function makeDefinitionProvider(monaco: typeof Monaco, language: string):
         cancelRequest(id);
         return undefined;
       }
-      if (result.items.length === 0) return undefined;
-      return navLocationsToMonaco(monaco, result.items);
+      if (result.items.length > 0) {
+        return navLocationsToMonaco(monaco, result.items);
+      }
+      // Ctrl+Click smart fallback: when definition returns empty (e.g. on an
+      // interface method), try implementation — mirrors VSCode behavior where
+      // Ctrl+Click on an interface jumps to the concrete implementation.
+      if (token.isCancellationRequested) return undefined;
+      const implId = nextReqId();
+      token.onCancellationRequested(() => cancelRequest(implId));
+      const implResult = await withTimeout(
+        ipc.lspImplementation(language, ctx.rootUri, ctx.docUri, {
+          id: implId,
+          seq: seqOfDoc(model.uri.toString()),
+          line: position.lineNumber - 1,
+          character: position.column - 1,
+        }),
+        NAVIGATION_TIMEOUT_MS,
+      );
+      if (implResult === null) {
+        cancelRequest(implId);
+        return undefined;
+      }
+      if (implResult.items.length === 0) return undefined;
+      return navLocationsToMonaco(monaco, implResult.items);
     },
   };
 }
@@ -1148,6 +1170,37 @@ export function makeImplementationProvider(monaco: typeof Monaco, language: stri
   };
 }
 
+export function makeDeclarationProvider(monaco: typeof Monaco, language: string): Monaco.languages.DeclarationProvider {
+  return {
+    async provideDeclaration(model, position, token): Promise<Monaco.languages.Definition | undefined> {
+      if (lspBlocked(language)) return undefined;
+      const ctx = await resolveDocContext(model);
+      if (ctx === null) return undefined;
+      const id = nextReqId();
+      token.onCancellationRequested(() => cancelRequest(id));
+      const result = await withTimeout(
+        ipc.lspDeclaration(language, ctx.rootUri, ctx.docUri, {
+          id,
+          seq: seqOfDoc(model.uri.toString()),
+          line: position.lineNumber - 1,
+          character: position.column - 1,
+        }),
+        NAVIGATION_TIMEOUT_MS,
+      );
+      if (result === null) {
+        cancelRequest(id);
+        return undefined;
+      }
+      const locations = safeLocations(result.items);
+      if (locations.length === 0) return undefined;
+      return locations.map((loc) => ({
+        uri: monaco.Uri.parse(loc.uri),
+        range: lspRangeToMonaco(monaco, loc.range),
+      }));
+    },
+  };
+}
+
 /** Monaco marker severity → LSP diagnostic severity (8/4/2/1 → 1/2/3/4). */
 function markerSeverityToLsp(severity: Monaco.MarkerSeverity): number {
   if (severity >= 8) return 1;
@@ -1337,6 +1390,7 @@ export const lspBridgeExtension = {
       ctx.registerSignatureHelpProvider(language, makeSignatureHelpProvider(language));
       ctx.registerHoverProvider(language, makeHoverProvider(language));
       ctx.registerDefinitionProvider(language, makeDefinitionProvider(ctx.monaco ?? ({} as typeof Monaco), language));
+      ctx.registerDeclarationProvider(language, makeDeclarationProvider(ctx.monaco ?? ({} as typeof Monaco), language));
       ctx.registerReferenceProvider(language, makeReferenceProvider(ctx.monaco ?? ({} as typeof Monaco), language));
       ctx.registerDocumentSymbolProvider(language, makeDocumentSymbolProvider(language));
       ctx.registerTypeDefinitionProvider(language, makeTypeDefinitionProvider(ctx.monaco ?? ({} as typeof Monaco), language));
@@ -1385,6 +1439,23 @@ export const lspBridgeExtension = {
             void editor.getAction("editor.action.goToImplementation")?.run();
           },
         });
+        editor.addAction({
+          id: "nuomi.goToDeclaration",
+          label: i18n.t("editor.nav.goToDeclaration"),
+          contextMenuGroupId: "navigation",
+          run: () => {
+            void editor.getAction("editor.action.goToDeclaration")?.run();
+          },
+        });
+        editor.addAction({
+          id: "nuomi.goToReferences",
+          label: i18n.t("editor.nav.goToReferences"),
+          keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F12],
+          contextMenuGroupId: "navigation",
+          run: () => {
+            void editor.getAction("editor.action.goToReferences")?.run();
+          },
+        });
       }
     });
     ctx.registerOverlay({ id: `${EXT_ID}.diagnostics`, Component: LspDiagnosticsListener });
@@ -1395,6 +1466,7 @@ export const lspBridgeExtension = {
     ctx.reportCapability("lsp.signatureHelp");
     ctx.reportCapability("lsp.hover");
     ctx.reportCapability("lsp.definition");
+    ctx.reportCapability("lsp.declaration");
     ctx.reportCapability("lsp.references");
     ctx.reportCapability("lsp.documentSymbol");
     ctx.reportCapability("lsp.rename");

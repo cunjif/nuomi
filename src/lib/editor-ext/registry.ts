@@ -24,7 +24,7 @@ import { ipc } from "../ipc/client";
 interface QueuedMonacoProvider {
   extId: string;
   language: string;
-  kind: "hover" | "definition" | "reference" | "formatting" | "completion" | "signatureHelp" | "documentSymbol" | "typeDefinition" | "implementation" | "codeAction";
+  kind: "hover" | "definition" | "declaration" | "reference" | "formatting" | "completion" | "signatureHelp" | "documentSymbol" | "typeDefinition" | "implementation" | "codeAction";
   // Monaco provider interfaces are structural; kept loose here because the
   // queue is flushed against the real Monaco namespace only.
   provider: unknown;
@@ -320,6 +320,9 @@ function makeContext(extId: string, monaco: typeof Monaco | null, editor: Monaco
     registerDefinitionProvider(language, provider) {
       monacoQueue.push({ extId, language, kind: "definition", provider });
     },
+    registerDeclarationProvider(language, provider) {
+      monacoQueue.push({ extId, language, kind: "declaration", provider });
+    },
     registerReferenceProvider(language, provider) {
       monacoQueue.push({ extId, language, kind: "reference", provider });
     },
@@ -393,6 +396,7 @@ export function attachMonacoProviders(
       hoverLangs.push(q.language);
     }
     else if (q.kind === "definition") monaco.languages.registerDefinitionProvider(q.language, q.provider as Monaco.languages.DefinitionProvider);
+    else if (q.kind === "declaration") monaco.languages.registerDeclarationProvider(q.language, q.provider as Monaco.languages.DeclarationProvider);
     else if (q.kind === "reference") monaco.languages.registerReferenceProvider(q.language, q.provider as Monaco.languages.ReferenceProvider);
     else if (q.kind === "documentSymbol") monaco.languages.registerDocumentSymbolProvider(q.language, q.provider as Monaco.languages.DocumentSymbolProvider);
     else if (q.kind === "typeDefinition") monaco.languages.registerTypeDefinitionProvider(q.language, q.provider as Monaco.languages.TypeDefinitionProvider);

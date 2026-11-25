@@ -123,6 +123,7 @@ export interface EditorExtContext {
   readonly editor: Monaco.editor.IStandaloneCodeEditor | null;
   registerHoverProvider(language: string, provider: Monaco.languages.HoverProvider): void;
   registerDefinitionProvider(language: string, provider: Monaco.languages.DefinitionProvider): void;
+  registerDeclarationProvider(language: string, provider: Monaco.languages.DeclarationProvider): void;
   registerReferenceProvider(language: string, provider: Monaco.languages.ReferenceProvider): void;
   registerDocumentSymbolProvider(language: string, provider: Monaco.languages.DocumentSymbolProvider): void;
   registerTypeDefinitionProvider(language: string, provider: Monaco.languages.TypeDefinitionProvider): void;
