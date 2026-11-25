@@ -2457,6 +2457,18 @@ pub async fn lsp_type_definition(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn lsp_declaration(
+    state: tauri::State<'_, AppState>,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: lsp_commands::LspPosReq,
+) -> Result<Option<lsp_commands::LspNavLocationsDto>, IpcError> {
+    lsp_commands::impl_lsp_declaration(&state, language, root_uri, uri, req).await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn lsp_implementation(
     state: tauri::State<'_, AppState>,
     language: String,

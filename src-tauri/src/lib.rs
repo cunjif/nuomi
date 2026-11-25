@@ -282,6 +282,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         tauri_cmds::lsp_completion,
         tauri_cmds::lsp_hover,
         tauri_cmds::lsp_definition,
+        tauri_cmds::lsp_declaration,
         tauri_cmds::lsp_references,
         tauri_cmds::lsp_references_stream,
         tauri_cmds::lsp_signature_help,

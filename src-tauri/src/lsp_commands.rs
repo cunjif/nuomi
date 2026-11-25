@@ -1054,6 +1054,24 @@ pub async fn impl_lsp_definition(
     .await
 }
 
+pub async fn impl_lsp_declaration(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+    req: LspPosReq,
+) -> Result<Option<LspNavLocationsDto>, IpcError> {
+    nav_locations_command(
+        state,
+        language,
+        root_uri,
+        uri,
+        req,
+        LocationKind::Declaration,
+    )
+    .await
+}
+
 pub async fn impl_lsp_type_definition(
     state: &AppState,
     language: String,

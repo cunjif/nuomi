@@ -2000,6 +2000,14 @@ async lspDefinition(language: string, rootUri: string, uri: string, req: LspPosR
     else return { status: "error", error: e  as any };
 }
 },
+async lspDeclaration(language: string, rootUri: string, uri: string, req: LspPosReq) : Promise<Result<LspNavLocationsDto | null, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_declaration", { language, rootUri, uri, req }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async lspReferences(language: string, rootUri: string, uri: string, req: LspPosReq) : Promise<Result<LspNavLocationsDto, IpcError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("lsp_references", { language, rootUri, uri, req }) };

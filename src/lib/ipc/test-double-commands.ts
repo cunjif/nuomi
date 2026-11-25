@@ -2220,6 +2220,9 @@ export function testDoubleCommands(): CommandSet {
     async lspDefinition(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
       return ok(null as LspNavLocationsDto | null);
     },
+    async lspDeclaration(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
+      return ok(null as LspNavLocationsDto | null);
+    },
     async lspReferences(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
       return ok({ source: "lsp", precision: "precise", items: [] } as LspNavLocationsDto);
     },
