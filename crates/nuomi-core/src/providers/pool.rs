@@ -176,7 +176,12 @@ async fn load_enabled_base_urls(
             if !crate::domain::entities::ProviderSettings::from_params(&p.params).enabled {
                 continue;
             }
-            let url = p.base_url.trim().trim_end_matches('/').to_string();
+            let url = match p.protocol {
+                crate::domain::ProviderProtocol::SenseNova => {
+                    super::sensenova_base_url(p.base_url.trim())
+                }
+                _ => p.base_url.trim().trim_end_matches('/').to_string(),
+            };
             if url.is_empty() || !seen.insert(url.clone()) {
                 continue;
             }
