@@ -326,9 +326,16 @@ impl AppState {
             total_ms = boot_started.elapsed().as_millis() as u64,
             "AppState boot complete"
         );
+        // ADR-0035: hand the SDK registry to the LSP manager so detection
+        // delegates to registered LanguageDetector strategies instead of the
+        // legacy hardcoded match dispatch.
+        let sdk_registry = kernel.sdk_registry();
         Ok(Self {
             kernel: Arc::new(kernel),
-            lsp_manager: Arc::new(LspManager::with_db(PathBuf::from(db_path.to_string()))),
+            lsp_manager: Arc::new(
+                LspManager::with_db(PathBuf::from(db_path.to_string()))
+                    .with_sdk_registry(sdk_registry),
+            ),
             db_path,
             workspace_root: std::sync::Arc::new(std::sync::RwLock::new(workspace_root)),
             workspace_env_configured,

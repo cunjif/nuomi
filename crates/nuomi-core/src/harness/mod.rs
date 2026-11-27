@@ -6,6 +6,7 @@
 //! order, then `start`ed in the same order; shutdown disposes in reverse order.
 
 pub mod bus;
+pub mod config_bridge;
 pub mod context;
 pub mod editor_bridge;
 pub mod kernel;
@@ -13,6 +14,7 @@ pub mod plugin;
 pub mod sideload;
 
 pub use bus::{Event, EventBus, EventRejected, Flow, WaterfallHandler};
+pub use config_bridge::ConfigBridgeRegistry;
 pub use context::{Context, Disposer, EffectGuard};
 pub use editor_bridge::EditorBridgeRegistry;
 pub use kernel::Kernel;

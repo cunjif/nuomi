@@ -1385,6 +1385,7 @@ export function testDoubleCommands(): CommandSet {
         hooks: [],
         events: [],
         editor: null,
+        hasConfig: false,
         permissions: { fsRead: [], fsWrite: [], network: [], shell: false },
       });
     },
@@ -1395,6 +1396,9 @@ export function testDoubleCommands(): CommandSet {
       return ok(null);
     },
     async pluginEditorCall(_pluginId: string, _method: string, _params: JsonValue) {
+      return err("plugin_not_loaded", "test double: no live plugin process");
+    },
+    async pluginConfigCall(_pluginId: string, _method: string, _params: JsonValue) {
       return err("plugin_not_loaded", "test double: no live plugin process");
     },
     async appSettingGet(key: string) {
@@ -2264,6 +2268,12 @@ export function testDoubleCommands(): CommandSet {
     },
     async lspDidSave(_language: string, _rootUri: string, _uri: string, _text: string) {
       return ok(null);
+    },
+    async sdkListConfigs() {
+      return ok([]);
+    },
+    async sdkListBuilds() {
+      return ok([]);
     },
   };
   return cmds;

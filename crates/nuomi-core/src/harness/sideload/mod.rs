@@ -24,11 +24,16 @@ use tokio::io::BufReader;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
+use super::config_bridge::{ConfigBridgeRegistry, ConfigRpc};
 use super::editor_bridge::{EditorBridgeRegistry, EditorRpc};
 use super::{Context, HarnessError, Plugin};
+use crate::lsp::types::LspServerConfig;
 use crate::plugins::hooks::{HookDecision, HookRegistry};
 use crate::plugins::tools::{Tool, ToolRegistry};
 use crate::providers::ToolDef;
+use crate::sdk::{
+    BuildConfig, LanguageDetector, LspContribution, RuntimeConfig, SdkEntry, SdkRegistry, SdkSource,
+};
 
 pub use install::{install_into, uninstall_from, user_plugins_dir, InstallError};
 pub use loader::{apply_to_report, scan, LoadOutcome, SourceKind};
@@ -138,6 +143,85 @@ fn format_stderr_tail(process: &PluginProcess) -> String {
     )
 }
 
+/// Transport-agnostic surface for the `sdk/detect` RPC (ADR-0035). Kept
+/// separate from `LanguageDetector` because the RPC is async while the
+/// detector trait is sync; `NppLanguageDetector` bridges the two.
+#[async_trait]
+trait SdkDetectRpc: Send + Sync {
+    async fn detect_request(&self, language: &str) -> Result<Value, HarnessError>;
+}
+
+#[async_trait]
+impl<R, W> SdkDetectRpc for NppConnection<R, W>
+where
+    R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    async fn detect_request(&self, language: &str) -> Result<Value, HarnessError> {
+        self.request("sdk/detect", json!({ "language": language }))
+            .await
+    }
+}
+
+/// NPP-backed `LanguageDetector`: asks a side-loaded plugin to probe for an
+/// available LSP server via the `sdk/detect` RPC method (ADR-0035).
+struct NppLanguageDetector {
+    language: String,
+    conn: Arc<dyn SdkDetectRpc>,
+    plugin_id: String,
+}
+
+impl LanguageDetector for NppLanguageDetector {
+    fn language(&self) -> &str {
+        &self.language
+    }
+
+    fn detect(&self) -> Option<LspServerConfig> {
+        // Synchronous trait; block on the NPP request via a runtime handle.
+        // The detector is called from `detect_config_with_registry` which is
+        // already async, but the trait itself is sync (matching the built-in
+        // detectors). We use `tokio::task::block_in_place` to avoid reentrant
+        // runtime panics when called from within a tokio context.
+        let conn = Arc::clone(&self.conn);
+        let language = self.language.clone();
+        let plugin_id = self.plugin_id.clone();
+        let result = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                match tokio::time::timeout(HOOK_TIMEOUT, conn.detect_request(&language)).await {
+                    Err(_) => {
+                        tracing::warn!(plugin = %plugin_id, "sdk/detect timed out");
+                        None
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(plugin = %plugin_id, "sdk/detect failed: {e}");
+                        None
+                    }
+                    Ok(Ok(result)) => {
+                        let command = result.get("command").and_then(Value::as_str)?;
+                        let args: Vec<String> = result
+                            .get("args")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some(
+                            LspServerConfig::new(
+                                crate::lsp::types::LspLanguageId::new(&self.language),
+                                command,
+                            )
+                            .with_args(args),
+                        )
+                    }
+                }
+            })
+        });
+        result
+    }
+}
+
 /// One side-loaded plugin: manifest + child process + NPP connection.
 pub struct SideloadedPlugin {
     manifest: PluginManifest,
@@ -147,6 +231,9 @@ pub struct SideloadedPlugin {
     /// Editor bridge handle captured at init (when the manifest declares an
     /// `[editor]` section); used by `dispose` to drop the bridge entry.
     editor_bridge: Mutex<Option<Arc<EditorBridgeRegistry>>>,
+    /// Config bridge handle captured at init (when the manifest declares a
+    /// `[config]` section); used by `dispose` to drop the bridge entry.
+    config_bridge: Mutex<Option<Arc<ConfigBridgeRegistry>>>,
 }
 
 impl SideloadedPlugin {
@@ -158,6 +245,7 @@ impl SideloadedPlugin {
             process: Mutex::new(None),
             conn: Mutex::new(None),
             editor_bridge: Mutex::new(None),
+            config_bridge: Mutex::new(None),
         }
     }
 
@@ -319,6 +407,26 @@ impl SideloadedPlugin {
         *self.editor_bridge.lock().await = Some(bridge);
     }
 
+    /// Registers the plugin on the config bridge when its manifest declares
+    /// a `[config]` section (ADR 0036). A missing bridge service is a warning,
+    /// not an error: config contributions are optional shell affordances.
+    async fn register_config_bridge(&self, ctx: &Context, conn: &Arc<dyn ConfigRpc>) {
+        if self.manifest.config.is_none() {
+            return;
+        }
+        let Some(bridge) = ctx.service::<ConfigBridgeRegistry>("config_bridge").await else {
+            tracing::warn!(
+                plugin = %self.manifest.id,
+                "manifest declares [config] but the config bridge service is missing; skipping"
+            );
+            return;
+        };
+        bridge
+            .register(self.manifest.id.clone(), Arc::clone(conn))
+            .await;
+        *self.config_bridge.lock().await = Some(bridge);
+    }
+
     /// Spawns forwarder tasks: bus topics matching the manifest patterns are
     /// pushed to the plugin as `event` notifications (fire-and-forget).
     async fn spawn_event_forwarders(&self, ctx: &Context, conn: &Arc<ChildNpp>) {
@@ -353,6 +461,81 @@ impl SideloadedPlugin {
             }
         });
     }
+
+    /// Registers SDK & runtime environment contributions from the manifest's
+    /// `[[sdk]]` section (ADR-0035). Each entry is converted to an `SdkEntry`
+    /// and registered in the `SdkRegistry`. For entries with an LSP sub-section,
+    /// an NPP-backed `LanguageDetector` is also registered so the plugin can
+    /// dynamically probe for available LSP servers via `sdk/detect`.
+    async fn register_sdk(&self, ctx: &Context, conn: &Arc<dyn SdkDetectRpc>) {
+        if self.manifest.sdk.is_empty() {
+            return;
+        }
+        // Qualifier must match BuiltinSdkPlugin::init's registration ("sdk").
+        let Some(registry) = ctx.service::<SdkRegistry>("sdk").await else {
+            tracing::warn!(
+                plugin = %self.manifest.id,
+                "manifest declares [[sdk]] but the SDK registry service is missing; skipping"
+            );
+            return;
+        };
+        let plugin_id = self.manifest.id.clone();
+        for contribution in &self.manifest.sdk {
+            let entry = SdkEntry {
+                language: contribution.language.clone(),
+                label: if contribution.label.is_empty() {
+                    contribution.language.clone()
+                } else {
+                    contribution.label.clone()
+                },
+                file_extensions: contribution.file_extensions.clone(),
+                runtime: contribution.runtime.as_ref().map(|r| RuntimeConfig {
+                    command: r.command.clone(),
+                    args: r.args.clone(),
+                    enabled: r.enabled,
+                    pre_run_command: r.pre_run_command.clone(),
+                    working_dir: r.working_dir.clone(),
+                    env_vars: r.env_vars.clone(),
+                }),
+                build: contribution.build.as_ref().map(|b| BuildConfig {
+                    command: b.command.clone(),
+                    args: b.args.clone(),
+                    pre_run_command: b.pre_run_command.clone(),
+                    working_dir: b.working_dir.clone(),
+                }),
+                lsp: contribution.lsp.as_ref().map(|l| LspContribution {
+                    server_command: l.server_command.clone(),
+                    server_args: l.server_args.clone(),
+                    install_source: l.install_source.clone(),
+                    install_repo: l.install_repo.clone(),
+                    install_package: l.install_package.clone(),
+                    asset_glob: l.asset_glob.clone(),
+                    requires_runtime: l.requires_runtime.clone(),
+                }),
+                source: SdkSource::Sideloaded(plugin_id.clone()),
+            };
+            registry.register_entry(entry).await;
+
+            if let Some(lsp) = &contribution.lsp {
+                // A declared static strategy probes host-side (no process
+                // round-trip); otherwise the plugin answers sdk/detect.
+                let detector: Arc<dyn LanguageDetector> = match &lsp.detection {
+                    Some(detection) => Arc::new(crate::sdk::CandidateDetector::new(
+                        contribution.language.clone(),
+                        detection.candidates.clone(),
+                        detection.env_bin_dirs.clone(),
+                        lsp.server_args.clone(),
+                    )),
+                    None => Arc::new(NppLanguageDetector {
+                        language: contribution.language.clone(),
+                        conn: Arc::clone(conn),
+                        plugin_id: plugin_id.clone(),
+                    }),
+                };
+                registry.register_detector(detector).await;
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -384,6 +567,10 @@ impl Plugin for SideloadedPlugin {
         self.register_hooks(ctx, &conn).await?;
         self.spawn_event_forwarders(ctx, &conn).await;
         self.register_editor_bridge(ctx, &conn).await;
+        let config_conn: Arc<dyn ConfigRpc> = conn.clone();
+        self.register_config_bridge(ctx, &config_conn).await;
+        let detect_conn: Arc<dyn SdkDetectRpc> = conn.clone();
+        self.register_sdk(ctx, &detect_conn).await;
         *self.process.lock().await = Some(process);
         *self.conn.lock().await = Some(conn);
         Ok(())
@@ -403,6 +590,9 @@ impl Plugin for SideloadedPlugin {
         let conn = self.conn.lock().await.take();
         let process = self.process.lock().await.take();
         if let Some(bridge) = self.editor_bridge.lock().await.take() {
+            bridge.remove(&self.manifest.id).await;
+        }
+        if let Some(bridge) = self.config_bridge.lock().await.take() {
             bridge.remove(&self.manifest.id).await;
         }
         if let Some(conn) = conn {
@@ -510,5 +700,100 @@ mod tests {
         ]});
         assert_eq!(extract_text(&result).unwrap(), "a\nb");
         assert!(extract_text(&json!({})).is_none());
+    }
+
+    /// Builds a SideloadedPlugin from a TOML body in a temp dir.
+    fn plugin_from_toml(body: &str) -> (SideloadedPlugin, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plugin.toml"), body).unwrap();
+        let manifest = PluginManifest::load(dir.path()).unwrap();
+        let plugin = SideloadedPlugin::new(manifest, dir.path().to_path_buf());
+        (plugin, dir)
+    }
+
+    /// Dead duplex-backed NPP connection — enough for registration paths that
+    /// only store the handle and never round-trip.
+    fn idle_conn() -> (Arc<dyn ConfigRpc>, Arc<dyn SdkDetectRpc>) {
+        let (host_read, _plugin_write) = tokio::io::duplex(64);
+        let (_plugin_read, host_write) = tokio::io::duplex(64);
+        let config: Arc<dyn ConfigRpc> = Arc::new(NppConnection::new(
+            tokio::io::BufReader::new(host_read),
+            host_write,
+        ));
+        let (host_read, _plugin_write) = tokio::io::duplex(64);
+        let (_plugin_read, host_write) = tokio::io::duplex(64);
+        let detect: Arc<dyn SdkDetectRpc> = Arc::new(NppConnection::new(
+            tokio::io::BufReader::new(host_read),
+            host_write,
+        ));
+        (config, detect)
+    }
+
+    const SDK_PLUGIN_TOML: &str = r#"
+id = "elixir-plugin"
+name = "Elixir"
+version = "0.1.0"
+api_version = 1
+entry = ["python", "plugin.py"]
+
+[[sdk]]
+language = "elixir"
+label = "Elixir"
+file_extensions = [".ex"]
+
+[sdk.runtime]
+command = "elixir"
+
+[sdk.lsp]
+server_command = "elixir-ls"
+"#;
+
+    #[tokio::test]
+    async fn sdk_manifest_entries_reach_the_registry() {
+        let (plugin, _dir) = plugin_from_toml(SDK_PLUGIN_TOML);
+        let ctx = Context::default();
+        let registry = Arc::new(SdkRegistry::new());
+        // Same qualifier BuiltinSdkPlugin::init uses.
+        ctx.register_service("sdk-builtin", "sdk", Arc::clone(&registry))
+            .await
+            .unwrap();
+
+        let (_config_conn, detect_conn) = idle_conn();
+        plugin.register_sdk(&ctx, &detect_conn).await;
+
+        let entry = registry
+            .entry("elixir")
+            .await
+            .expect("sideloaded [[sdk]] entry must land in the registry");
+        assert_eq!(entry.label, "Elixir");
+        assert_eq!(entry.source, SdkSource::Sideloaded("elixir-plugin".into()));
+        assert!(entry.runtime.is_some());
+        assert!(entry.lsp.is_some());
+        assert_eq!(registry.detector_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn config_manifest_registers_on_the_bridge() {
+        let (plugin, _dir) = plugin_from_toml(
+            r#"
+id = "config-plugin"
+name = "Configurable"
+version = "0.1.0"
+api_version = 1
+entry = ["python", "plugin.py"]
+
+[config]
+"#,
+        );
+        let ctx = Context::default();
+        let bridge = Arc::new(ConfigBridgeRegistry::new());
+        ctx.register_service("kernel", "config_bridge", Arc::clone(&bridge))
+            .await
+            .unwrap();
+
+        let (config_conn, _detect_conn) = idle_conn();
+        plugin.register_config_bridge(&ctx, &config_conn).await;
+
+        assert!(bridge.is_registered("config-plugin").await);
     }
 }

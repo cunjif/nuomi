@@ -1022,7 +1022,22 @@
     "pickZipTitle": "选择插件压缩包",
     "skippedTitle": "已跳过",
     "failedTitle": "加载失败",
-    "confirmUninstall": "确定卸载插件 {{name}}？"
+    "confirmUninstall": "确定卸载插件 {{name}}？",
+    "back": "返回",
+    "backToPlugins": "返回插件列表",
+    "configure": "配置",
+    "configTitle": "配置 {{name}}",
+    "noPluginSelected": "未选择插件",
+    "configLoadFailed": "配置加载失败：{{message}}",
+    "configSaved": "配置已保存",
+    "configSaveFailed": "配置保存失败：{{message}}",
+    "noConfigSchema": "该插件未提供配置项",
+    "save": "保存",
+    "saving": "保存中…",
+    "unsupportedFieldType": "不支持的字段类型：{{type}}",
+    "addItem": "添加一项",
+    "removeItem": "删除",
+    "requiredField": "此项必填"
   },
   "provider": {
     "heading": "服务商",

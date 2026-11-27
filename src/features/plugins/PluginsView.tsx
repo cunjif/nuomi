@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { describeError } from "../../i18n";
 import { ipc } from "../../lib/ipc/client";
 import { toast } from "../../lib/store/toastStore";
+import { useUiStore } from "../../lib/store/uiStore";
 import type { PluginInfoDto } from "../../lib/ipc/bindings.gen";
 import { Icon } from "../../components/ui/Icon/Icon";
 import {
@@ -144,6 +145,18 @@ function PluginCard({ plugin }: { plugin: PluginInfoDto }): ReactNode {
             <p className="mt-1 line-clamp-2 text-sm text-ink-muted">{plugin.description}</p>
           )}
         </div>
+        {plugin.hasConfig && (
+          <button
+            type="button"
+            onClick={() => {
+              useUiStore.getState().setPluginConfigId(plugin.id);
+              useUiStore.getState().setView("plugin-config");
+            }}
+            className="shrink-0 rounded-[12px_255px_15px_225px/225px_15px_255px_12px] border border-ink-muted/30 px-3 py-1 text-sm text-ink hover:bg-surface-overlay focus-visible:ring-2 focus-visible:ring-ink-accent"
+          >
+            {t("plugins.configure")}
+          </button>
+        )}
         {plugin.uninstallable && (
           <button
             type="button"

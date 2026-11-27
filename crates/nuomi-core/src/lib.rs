@@ -25,6 +25,7 @@ pub mod orchestrator;
 pub mod plugins;
 pub mod providers;
 pub mod sandbox;
+pub mod sdk;
 pub mod services;
 pub mod steward;
 pub mod store;

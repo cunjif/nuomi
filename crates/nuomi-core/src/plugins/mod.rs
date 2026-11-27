@@ -9,6 +9,7 @@ pub mod loop_engine;
 pub mod mcp;
 pub mod memory;
 pub mod sandbox;
+pub mod sdk_builtin;
 pub mod system_prompt;
 pub mod tools;
 
@@ -22,5 +23,6 @@ pub use loop_engine::{
 };
 pub use memory::{MemoryPlugin, MemoryService};
 pub use sandbox::{SandboxPlugin, SandboxService, DEFAULT_POLL_INTERVAL};
+pub use sdk_builtin::BuiltinSdkPlugin;
 pub use system_prompt::{SystemPromptPlugin, SystemPromptService};
 pub use tools::{Tool, ToolRegistry, ToolsPlugin};

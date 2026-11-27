@@ -25,13 +25,14 @@ use super::dto::{
 use super::editor_plugin::PluginHost;
 use super::mux;
 use super::provider::{LanguageProvider, LspProvider, NavRequest, WsSymbolRequest};
-use super::registry;
+use super::registry::{self, RegistryInstall, RegistryServer};
 use super::scip_index::{self as scip_mod, ScipIndex};
 use super::scip_provider::ScipProvider;
 use super::stack;
 use super::types::{LspLanguageId, LspServerConfig, LspServerStatus};
 use super::watcher;
 use super::LspError;
+use crate::sdk::{SdkEntry, SdkRegistry};
 
 /// Maximum number of concurrent LS processes.
 const MAX_CONCURRENT_LS: usize = 8;
@@ -142,6 +143,10 @@ pub struct LspManager {
     /// so re-clicking install for the same language fails fast instead of
     /// racing two install tasks into the same target dir.
     install_inflight: Mutex<HashSet<String>>,
+    /// SDK registry from the plugin kernel (ADR-0035). When set, LSP
+    /// detection delegates to registered `LanguageDetector` strategies
+    /// instead of the hardcoded match dispatch. `None` in tests/headless.
+    sdk_registry: Option<Arc<SdkRegistry>>,
 }
 
 impl LspManager {
@@ -161,7 +166,15 @@ impl LspManager {
             folder_state: Mutex::new(HashMap::new()),
             db_path: None,
             install_inflight: Mutex::new(HashSet::new()),
+            sdk_registry: None,
         }
+    }
+
+    /// Attaches an `SdkRegistry` (from the plugin kernel) so LSP detection
+    /// delegates to registered `LanguageDetector` strategies (ADR-0035).
+    pub fn with_sdk_registry(mut self, registry: Arc<SdkRegistry>) -> Self {
+        self.sdk_registry = Some(registry);
+        self
     }
 
     /// Creates a manager backed by a SQLite database for config persistence.
@@ -194,6 +207,7 @@ impl LspManager {
             folder_state: Mutex::new(HashMap::new()),
             db_path: Some(db_path),
             install_inflight: Mutex::new(HashSet::new()),
+            sdk_registry: None,
         }
     }
 
@@ -226,7 +240,9 @@ impl LspManager {
         }
         self.remove_persisted(KEY_AUTODETECT, language).await;
 
-        if let Some(cfg) = detector::detect_config(language) {
+        if let Some(cfg) =
+            detector::detect_config_with_registry(self.sdk_registry.as_ref(), language).await
+        {
             self.set_autodetected_config(language.clone(), cfg.clone())
                 .await;
             return Some(cfg);
@@ -297,7 +313,9 @@ impl LspManager {
                 return Some(cfg.clone());
             }
         }
-        if let Some(cfg) = detector::detect_config(language) {
+        if let Some(cfg) =
+            detector::detect_config_with_registry(self.sdk_registry.as_ref(), language).await
+        {
             self.set_autodetected_config(language.clone(), cfg.clone())
                 .await;
             return Some(cfg);
@@ -613,13 +631,26 @@ impl LspManager {
         on_progress: super::installer::InstallProgressFn<'_>,
     ) -> Result<super::installer::InstallReport, LspError> {
         let reg = registry::Registry::get();
-        let Some(server_id) = reg.default_server_id(language) else {
-            return Err(LspError::NotAvailable(language.to_string()));
+        // Compiled TOML declarations win; a plugin-contributed [[sdk.lsp]]
+        // install source is the fallback for languages the registry does not
+        // know (ADR-0035 §1, "builtin wins, sideloaded supplements").
+        let server = match reg
+            .default_server_id(language)
+            .and_then(|id| reg.server(id))
+        {
+            Some(server) => server.clone(),
+            None => {
+                let Some(sdk) = &self.sdk_registry else {
+                    return Err(LspError::NotAvailable(language.to_string()));
+                };
+                let Some(entry) = sdk.entry(language.as_str()).await else {
+                    return Err(LspError::NotAvailable(language.to_string()));
+                };
+                registry_server_from_sdk(&entry)
+                    .ok_or_else(|| LspError::NotAvailable(language.to_string()))?
+            }
         };
-        let server = reg
-            .server(server_id)
-            .ok_or_else(|| LspError::NotAvailable(server_id.to_string()))?;
-        let report = super::installer::install(server, dest_root, on_progress).await?;
+        let report = super::installer::install(&server, dest_root, on_progress).await?;
         if report.install_dir.is_some() {
             // Extracted outside PATH: register it as the user config. Args
             // come from the report (jdtls's java launch config differs from
@@ -755,6 +786,16 @@ impl LspManager {
         for cfg in registry::Registry::get().all_default_configs() {
             if !langs.contains(&cfg.language) {
                 langs.push(cfg.language);
+            }
+        }
+        // ADR-0035: plugin-contributed languages join the LSP settings list,
+        // so SDK and LSP surfaces share one language set.
+        if let Some(sdk) = &self.sdk_registry {
+            for lang in sdk.languages().await {
+                let id = LspLanguageId::new(lang);
+                if !langs.contains(&id) {
+                    langs.push(id);
+                }
             }
         }
         langs
@@ -1502,6 +1543,28 @@ impl Default for LspManager {
     }
 }
 
+/// Converts an SDK-contributed LSP section into the installer's registry
+/// shape (ADR-0035 §1). Detection-only entries (no `install_source`) are not
+/// installable and yield `None`.
+fn registry_server_from_sdk(entry: &SdkEntry) -> Option<RegistryServer> {
+    let lsp = entry.lsp.as_ref()?;
+    let install = RegistryInstall {
+        source: lsp.install_source.clone()?,
+        package: lsp.install_package.clone(),
+        repo: lsp.install_repo.clone(),
+        sha256: None,
+        asset_glob: lsp.asset_glob.clone(),
+    };
+    Some(RegistryServer {
+        id: format!("sdk:{}", entry.language),
+        languages: vec![entry.language.clone()],
+        command: lsp.server_command.clone(),
+        args: lsp.server_args.clone(),
+        requires_runtime: lsp.requires_runtime.clone(),
+        install: Some(install),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1513,6 +1576,57 @@ mod tests {
             mgr.status(&LspLanguageId::new("python")).await,
             LspServerStatus::NotStarted
         );
+    }
+
+    fn sdk_entry(lsp: Option<crate::sdk::LspContribution>) -> SdkEntry {
+        SdkEntry {
+            language: "elixir".into(),
+            label: "Elixir".into(),
+            file_extensions: vec![".ex".into()],
+            runtime: None,
+            build: None,
+            lsp,
+            source: crate::sdk::SdkSource::Sideloaded("elixir-plugin".into()),
+        }
+    }
+
+    #[test]
+    fn sdk_lsp_install_source_becomes_a_registry_server() {
+        let entry = sdk_entry(Some(crate::sdk::LspContribution {
+            server_command: "elixir-ls".into(),
+            server_args: vec!["--stdio".into()],
+            install_source: Some("github-release".into()),
+            install_repo: Some("elixir-lsp/elixir-ls".into()),
+            install_package: None,
+            asset_glob: Some("elixir-ls-*.zip".into()),
+            requires_runtime: Some("jdk".into()),
+        }));
+
+        let server = registry_server_from_sdk(&entry).expect("installable contribution");
+        assert_eq!(server.id, "sdk:elixir");
+        assert_eq!(server.languages, vec!["elixir"]);
+        assert_eq!(server.command, "elixir-ls");
+        assert_eq!(server.args, vec!["--stdio"]);
+        assert_eq!(server.requires_runtime.as_deref(), Some("jdk"));
+        let install = server.install.expect("install spec");
+        assert_eq!(install.source, "github-release");
+        assert_eq!(install.repo.as_deref(), Some("elixir-lsp/elixir-ls"));
+        assert_eq!(install.asset_glob.as_deref(), Some("elixir-ls-*.zip"));
+    }
+
+    #[test]
+    fn sdk_entry_without_install_source_is_not_installable() {
+        let entry = sdk_entry(Some(crate::sdk::LspContribution {
+            server_command: "elixir-ls".into(),
+            server_args: vec![],
+            install_source: None,
+            install_repo: None,
+            install_package: None,
+            asset_glob: None,
+            requires_runtime: None,
+        }));
+        assert!(registry_server_from_sdk(&entry).is_none());
+        assert!(registry_server_from_sdk(&sdk_entry(None)).is_none());
     }
 
     #[tokio::test]
@@ -1607,6 +1721,27 @@ mod tests {
             LspError::NotAvailable(_) => {}
             other => panic!("expected NotAvailable, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn known_languages_includes_sdk_registry_languages() {
+        let registry = Arc::new(SdkRegistry::new());
+        registry
+            .register_entry(SdkEntry {
+                language: "elixir".into(),
+                label: "Elixir".into(),
+                file_extensions: vec![],
+                runtime: None,
+                build: None,
+                lsp: None,
+                source: crate::sdk::SdkSource::Sideloaded("elixir-plugin".into()),
+            })
+            .await;
+        let mgr = LspManager::new().with_sdk_registry(registry);
+
+        let langs = mgr.known_languages().await;
+        assert!(langs.iter().any(|l| l.as_str() == "elixir"));
+        assert!(langs.iter().any(|l| l.as_str() == "python"));
     }
 
     #[tokio::test]

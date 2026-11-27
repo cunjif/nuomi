@@ -7,7 +7,7 @@ import { ipc } from "../ipc/client";
 import { measureAsync } from "../perf/metrics";
 import type { RunningTaskSummaryDto } from "../ipc/bindings.gen";
 
-export type View = "chat" | "board" | "trace" | "git" | "sandbox" | "approvals" | "scheduler" | "settings" | "plugins" | "steward";
+export type View = "chat" | "board" | "trace" | "git" | "sandbox" | "approvals" | "scheduler" | "settings" | "plugins" | "steward" | "plugin-config";
 
 /**
  * Which surface owns the main content area: the conversation view (whatever
@@ -376,6 +376,8 @@ interface UiState {
   conversationWorkspaceFilter: "all" | string;
   setConversationWorkspaceFilter: (filter: "all" | string) => void;
   setView: (view: View) => void;
+  pluginConfigId: string | null;
+  setPluginConfigId: (id: string | null) => void;
   setActiveArea: (area: ActiveArea) => void;
   settingsInitialTab: string | null;
   setSettingsInitialTab: (tab: string | null) => void;
@@ -563,6 +565,7 @@ interface UiState {
 
 export const useUiStore = create<UiState>((set, get) => ({
   view: "chat",
+  pluginConfigId: null,
   activeArea: "chat",
   theme: resolveInitialTheme(),
   selectedSessionId: null,
@@ -606,6 +609,7 @@ export const useUiStore = create<UiState>((set, get) => ({
    * to stay in it.
    */
   setView: (view) => set({ view, activeArea: "chat" }),
+  setPluginConfigId: (pluginConfigId) => set({ pluginConfigId }),
   setActiveArea: (activeArea) => set({ activeArea }),
   settingsInitialTab: null,
   setSettingsInitialTab: (settingsInitialTab) => set({ settingsInitialTab }),

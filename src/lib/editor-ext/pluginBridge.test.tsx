@@ -35,6 +35,7 @@ function pluginInfo(overrides: Partial<PluginInfoDto> = {}): PluginInfoDto {
     hooks: [],
     events: [],
     editor: null,
+    hasConfig: false,
     permissions: { fsRead: [], fsWrite: [], network: [], shell: false },
     ...overrides,
   };

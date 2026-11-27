@@ -142,6 +142,13 @@ fn default_overlay_height() -> u32 {
     240
 }
 
+/// The `[config]` section: declares the plugin provides a configuration page
+/// (ADR 0036). When present, the host shows a "Configure" button on the
+/// plugin card and the plugin must implement `config/schema`, `config/get`,
+/// `config/set` NPP methods. v1 is a presence-only flag.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ConfigSection {}
+
 /// The `[editor]` section: editor-extension contributions served over the
 /// additive NPP v1 methods `editor/hover` / `editor/symbols` / `editor/command`
 /// (host→plugin; see `editor_bridge.rs`). Declared capabilities are the
@@ -185,6 +192,97 @@ fn is_allowed_overlay_url(url: &str) -> bool {
     false
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// One `[[sdk]]` entry: declares a language runtime/build/LSP contribution
+/// (ADR-0035). A plugin may contribute multiple languages, each with
+/// optional runtime, build, and LSP sub-sections.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SdkContribution {
+    /// Language identifier (e.g. "python", "elixir").
+    pub language: String,
+    /// Human-readable label for UI display.
+    #[serde(default)]
+    pub label: String,
+    /// File extensions associated with this language.
+    #[serde(default)]
+    pub file_extensions: Vec<String>,
+    /// Runtime configuration (how to run code).
+    #[serde(default)]
+    pub runtime: Option<SdkRuntimeContribution>,
+    /// Build configuration (how to build/compile).
+    #[serde(default)]
+    pub build: Option<SdkBuildContribution>,
+    /// LSP configuration (server command, args, install source).
+    #[serde(default)]
+    pub lsp: Option<SdkLspContribution>,
+}
+
+/// `[sdk.runtime]` sub-section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SdkRuntimeContribution {
+    pub command: String,
+    #[serde(default)]
+    pub args: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub pre_run_command: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub env_vars: Vec<(String, String)>,
+}
+
+/// `[sdk.build]` sub-section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SdkBuildContribution {
+    pub command: String,
+    #[serde(default)]
+    pub args: String,
+    #[serde(default)]
+    pub pre_run_command: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+}
+
+/// `[sdk.lsp]` sub-section.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SdkLspContribution {
+    pub server_command: String,
+    #[serde(default)]
+    pub server_args: Vec<String>,
+    #[serde(default)]
+    pub install_source: Option<String>,
+    #[serde(default)]
+    pub install_repo: Option<String>,
+    #[serde(default)]
+    pub install_package: Option<String>,
+    #[serde(default)]
+    pub asset_glob: Option<String>,
+    #[serde(default)]
+    pub requires_runtime: Option<String>,
+    /// Optional host-side detection strategy (ADR-0035 §4). When present the
+    /// host probes these candidates itself instead of calling `sdk/detect`.
+    #[serde(default)]
+    pub detection: Option<SdkLspDetection>,
+}
+
+/// `[sdk.lsp.detection]` sub-section: a static detection strategy the host
+/// can execute without a process round-trip.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SdkLspDetection {
+    /// Commands to probe on `PATH`, in priority order.
+    #[serde(default)]
+    pub candidates: Vec<String>,
+    /// Environment variables holding additional bin directories to probe.
+    /// A variable may be a single directory or a PATH-style list.
+    #[serde(default)]
+    pub env_bin_dirs: Vec<String>,
+}
+
 /// The parsed manifest. Field order follows docs/plugins/plugin-format.md.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PluginManifest {
@@ -209,6 +307,13 @@ pub struct PluginManifest {
     pub events: Vec<EventSubscription>,
     #[serde(default)]
     pub editor: Option<EditorSection>,
+    /// ADR-0036: plugin configuration page. When present, the host shows a
+    /// "Configure" button and the plugin must implement config NPP methods.
+    #[serde(default)]
+    pub config: Option<ConfigSection>,
+    /// ADR-0035: SDK & runtime environment contributions.
+    #[serde(default)]
+    pub sdk: Vec<SdkContribution>,
     /// ADR-0025 §3 Slice 4: tracks which evolution snapshot produced this
     /// plugin. `None` for manually-installed plugins; `Some(id)` for
     /// self-evolution-generated plugins in `.nuomi/plugins/evolved/`.
@@ -259,6 +364,8 @@ impl PluginManifest {
             "hooks",
             "events",
             "editor",
+            "config",
+            "sdk",
         ];
         for key in table.keys() {
             if !KNOWN.contains(&key.as_str()) {
@@ -317,6 +424,49 @@ impl PluginManifest {
         }
         if let Some(editor) = &self.editor {
             self.validate_editor(editor)?;
+        }
+        for sdk in &self.sdk {
+            if sdk.language.trim().is_empty() {
+                return invalid("sdk language must not be empty");
+            }
+            if let Some(runtime) = &sdk.runtime {
+                if runtime.command.trim().is_empty() {
+                    return invalid(format!(
+                        "sdk.runtime.command for '{}' must not be empty",
+                        sdk.language
+                    ));
+                }
+            }
+            if let Some(build) = &sdk.build {
+                if build.command.trim().is_empty() {
+                    return invalid(format!(
+                        "sdk.build.command for '{}' must not be empty",
+                        sdk.language
+                    ));
+                }
+            }
+            if let Some(lsp) = &sdk.lsp {
+                if lsp.server_command.trim().is_empty() {
+                    return invalid(format!(
+                        "sdk.lsp.server_command for '{}' must not be empty",
+                        sdk.language
+                    ));
+                }
+                if let Some(detection) = &lsp.detection {
+                    let empty = detection
+                        .candidates
+                        .iter()
+                        .any(|candidate| candidate.trim().is_empty());
+                    if empty
+                        || (detection.candidates.is_empty() && detection.env_bin_dirs.is_empty())
+                    {
+                        return invalid(format!(
+                            "sdk.lsp.detection for '{}' needs non-empty candidates",
+                            sdk.language
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -631,5 +781,144 @@ url = "{url}"
                 if ok { "allowed" } else { "rejected" }
             );
         }
+    }
+
+    #[test]
+    fn parses_sdk_section() {
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest(
+            dir.path(),
+            r#"
+id = "elixir-plugin"
+name = "Elixir"
+version = "0.1.0"
+api_version = 1
+entry = ["python", "plugin.py"]
+[[sdk]]
+language = "elixir"
+label = "Elixir"
+file_extensions = [".ex", ".exs"]
+[sdk.runtime]
+command = "elixir"
+args = ""
+enabled = true
+[sdk.lsp]
+server_command = "elixir-ls"
+server_args = []
+install_source = "github-release"
+install_repo = "elixir-lsp/elixir-ls"
+"#,
+        );
+        let manifest = PluginManifest::load(dir.path()).unwrap();
+        assert_eq!(manifest.sdk.len(), 1);
+        let sdk = &manifest.sdk[0];
+        assert_eq!(sdk.language, "elixir");
+        assert_eq!(sdk.label, "Elixir");
+        assert_eq!(sdk.file_extensions, vec![".ex", ".exs"]);
+        assert!(sdk.runtime.is_some());
+        assert!(sdk.lsp.is_some());
+        assert!(sdk.build.is_none());
+        let runtime = sdk.runtime.as_ref().unwrap();
+        assert_eq!(runtime.command, "elixir");
+        let lsp = sdk.lsp.as_ref().unwrap();
+        assert_eq!(lsp.server_command, "elixir-ls");
+        assert_eq!(lsp.install_repo.as_deref(), Some("elixir-lsp/elixir-ls"));
+    }
+
+    #[test]
+    fn sdk_section_is_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest(
+            dir.path(),
+            r#"
+id = "plain"
+name = "P"
+version = "0.1.0"
+api_version = 1
+entry = ["run"]
+"#,
+        );
+        let manifest = PluginManifest::load(dir.path()).unwrap();
+        assert!(manifest.sdk.is_empty());
+    }
+
+    #[test]
+    fn sdk_runtime_command_must_not_be_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest(
+            dir.path(),
+            r#"
+id = "bad"
+name = "B"
+version = "0.1.0"
+api_version = 1
+entry = ["run"]
+[[sdk]]
+language = "python"
+[sdk.runtime]
+command = ""
+"#,
+        );
+        let err = PluginManifest::load(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn parses_sdk_lsp_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest(
+            dir.path(),
+            r#"
+id = "elixir-plugin"
+name = "Elixir"
+version = "0.1.0"
+api_version = 1
+entry = ["python", "plugin.py"]
+
+[[sdk]]
+language = "elixir"
+
+[sdk.lsp]
+server_command = "elixir-ls"
+
+[sdk.lsp.detection]
+candidates = ["elixir-ls", "language_server.sh"]
+env_bin_dirs = ["ELIXIR_LS_HOME"]
+"#,
+        );
+        let manifest = PluginManifest::load(dir.path()).unwrap();
+        let lsp = manifest.sdk[0].lsp.as_ref().unwrap();
+        let detection = lsp.detection.as_ref().unwrap();
+        assert_eq!(
+            detection.candidates,
+            vec!["elixir-ls", "language_server.sh"]
+        );
+        assert_eq!(detection.env_bin_dirs, vec!["ELIXIR_LS_HOME"]);
+    }
+
+    #[test]
+    fn sdk_lsp_detection_needs_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest(
+            dir.path(),
+            r#"
+id = "bad"
+name = "B"
+version = "0.1.0"
+api_version = 1
+entry = ["run"]
+
+[[sdk]]
+language = "elixir"
+
+[sdk.lsp]
+server_command = "elixir-ls"
+
+[sdk.lsp.detection]
+candidates = []
+"#,
+        );
+        let err = PluginManifest::load(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("sdk.lsp.detection"), "{err}");
     }
 }

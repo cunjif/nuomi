@@ -8869,6 +8869,8 @@ pub struct PluginInfoDto {
     /// Editor contributions (ADR 0010); `None` when the manifest has no
     /// `[editor]` section.
     editor: Option<EditorContributionDto>,
+    /// True when the manifest declares a `[config]` section (ADR 0036).
+    has_config: bool,
     permissions: PluginPermissionsDto,
 }
 
@@ -8905,6 +8907,7 @@ fn plugin_info_from_manifest(
             .editor
             .as_ref()
             .map(EditorContributionDto::from_manifest),
+        has_config: manifest.config.is_some(),
         permissions: PluginPermissionsDto {
             fs_read: manifest.permissions.fs.read.clone(),
             fs_write: manifest.permissions.fs.write.clone(),
@@ -8995,6 +8998,28 @@ pub async fn impl_plugin_editor_call(
         .kernel
         .context()
         .service::<nuomi_core::harness::EditorBridgeRegistry>("editor_bridge")
+        .await
+        .ok_or_else(|| IpcError::new("kernel_not_ready", "kernel is not booted yet"))?;
+    bridge
+        .call(&plugin_id, &method, params)
+        .await
+        .map_err(|e| IpcError::new("plugin_not_loaded", e.to_string()))
+}
+
+/// Forwards one config RPC to a side-loaded plugin's process over NPP
+/// (ADR 0036). Requires a booted kernel and a live plugin with [config]
+/// section; structured errors (`kernel_not_ready` / `plugin_not_loaded`)
+/// let the frontend degrade gracefully.
+pub async fn impl_plugin_config_call(
+    state: &AppState,
+    plugin_id: String,
+    method: String,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, IpcError> {
+    let bridge = state
+        .kernel
+        .context()
+        .service::<nuomi_core::harness::ConfigBridgeRegistry>("config_bridge")
         .await
         .ok_or_else(|| IpcError::new("kernel_not_ready", "kernel is not booted yet"))?;
     bridge

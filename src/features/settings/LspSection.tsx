@@ -7,7 +7,7 @@
  * use; the source label shows whether the effective config is user-edited,
  * auto-detected, or the hardcoded default.
  */
-import { useState, useEffect, useCallback, type ReactNode } from "react";
+import { useState, useEffect, useCallback, useMemo, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ipc } from "../../lib/ipc/client";
@@ -83,6 +83,20 @@ const SOURCE_I18N_KEY: Record<SourceKind, string> = {
 export function LspSection(): ReactNode {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  // ADR-0035: language labels come from the SdkRegistry when available, so
+  // plugin-contributed languages show their declared label instead of the raw
+  // id. The constant below stays as the pre-IPC fallback.
+  const sdkEntriesQuery = useQuery({
+    queryKey: ["sdk-entries"],
+    queryFn: () => ipc.sdkListConfigs(),
+  });
+  const languageLabels = useMemo(() => {
+    const labels: Record<string, string> = { ...LANGUAGE_LABELS };
+    for (const entry of sdkEntriesQuery.data ?? []) {
+      labels[entry.language] = entry.label;
+    }
+    return labels;
+  }, [sdkEntriesQuery.data]);
   const [configs, setConfigs] = useState<LspServerConfigDto[]>([]);
   const [statuses, setStatuses] = useState<LspServerStatusDto[]>([]);
   const [sources, setSources] = useState<Record<string, SourceKind>>({});
@@ -333,7 +347,7 @@ export function LspSection(): ReactNode {
 
       <div className="space-y-3">
         {configs.map((cfg) => {
-          const label = LANGUAGE_LABELS[cfg.language] ?? cfg.language;
+          const label = languageLabels[cfg.language] ?? cfg.language;
           const isSaving = saving === cfg.language;
           const isDetecting = detecting === cfg.language;
           const status = statuses.find((s) => s.language === cfg.language)?.status ?? "not_started";

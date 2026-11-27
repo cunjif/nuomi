@@ -258,6 +258,8 @@ export const ipc = {
   pluginOpenDir: () => unwrap(current.pluginOpenDir()),
   pluginEditorCall: (pluginId: string, method: string, params: JsonValue) =>
     unwrap(current.pluginEditorCall(pluginId, method, params)),
+  pluginConfigCall: (pluginId: string, method: string, params: JsonValue) =>
+    unwrap(current.pluginConfigCall(pluginId, method, params)),
   appSettingGet: (key: string) => unwrap(current.appSettingGet(key)),
   appSettingSet: (key: string, value: string) => unwrap(current.appSettingSet(key, value)),
   getViewScope: (surface: string) => unwrap(current.getViewScope(surface)),
@@ -475,6 +477,8 @@ export const ipc = {
   lspInstallStatus: () => unwrap(current.lspInstallStatus()),
   lspIndex: (language: string, rootUri: string) => unwrap(current.lspIndex(language, rootUri)),
   lspPluginsList: () => unwrap(current.lspPluginsList()),
+  sdkListConfigs: () => unwrap(current.sdkListConfigs()),
+  sdkListBuilds: () => unwrap(current.sdkListBuilds()),
   lspOpenVirtual: (language: string, rootUri: string, uri: string) =>
     unwrap(current.lspOpenVirtual(language, rootUri, uri)),
   lspPrepareCallHierarchy: (language: string, rootUri: string, uri: string, req: LspPosReq) =>

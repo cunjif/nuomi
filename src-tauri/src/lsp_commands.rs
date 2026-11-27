@@ -1435,3 +1435,158 @@ pub async fn impl_lsp_did_save(
         .await
         .map_err(IpcError::from)
 }
+
+// ---------- SDK commands (ADR-0035) ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum SdkSourceDto {
+    Builtin,
+    Sideloaded(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeConfigDto {
+    pub command: String,
+    pub args: String,
+    pub enabled: bool,
+    pub pre_run_command: Option<String>,
+    pub working_dir: Option<String>,
+    pub env_vars: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildConfigDto {
+    pub command: String,
+    pub args: String,
+    pub pre_run_command: Option<String>,
+    pub working_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LspContributionDto {
+    pub server_command: String,
+    pub server_args: Vec<String>,
+    pub install_source: Option<String>,
+    pub install_repo: Option<String>,
+    pub install_package: Option<String>,
+    pub asset_glob: Option<String>,
+    pub requires_runtime: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkEntryDto {
+    pub language: String,
+    pub label: String,
+    pub file_extensions: Vec<String>,
+    pub runtime: Option<RuntimeConfigDto>,
+    pub build: Option<BuildConfigDto>,
+    pub lsp: Option<LspContributionDto>,
+    pub source: SdkSourceDto,
+}
+
+pub async fn impl_sdk_list_configs(state: &AppState) -> Result<Vec<SdkEntryDto>, IpcError> {
+    let registry = state.kernel.sdk_registry();
+    let entries = registry.all_entries().await;
+    Ok(entries.into_iter().map(Into::into).collect())
+}
+
+impl From<nuomi_core::sdk::SdkEntry> for SdkEntryDto {
+    fn from(entry: nuomi_core::sdk::SdkEntry) -> Self {
+        Self {
+            language: entry.language,
+            label: entry.label,
+            file_extensions: entry.file_extensions,
+            runtime: entry.runtime.map(Into::into),
+            build: entry.build.map(Into::into),
+            lsp: entry.lsp.map(Into::into),
+            source: entry.source.into(),
+        }
+    }
+}
+
+impl From<nuomi_core::sdk::RuntimeConfig> for RuntimeConfigDto {
+    fn from(r: nuomi_core::sdk::RuntimeConfig) -> Self {
+        Self {
+            command: r.command,
+            args: r.args,
+            enabled: r.enabled,
+            pre_run_command: r.pre_run_command,
+            working_dir: r.working_dir,
+            env_vars: r.env_vars,
+        }
+    }
+}
+
+impl From<nuomi_core::sdk::BuildConfig> for BuildConfigDto {
+    fn from(b: nuomi_core::sdk::BuildConfig) -> Self {
+        Self {
+            command: b.command,
+            args: b.args,
+            pre_run_command: b.pre_run_command,
+            working_dir: b.working_dir,
+        }
+    }
+}
+
+impl From<nuomi_core::sdk::LspContribution> for LspContributionDto {
+    fn from(l: nuomi_core::sdk::LspContribution) -> Self {
+        Self {
+            server_command: l.server_command,
+            server_args: l.server_args,
+            install_source: l.install_source,
+            install_repo: l.install_repo,
+            install_package: l.install_package,
+            asset_glob: l.asset_glob,
+            requires_runtime: l.requires_runtime,
+        }
+    }
+}
+
+impl From<nuomi_core::sdk::SdkSource> for SdkSourceDto {
+    fn from(s: nuomi_core::sdk::SdkSource) -> Self {
+        match s {
+            nuomi_core::sdk::SdkSource::Builtin => Self::Builtin,
+            nuomi_core::sdk::SdkSource::Sideloaded(id) => Self::Sideloaded(id),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkBuildTypeDto {
+    pub id: String,
+    pub label: String,
+    pub manifest_file: String,
+    pub command: String,
+    pub enabled: bool,
+    pub output_dir: Option<String>,
+    pub source: SdkSourceDto,
+}
+
+pub async fn impl_sdk_list_builds(state: &AppState) -> Result<Vec<SdkBuildTypeDto>, IpcError> {
+    let registry = state.kernel.sdk_registry();
+    Ok(registry
+        .all_builds()
+        .await
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+impl From<nuomi_core::sdk::BuildType> for SdkBuildTypeDto {
+    fn from(b: nuomi_core::sdk::BuildType) -> Self {
+        Self {
+            id: b.id,
+            label: b.label,
+            manifest_file: b.manifest_file,
+            command: b.command,
+            enabled: b.enabled,
+            output_dir: b.output_dir,
+            source: b.source.into(),
+        }
+    }
+}

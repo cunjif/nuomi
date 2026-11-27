@@ -25,6 +25,16 @@ use super::super::HarnessError;
 ///   plugins whose manifest `[editor]` section declares `hover` / `symbols`
 /// - `editor/command`: never sent as such — the host maps it to the
 ///   manifest-declared `tools/call` (see `editor_bridge.rs`)
+/// - `sdk/detect` (ADR-0035): SDK & runtime environment contributions.
+///   Probes for an available LSP server for a given language. `sdk/list`
+///   (dynamic entries beyond the manifest) is deferred to v1.1 — the static
+///   `[[sdk]]` section covers contribution today.
+/// - `config/schema` / `config/get` / `config/set` (ADR-0036): plugin
+///   configuration page; only sent to plugins whose manifest `[config]`
+///   section is present. `config/schema` returns a JSON Schema describing
+///   the config form, `config/get` returns current values, `config/set`
+///   receives user-submitted values. The host does not persist config data
+///   — storage is the plugin's responsibility.
 pub const NPP_API_VERSION: u32 = 1;
 
 /// The host's own identity, sent in `initialize`.

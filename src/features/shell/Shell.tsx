@@ -14,6 +14,7 @@ import { SettingsView } from "../settings/SettingsView";
 import { TraceView } from "../trace/TraceView";
 import { GitView } from "../git/GitView";
 import { PluginsView } from "../plugins/PluginsView";
+import { PluginConfigView } from "../plugins/PluginConfigView";
 import { SandboxView } from "../sandbox/SandboxView";
 import { StewardView } from "../steward/StewardView";
 import { AreaNav } from "./AreaNav";
@@ -371,6 +372,8 @@ function renderView(view: View, workspaceId: string | null): ReactNode {
       return <SettingsView />;
     case "plugins":
       return <PluginsView />;
+    case "plugin-config":
+      return <PluginConfigView />;
     case "steward":
       return <StewardView />;
   }

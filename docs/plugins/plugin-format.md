@@ -68,7 +68,66 @@ title = "Stats Panel"
 url = "https://plugins.example.com/stats"   # 仅 https 或 http://localhost(:port)
 width = 320                         # 可选；默认 320
 height = 240                        # 可选；默认 240
+
+# ── 配置页贡献（可选；ADR 0036）────────────────────────────────────────
+# 声明后扩展中心的插件卡片出现"配置"按钮。插件须实现 NPP 方法
+# config/schema / config/get / config/set；宿主不持久化任何配置值，
+# 存储完全由插件自行负责。
+[config]
+
+# ── SDK / 运行时贡献（可选，可多个；ADR 0035）──────────────────────────
+# 语言运行命令、构建命令与 LSP 服务器/安装源统一注册进 SdkRegistry。
+# 三个子段都可省略；同一语言内置优先，侧载条目只补充不覆盖。
+[[sdk]]
+language = "elixir"                 # 语言 id（Monaco 语言 id 同名，如 "elixir"）
+label = "Elixir"                    # 可选；设置页展示名，缺省用 language
+file_extensions = [".ex", ".exs"]   # 可选；运行按钮按扩展名匹配语言
+
+[sdk.runtime]                       # 可选：运行单个文件
+command = "elixir"
+args = ""                           # 可选
+enabled = true                      # 可选，默认 true
+pre_run_command = "mix compile"     # 可选
+working_dir = "."                   # 可选
+env_vars = []                       # 可选，[[key, value]] 对
+
+[sdk.build]                         # 可选：构建命令
+command = "mix compile"
+
+[sdk.lsp]                           # 可选：LSP 服务器与安装源
+server_command = "elixir-ls"
+server_args = ["--stdio"]
+install_source = "github-release"   # 可选：github-release | npm | pypi | go-install
+install_repo = "elixir-lsp/elixir-ls"
+asset_glob = "elixir-ls-*.zip"      # 可选：发行资产名 glob
+
+[sdk.lsp.detection]                 # 可选：宿主侧静态探测（不调用 sdk/detect）
+candidates = ["elixir-ls", "elixir-ls.sh"]   # 按序探测 PATH
+env_bin_dirs = ["ELIXIR_LS_HOME"]   # 可选：额外 bin 目录（单目录或 PATH 风格列表）
 ```
+
+## SDK / 运行时与配置页贡献
+
+**`[[sdk]]`（ADR 0035）** — 每个条目描述一种语言的三个维度，子段可只声明其一：
+
+| 子段 | 作用 | 缺省行为 |
+|---|---|---|
+| `[sdk.runtime]` | 设置页「语言运行配置」的默认命令 | 该语言不出现在运行列表 |
+| `[sdk.build]` | 该语言的构建命令 | 不贡献构建动作 |
+| `[sdk.lsp]` | LSP 服务器命令 + 参数 + 安装源 | 该语言不进入 LSP 列表 |
+
+- 条目注册进 `SdkRegistry`：用户配置 > 已持久化的自动检测 > 实时探测 > registry 默认（ADR-0028 四层优先级不变，第 3/4 层来源改为 registry）。
+- 同一语言**内置优先**：侧载条目被忽略并记 warning；新语言则直接补充。
+- 检测有两条路：声明 `[sdk.lsp.detection]` 时宿主按 `candidates` 探测 PATH、再按 `env_bin_dirs` 探测目录（静态策略，无进程往返）；未声明时宿主以 `sdk/detect` 请求插件探测（参数 `{ "language": "<id>" }`，响应 `{ "command": "...", "args": [...] }`；无可用服务器时返回空对象），5s 超时视为未探测到。
+- 安装：编译期 `lsp-registry.toml` 已声明的语言沿用 TOML 的安装定义；TOML 未声明的语言回退到本条目 `[sdk.lsp]` 的 `install_*` 字段。
+- `[[sdk]]` 只影响配置与检测，不授予任何执行权限。
+
+**`[config]`（ADR 0036）** — 存在即声明能力：
+
+- 插件须实现三个 NPP 方法：`config/schema`（返回 `{ "schema": <JSON Schema Draft 07> }`）、`config/get`（返回 `{ "config": <values> }`）、`config/set`（接收 `{ "config": <values> }`）。
+- 宿主只做 schema 获取、表单渲染与值转发，**不持久化配置**；存储、加密与迁移由插件自行负责。
+- 未声明 `[config]` 的插件永远不会收到 config 方法调用（声明即权限边界）。
+- 表单渲染支持 JSON Schema 子集：`string`（含 `format: "password"`）、`number`/`integer`、`boolean`、`enum`、嵌套 `object`、`array`；不支持的节点会显示降级提示而非报错。
 
 ## 校验规则
 
@@ -83,6 +142,8 @@ height = 240                        # 可选；默认 240
 | `editor.commands[].name` 重复或非 kebab-case | `failed` |
 | `editor.overlays[].url` 非 https / 非 loopback http | `failed` |
 | `editor.overlays[].id` 重复或为空 | `failed` |
+| `[[sdk]].language` 为空 | `failed` |
+| `sdk.runtime.command` / `sdk.build.command` / `sdk.lsp.server_command` 声明了但为空 | `failed` |
 | **未知键** | **警告不报错**（前向兼容：旧内核跑新清单只丢新能力） |
 | 同 `id` 插件出现在多个扫描目录 | 先到先得（`NUOMI_PLUGIN_PATH` > 用户配置目录 > 工作区 `.nuomi/plugins`），后者 `skipped(duplicate)` |
 

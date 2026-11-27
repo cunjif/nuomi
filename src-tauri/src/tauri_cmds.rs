@@ -44,6 +44,17 @@ pub async fn plugin_editor_call(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn plugin_config_call(
+    state: tauri::State<'_, AppState>,
+    plugin_id: String,
+    method: String,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, IpcError> {
+    commands::impl_plugin_config_call(&state, plugin_id, method, params).await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn app_setting_get(
     state: tauri::State<'_, AppState>,
     key: String,
@@ -2539,4 +2550,20 @@ pub async fn lsp_did_save(
     text: String,
 ) -> Result<(), IpcError> {
     lsp_commands::impl_lsp_did_save(&state, language, root_uri, uri, text).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn sdk_list_configs(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<lsp_commands::SdkEntryDto>, IpcError> {
+    lsp_commands::impl_sdk_list_configs(&state).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn sdk_list_builds(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<lsp_commands::SdkBuildTypeDto>, IpcError> {
+    lsp_commands::impl_sdk_list_builds(&state).await
 }

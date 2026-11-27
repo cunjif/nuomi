@@ -166,6 +166,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         tauri_cmds::plugin_uninstall,
         tauri_cmds::plugin_open_dir,
         tauri_cmds::plugin_editor_call,
+        tauri_cmds::plugin_config_call,
         tauri_cmds::app_setting_get,
         tauri_cmds::app_setting_set,
         tauri_cmds::get_view_scope,
@@ -298,6 +299,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         tauri_cmds::lsp_did_change,
         tauri_cmds::lsp_did_close,
         tauri_cmds::lsp_did_save,
+        tauri_cmds::sdk_list_configs,
+        tauri_cmds::sdk_list_builds,
         tauri_cmds::__nuomi_heartbeat,
     ])
 }

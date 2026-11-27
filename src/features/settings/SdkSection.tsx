@@ -9,10 +9,6 @@
 import { useState, useCallback, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useSdkConfigs } from "../shell/run/useSdkConfigs";
-import {
-  DEFAULT_LANGUAGE_CONFIGS,
-  DEFAULT_BUILD_CONFIGS,
-} from "../shell/run/sdkConfigs";
 import { ipc } from "../../lib/ipc/client";
 import { Icon } from "../../components/ui/Icon/Icon";
 import { StewardDialog } from "./StewardDialog";
@@ -27,6 +23,9 @@ const LANGUAGE_LABELS: Record<string, string> = {
   c: "C",
   cpp: "C++",
   shell: "Shell",
+  html: "HTML",
+  css: "CSS",
+  json: "JSON",
 };
 
 const BUILD_LABELS: Record<string, string> = {
@@ -43,7 +42,7 @@ type CheckKey = string;
 
 export function SdkSection(): ReactNode {
   const { t } = useTranslation();
-  const { configs, updateLanguage, updateBuild, resetToDefaults } = useSdkConfigs();
+  const { configs, updateLanguage, updateBuild, resetToDefaults, buildLabels } = useSdkConfigs();
   const [unavailableCommands, setUnavailableCommands] = useState<Set<CheckKey>>(new Set());
   const [checking, setChecking] = useState<Set<CheckKey>>(new Set());
   const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
@@ -149,8 +148,8 @@ export function SdkSection(): ReactNode {
     [updateBuild],
   );
 
-  const languageKeys = Object.keys(DEFAULT_LANGUAGE_CONFIGS);
-  const buildKeys = Object.keys(DEFAULT_BUILD_CONFIGS);
+  const languageKeys = Object.keys(configs.languages).sort();
+  const buildKeys = Object.keys(configs.builds).sort();
 
   return (
     <section className="space-y-4">
@@ -348,7 +347,7 @@ export function SdkSection(): ReactNode {
             const isUnavailable = unavailableCommands.has(checkKey);
             const isChecking = checking.has(checkKey);
             const isExpanded = expandedRows.has(rowKey);
-            const label = BUILD_LABELS[buildKey] ?? buildKey;
+            const label = buildLabels[buildKey] ?? BUILD_LABELS[buildKey] ?? buildKey;
             return (
               <li
                 key={buildKey}

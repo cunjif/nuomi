@@ -5,6 +5,7 @@ import {
   DEFAULT_BUILD_CONFIGS,
   parseSdkConfigs,
   serializeSdkConfigs,
+  sdkBuildTypesToBuildConfigs,
   SDK_CONFIGS_KEY,
 } from "./sdkConfigs";
 
@@ -73,6 +74,57 @@ describe("parseSdkConfigs", () => {
     const result = parseSdkConfigs(raw);
     expect(result.builds.node?.command).toBe("pnpm build");
     expect(result.builds.cargo).toEqual(DEFAULT_BUILD_CONFIGS.cargo);
+  });
+});
+
+describe("sdkBuildTypesToBuildConfigs", () => {
+  it("maps registry build types onto build configs", () => {
+    const builds = sdkBuildTypesToBuildConfigs([
+      {
+        id: "node",
+        label: "Node.js",
+        manifestFile: "package.json",
+        command: "pnpm build",
+        enabled: true,
+        outputDir: "dist",
+        source: "builtin",
+      },
+      {
+        id: "make",
+        label: "Makefile",
+        manifestFile: "Makefile",
+        command: "make",
+        enabled: false,
+        outputDir: null,
+        source: "builtin",
+      },
+    ]);
+
+    expect(builds.node).toEqual({
+      manifestFile: "package.json",
+      command: "pnpm build",
+      enabled: true,
+      outputDir: "dist",
+    });
+    expect(builds.make?.outputDir).toBeUndefined();
+    expect(builds.make?.enabled).toBe(false);
+  });
+
+  it("prefers registry builds over the bundled defaults", () => {
+    const registryBuilds = sdkBuildTypesToBuildConfigs([
+      {
+        id: "node",
+        label: "Node.js",
+        manifestFile: "package.json",
+        command: "pnpm build",
+        enabled: true,
+        outputDir: "dist",
+        source: "builtin",
+      },
+    ]);
+    const result = parseSdkConfigs(null, undefined, registryBuilds);
+    expect(Object.keys(result.builds)).toEqual(["node"]);
+    expect(result.builds.node?.command).toBe("pnpm build");
   });
 });
 

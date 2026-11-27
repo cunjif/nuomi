@@ -4,6 +4,7 @@ node_modules/
 # Build artifacts
 dist/
 target/
+target-audit3/
 src-tauri/target/
 crates/*/target/
 

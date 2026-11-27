@@ -1022,6 +1022,14 @@ async pluginEditorCall(pluginId: string, method: string, params: JsonValue) : Pr
     else return { status: "error", error: e  as any };
 }
 },
+async pluginConfigCall(pluginId: string, method: string, params: JsonValue) : Promise<Result<JsonValue, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("plugin_config_call", { pluginId, method, params }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async appSettingGet(key: string) : Promise<Result<string | null, IpcError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("app_setting_get", { key }) };
@@ -2132,6 +2140,22 @@ async lspDidSave(language: string, rootUri: string, uri: string, text: string) :
     else return { status: "error", error: e  as any };
 }
 },
+async sdkListConfigs() : Promise<Result<SdkEntryDto[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("sdk_list_configs") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async sdkListBuilds() : Promise<Result<SdkBuildTypeDto[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("sdk_list_builds") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 /**
  * Frontend heartbeat: called once after the React root mounts to signal that
  * the webview is alive. If this never arrives within the watchdog grace
@@ -2197,6 +2221,7 @@ export type BindingConfigDto = { mode: BindingModeDto; providerId: string | null
  */
 modelId: string | null; agentProfileId: string | null }
 export type BindingModeDto = "none" | "provider" | "cli"
+export type BuildConfigDto = { command: string; args: string; preRunCommand: string | null; workingDir: string | null }
 /**
  * System modality capability (mirrors `nuomi_core::domain::Capability`).
  */
@@ -2428,6 +2453,7 @@ export type LspCodeActionReq = { id: number; seq: number; line: number; characte
  * replacement.
  */
 export type LspContentChangeDto = { range?: [number, number, number, number] | null; text: string }
+export type LspContributionDto = { serverCommand: string; serverArgs: string[]; installSource: string | null; installRepo: string | null; installPackage: string | null; assetGlob: string | null; requiresRuntime: string | null }
 /**
  * Whole-document query: `formatting` / `documentSymbols` (the latter is a
  * navigation command and goes through the mux).
@@ -2543,7 +2569,11 @@ tools: string[]; hooks: string[]; events: string[];
  * Editor contributions (ADR 0010); `None` when the manifest has no
  * `[editor]` section.
  */
-editor: EditorContributionDto | null; permissions: PluginPermissionsDto }
+editor: EditorContributionDto | null; 
+/**
+ * True when the manifest declares a `[config]` section (ADR 0036).
+ */
+hasConfig: boolean; permissions: PluginPermissionsDto }
 export type PluginListResultDto = { plugins: PluginInfoDto[]; skipped: string[]; failed: string[] }
 /**
  * Declared permission surface of one plugin (panel display only, v1).
@@ -2692,6 +2722,7 @@ export type RunningTaskSummaryDto = { runId: string; taskTitle: string;
  * Run state string (RunState::as_str — same shape as RunDto.status).
  */
 status: string }
+export type RuntimeConfigDto = { command: string; args: string; enabled: boolean; preRunCommand: string | null; workingDir: string | null; envVars: ([string, string])[] }
 export type SandboxBuildAppRequest = { runtime: string; 
 /**
  * Build script executed inside the sandbox.
@@ -2736,6 +2767,9 @@ stdoutRef: string | null; stderrRef: string | null; stdoutTruncated: boolean; st
 usage: SandboxResourceUsageDto | null; createdAt: number; finishedAt: number | null }
 export type ScheduleDto = { id: string; name: string; cronExpr: string; taskTitle: string; taskDescription: string; enabled: boolean; targetKind: string; agent: AgentRefDto | null; teamId: string | null; sessionMode: string; sessionId: string | null; autoDispatch: boolean; lastTriggeredAt: number | null; nextTriggerAt: number | null; workspaceId: string; workspaceLabel: string | null }
 export type ScheduleInput = { name: string; cronExpr: string; targetKind: string; agent: AgentRefInput | null; teamId: string | null; sessionMode: string; sessionId: string | null; autoDispatch: boolean; taskTitle: string; taskDescription: string }
+export type SdkBuildTypeDto = { id: string; label: string; manifestFile: string; command: string; enabled: boolean; outputDir: string | null; source: SdkSourceDto }
+export type SdkEntryDto = { language: string; label: string; fileExtensions: string[]; runtime: RuntimeConfigDto | null; build: BuildConfigDto | null; lsp: LspContributionDto | null; source: SdkSourceDto }
+export type SdkSourceDto = "builtin" | { sideloaded: string }
 /**
  * Outcome counts of a preset seeding pass.
  */

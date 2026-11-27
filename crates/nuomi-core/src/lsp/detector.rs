@@ -9,12 +9,19 @@
 //! (which will fail at spawn time if the command truly doesn't exist).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::types::{LspLanguageId, LspServerConfig};
 use crate::adapters::spawn_candidates;
+use crate::sdk::SdkRegistry;
 
 /// Detect an LSP config for the given language by probing PATH and SDK
 /// installation locations. Returns the first match or `None`.
+///
+/// When a `SdkRegistry` is available (plugged-in mode, ADR-0035), detection
+/// delegates to the registered `LanguageDetector` for the language. When no
+/// registry is available (legacy/tests), the hardcoded match dispatch is used
+/// as fallback.
 ///
 /// Order per language (ADR-0028 §1):
 /// - java: `jdtls` → `jdt-language-server` → vscode-java extension scan
@@ -24,7 +31,23 @@ use crate::adapters::spawn_candidates;
 /// - go: `gopls` → `bingo` → `GOBIN`/`GOPATH/bin`/`GOROOT/bin` inference
 /// - rust: `rust-analyzer`
 /// - c/cpp: `clangd` → `ccls`
-pub fn detect_config(language: &LspLanguageId) -> Option<LspServerConfig> {
+pub async fn detect_config_with_registry(
+    registry: Option<&Arc<SdkRegistry>>,
+    language: &LspLanguageId,
+) -> Option<LspServerConfig> {
+    if let Some(registry) = registry {
+        if let Some(cfg) = registry.detect(language).await {
+            return Some(cfg);
+        }
+        // Registry miss (language only present in the TOML registry): fall
+        // through to the builtin dispatch rather than reporting "no server".
+    }
+    detect_config_legacy(language)
+}
+
+/// Legacy hardcoded match dispatch — used when no `SdkRegistry` is available
+/// (tests, headless CLI without plugin kernel).
+pub fn detect_config_legacy(language: &LspLanguageId) -> Option<LspServerConfig> {
     match language.as_str() {
         "java" => detect_java(),
         "python" => detect_python(),
@@ -41,9 +64,15 @@ pub fn detect_config(language: &LspLanguageId) -> Option<LspServerConfig> {
     }
 }
 
+/// Synchronous detect_config — delegates to the legacy match dispatch.
+/// Kept for backward compatibility with callers that don't have a registry.
+pub fn detect_config(language: &LspLanguageId) -> Option<LspServerConfig> {
+    detect_config_legacy(language)
+}
+
 /// Single-command detector for the langservers-extracted family (all speak
 /// `--stdio`).
-fn detect_langserver(language: &str, command: &str) -> Option<LspServerConfig> {
+pub(crate) fn detect_langserver(language: &str, command: &str) -> Option<LspServerConfig> {
     if is_in_path(command) {
         return Some(LspServerConfig::new(language, command).with_args(vec!["--stdio".into()]));
     }
@@ -75,7 +104,7 @@ pub fn find_in_path(command: &str) -> Option<PathBuf> {
 
 // ---------- per-language detectors ----------
 
-fn detect_java() -> Option<LspServerConfig> {
+pub(crate) fn detect_java() -> Option<LspServerConfig> {
     for cmd in ["jdtls", "jdt-language-server"] {
         if is_in_path(cmd) {
             return Some(LspServerConfig::new("java", cmd));
@@ -91,7 +120,7 @@ fn detect_java() -> Option<LspServerConfig> {
     None
 }
 
-fn detect_python() -> Option<LspServerConfig> {
+pub(crate) fn detect_python() -> Option<LspServerConfig> {
     // Tier 1: PATH. basedpyright first (ADR-0032 R4-a: registry default), then
     // the legacy candidates.
     for cmd in [
@@ -163,7 +192,7 @@ fn find_python_ls_in_dir(bin_dir: &std::path::Path) -> Option<(&'static str, Pat
     None
 }
 
-fn detect_typescript(language: &str) -> Option<LspServerConfig> {
+pub(crate) fn detect_typescript(language: &str) -> Option<LspServerConfig> {
     if is_in_path("typescript-language-server") {
         return Some(
             LspServerConfig::new(language, "typescript-language-server")
@@ -173,7 +202,7 @@ fn detect_typescript(language: &str) -> Option<LspServerConfig> {
     None
 }
 
-fn detect_go() -> Option<LspServerConfig> {
+pub(crate) fn detect_go() -> Option<LspServerConfig> {
     // Tier 1: PATH.
     if is_in_path("gopls") {
         return Some(go_config("gopls", "gopls"));
@@ -248,14 +277,14 @@ fn go_sdk_candidate_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn detect_rust() -> Option<LspServerConfig> {
+pub(crate) fn detect_rust() -> Option<LspServerConfig> {
     if is_in_path("rust-analyzer") {
         return Some(LspServerConfig::new("rust", "rust-analyzer"));
     }
     None
 }
 
-fn detect_clangd(language: &str) -> Option<LspServerConfig> {
+pub(crate) fn detect_clangd(language: &str) -> Option<LspServerConfig> {
     if is_in_path("clangd") {
         return Some(LspServerConfig::new(language, "clangd"));
     }

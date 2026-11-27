@@ -1022,7 +1022,22 @@
     "pickZipTitle": "Select plugin archive",
     "skippedTitle": "Skipped",
     "failedTitle": "Failed to load",
-    "confirmUninstall": "Uninstall plugin {{name}}?"
+    "confirmUninstall": "Uninstall plugin {{name}}?",
+    "back": "Back",
+    "backToPlugins": "Back to plugins",
+    "configure": "Configure",
+    "configTitle": "Configure {{name}}",
+    "noPluginSelected": "No plugin selected",
+    "configLoadFailed": "Failed to load config: {{message}}",
+    "configSaved": "Config saved",
+    "configSaveFailed": "Failed to save config: {{message}}",
+    "noConfigSchema": "This plugin exposes no configuration",
+    "save": "Save",
+    "saving": "Saving…",
+    "unsupportedFieldType": "Unsupported field type: {{type}}",
+    "addItem": "Add item",
+    "removeItem": "Remove",
+    "requiredField": "This field is required"
   },
   "provider": {
     "heading": "Providers",

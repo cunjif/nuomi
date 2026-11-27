@@ -20,14 +20,15 @@ use crate::harness::sideload::{
 use crate::harness::{Context, HarnessError, Kernel};
 use crate::plugins::{
     agent_task_tools::{build_agent_task_tools, AgentTaskToolContext},
-    DeltaCallback, HookRegistry, HooksPlugin, LoopConfig, LoopEngine, LoopRunResult, MemoryPlugin,
-    MemoryService, SandboxPlugin, SandboxService, SystemPromptPlugin, SystemPromptService,
-    ToolRegistry, ToolsPlugin, TurnHook, TurnOverride,
+    BuiltinSdkPlugin, DeltaCallback, HookRegistry, HooksPlugin, LoopConfig, LoopEngine,
+    LoopRunResult, MemoryPlugin, MemoryService, SandboxPlugin, SandboxService, SystemPromptPlugin,
+    SystemPromptService, ToolRegistry, ToolsPlugin, TurnHook, TurnOverride,
 };
 use crate::providers::{
     sensenova_base_url, AnthropicCompatibleClient, ChatMessage, ChatResponse, FakeLlm, LlmProvider,
     MessageRole, OpenAiCompatibleClient,
 };
+use crate::sdk::SdkRegistry;
 use crate::store::{migrations, repos, Db};
 use crate::{CoreError, CoreResult};
 
@@ -219,6 +220,9 @@ pub struct NuomiKernel {
     /// Per-session pending message injections (ADR-0030). Background tasks
     /// push result summaries here; `run_turn` drains them into the transcript.
     injections: SessionInjectionQueue,
+    /// SDK registry (ADR-0035): language runtime/build/LSP configs,
+    /// contributed by BuiltinSdkPlugin + sideloaded plugins.
+    sdk_registry: Arc<SdkRegistry>,
 }
 
 impl NuomiKernel {
@@ -281,6 +285,16 @@ impl NuomiKernel {
             Arc::new(crate::harness::EditorBridgeRegistry::new()),
         )
         .await?;
+        // Config bridge: the shell's plugin_config_call IPC resolves this
+        // service to reach side-loaded plugins that declare [config]
+        // (ADR-0036). Registered at the same moment as the editor bridge so
+        // SideloadedPlugin::init always finds it.
+        ctx.register_service(
+            "kernel",
+            "config_bridge",
+            Arc::new(crate::harness::ConfigBridgeRegistry::new()),
+        )
+        .await?;
         kernel.register(Arc::new(ToolsPlugin::default()))?;
         kernel.register(Arc::new(HooksPlugin::new(Arc::new(HookRegistry::new()))))?;
         kernel.register(Arc::new(SystemPromptPlugin::new(
@@ -295,6 +309,13 @@ impl NuomiKernel {
             sandbox_base_url,
             db_path.clone(),
         )))?;
+
+        // SDK & Runtime Environment (ADR-0035): the builtin plugin
+        // contributes 12 language entries + 11 LSP detection strategies
+        // to the SdkRegistry. Third-party plugins can add more via
+        // `[[sdk]]` manifest entries.
+        let sdk_registry = Arc::new(SdkRegistry::new());
+        kernel.register(Arc::new(BuiltinSdkPlugin::new(Arc::clone(&sdk_registry))))?;
 
         // Side-loaded third-party plugins (ADR 0009). Failures are recorded
         // into the boot report and never abort boot (Tolerant adapter).
@@ -380,6 +401,7 @@ impl NuomiKernel {
             }),
             secrets: Mutex::new(None),
             injections: Arc::new(StdMutex::new(HashMap::new())),
+            sdk_registry,
         })
     }
 
@@ -404,6 +426,12 @@ impl NuomiKernel {
     /// they can push result summaries into the parent conversation.
     pub fn injections(&self) -> SessionInjectionQueue {
         Arc::clone(&self.injections)
+    }
+
+    /// Returns the SDK registry (ADR-0035), which holds all registered
+    /// language runtime/build/LSP entries and detection strategies.
+    pub fn sdk_registry(&self) -> Arc<SdkRegistry> {
+        Arc::clone(&self.sdk_registry)
     }
 
     /// Pushes a message into a session's pending injection queue (ADR-0030).

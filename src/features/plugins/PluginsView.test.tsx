@@ -31,6 +31,7 @@ const samplePlugin: PluginInfoDto = {
   hooks: ["post_tool_call"],
   events: ["session.start"],
   editor: null,
+  hasConfig: false,
   permissions: { fsRead: ["./data/**"], fsWrite: [], network: [], shell: false },
 };
 
