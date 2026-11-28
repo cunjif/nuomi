@@ -2,21 +2,49 @@
  * PluginsView tests: disk-scan list, folder-picker install, uninstall confirm.
  * IPC is doubled via injectIpcCommands; the OS picker is doubled via vi.mock.
  */
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../test/helpers";
 import { injectIpcCommands, resetIpcCommands } from "../../lib/ipc/client";
 import { i18n } from "../../i18n";
-import type { PluginInfoDto, PluginListResultDto } from "../../lib/ipc/bindings.gen";
+import type { PluginInfoDto, PluginListResultDto, SdkBuildTypeDto, SdkEntryDto } from "../../lib/ipc/bindings.gen";
 import {
   getRegisteredEditorExtensions,
   registerEditorExtension,
   resetEditorExtensionsForTest,
 } from "../../lib/editor-ext";
 import { PluginsView } from "./PluginsView";
+import { useUiStore } from "../../lib/store/uiStore";
 
 const openDialog = vi.fn();
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: (...a: unknown[]) => openDialog(...a) }));
+
+const pythonEntry: SdkEntryDto = {
+  language: "python",
+  label: "Python",
+  fileExtensions: [".py"],
+  runtime: {
+    command: "python",
+    args: "",
+    enabled: true,
+    preRunCommand: null,
+    workingDir: null,
+    envVars: [],
+  },
+  build: null,
+  lsp: null,
+  source: "builtin",
+};
+
+const nodeBuild: SdkBuildTypeDto = {
+  id: "node",
+  label: "Node.js",
+  manifestFile: "package.json",
+  command: "npm run build",
+  enabled: true,
+  outputDir: "dist",
+  source: "builtin",
+};
 
 const samplePlugin: PluginInfoDto = {
   id: "upper",
@@ -184,5 +212,34 @@ describe("PluginsView", () => {
     renderWithProviders(<PluginsView />);
     expect(await screen.findByText(/editor contributions/i)).toBeInTheDocument();
     expect(screen.getByText(/\/upper\.ask/)).toBeInTheDocument();
+  });
+
+  it("lists builtin language/build plugins with toggles and configure buttons (ADR-0037)", async () => {
+    injectIpcCommands({
+      pluginList: async () => ({ status: "ok", data: emptyList }),
+      sdkListConfigs: async () => ({ status: "ok", data: [pythonEntry] }),
+      sdkListBuilds: async () => ({ status: "ok", data: [nodeBuild] }),
+      appSettingGet: async () => ({ status: "ok", data: null }),
+    });
+
+    renderWithProviders(<PluginsView />);
+
+    // Language row: registry label + plugin id + enable chip + configure.
+    expect(await screen.findByText("Python")).toBeInTheDocument();
+    expect(screen.getByText("sdk.lang.python")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Python" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByText("sdk.builds.node")).toBeInTheDocument();
+
+    // Configure jumps to the plugin-provided config page with the builtin id.
+    const pythonRow = screen.getByText("sdk.lang.python").closest("li");
+    expect(pythonRow).not.toBeNull();
+    fireEvent.click(
+      within(pythonRow as HTMLElement).getByRole("button", { name: /^configure$/i }),
+    );
+    expect(useUiStore.getState().pluginConfigId).toBe("sdk.lang.python");
+    expect(useUiStore.getState().view).toBe("plugin-config");
   });
 });

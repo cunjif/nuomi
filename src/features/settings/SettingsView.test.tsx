@@ -35,7 +35,10 @@ describe("SettingsView — top tab navigation", () => {
     renderWithProviders(<SettingsView />);
 
     const tabs = await screen.findAllByRole("tab");
-    expect(tabs.length).toBe(10);
+    // 9 tabs since ADR-0037: the SDK tab retired — its editing moved onto the
+    // per-language plugin config pages in the Extensions Center.
+    expect(tabs.length).toBe(9);
     expect(screen.queryByRole("tab", { name: /workspace/i })).toBeNull();
+    expect(screen.queryByRole("tab", { name: /^SDK$/i })).toBeNull();
   });
 });

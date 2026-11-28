@@ -1,12 +1,14 @@
 import type { ReactNode } from "react";
+import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { describeError } from "../../i18n";
 import { ipc } from "../../lib/ipc/client";
 import { toast } from "../../lib/store/toastStore";
 import { useUiStore } from "../../lib/store/uiStore";
-import type { PluginInfoDto } from "../../lib/ipc/bindings.gen";
+import type { PluginInfoDto, SdkBuildTypeDto, SdkEntryDto } from "../../lib/ipc/bindings.gen";
 import { Icon } from "../../components/ui/Icon/Icon";
+import { useSdkConfigs } from "../shell/run/useSdkConfigs";
 import {
   PLUGIN_EDITOR_PREFIX,
   ensureEditorExtensionsActivated,
@@ -74,6 +76,107 @@ function KindBadge({ kind }: { kind: "builtin" | "plugin" }): ReactNode {
     <span className="rounded-full bg-ink-accent/10 px-2 py-0.5 text-[10px] uppercase tracking-wide text-ink-accent">
       {t(kind === "builtin" ? "plugins.kindBuiltin" : "plugins.kindPlugin")}
     </span>
+  );
+}
+
+/** Shared enable chip for SDK language/build rows (ADR-0037). Writes the
+ * `sdk_configs` user layer — the same semantics the former SdkSection had. */
+function SdkToggle({
+  enabled,
+  label,
+  onToggle,
+}: {
+  enabled: boolean;
+  label: string;
+  onToggle: (next: boolean) => void;
+}): ReactNode {
+  const { t } = useTranslation();
+  return (
+    <button
+      type="button"
+      onClick={() => onToggle(!enabled)}
+      aria-pressed={enabled}
+      aria-label={label}
+      className={`shrink-0 rounded-full border px-2.5 py-0.5 text-xs focus-visible:ring-2 focus-visible:ring-ink-accent ${
+        enabled ? "border-state-ok/50 text-state-ok" : "border-ink-muted/40 text-ink-muted"
+      }`}
+    >
+      {enabled ? t("editor.extEnabled") : t("editor.extDisabled")}
+    </button>
+  );
+}
+
+/** Jump to the plugin-provided config page (ADR-0036 view contract). Builtin
+ * language plugins resolve to in-process `sdk.lang.*` config providers. */
+function ConfigureButton({ pluginId }: { pluginId: string }): ReactNode {
+  const { t } = useTranslation();
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        useUiStore.getState().setPluginConfigId(pluginId);
+        useUiStore.getState().setView("plugin-config");
+      }}
+      className="shrink-0 rounded-[12px_255px_15px_225px/225px_15px_255px_12px] border border-ink-muted/30 px-3 py-1 text-sm text-ink hover:bg-surface-overlay focus-visible:ring-2 focus-visible:ring-ink-accent"
+    >
+      {t("plugins.configure")}
+    </button>
+  );
+}
+
+/** One builtin language plugin row: toggle + rightmost configure button. */
+function LanguageRow({
+  entry,
+  enabled,
+  onToggle,
+}: {
+  entry: SdkEntryDto;
+  enabled: boolean;
+  onToggle: (next: boolean) => void;
+}): ReactNode {
+  return (
+    <li className="flex items-center gap-3 rounded-[12px_255px_15px_225px/225px_15px_255px_12px] border border-ink-muted/25 bg-surface-overlay px-4 py-3">
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <span className="font-note-hand text-base text-ink-accent">{entry.label}</span>
+          <KindBadge kind="builtin" />
+          <span className="font-mono text-[10px] text-ink-muted">sdk.lang.{entry.language}</span>
+        </div>
+        <p className="mt-0.5 truncate font-mono text-[11px] text-ink-muted">
+          {entry.runtime?.command ?? ""}
+        </p>
+      </div>
+      <SdkToggle enabled={enabled} label={entry.label} onToggle={onToggle} />
+      <ConfigureButton pluginId={`sdk.lang.${entry.language}`} />
+    </li>
+  );
+}
+
+/** One builtin build-type row. All rows share the `sdk.builds` config page. */
+function BuildRow({
+  build,
+  enabled,
+  onToggle,
+}: {
+  build: SdkBuildTypeDto;
+  enabled: boolean;
+  onToggle: (next: boolean) => void;
+}): ReactNode {
+  return (
+    <li className="flex items-center gap-3 rounded-[12px_255px_15px_225px/225px_15px_255px_12px] border border-ink-muted/25 bg-surface-overlay px-4 py-3">
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <span className="font-note-hand text-base text-ink-accent">{build.label}</span>
+          <KindBadge kind="builtin" />
+          <span className="font-mono text-[10px] text-ink-muted">sdk.builds.{build.id}</span>
+        </div>
+        <p className="mt-0.5 truncate font-mono text-[11px] text-ink-muted">
+          {build.manifestFile} → {build.command}
+        </p>
+      </div>
+      <SdkToggle enabled={enabled} label={build.label} onToggle={onToggle} />
+      <ConfigureButton pluginId="sdk.builds" />
+    </li>
   );
 }
 
@@ -238,6 +341,27 @@ export function PluginsView(): ReactNode {
     queryFn: () => ipc.pluginList(),
   });
 
+  // Builtin language/build plugin rows (ADR-0037). Registry entries carry the
+  // defaults; the merged configs (user overrides over defaults) drive the
+  // enable chips, reusing the same queries useSdkConfigs subscribes to.
+  const { configs, updateLanguage, updateBuild } = useSdkConfigs();
+  const sdkEntriesQuery = useQuery({
+    queryKey: ["sdk-entries"],
+    queryFn: () => ipc.sdkListConfigs(),
+  });
+  const sdkBuildsQuery = useQuery({
+    queryKey: ["sdk-build-types"],
+    queryFn: () => ipc.sdkListBuilds(),
+  });
+  const languageRows = useMemo(
+    () =>
+      (sdkEntriesQuery.data ?? []).filter(
+        (e) => e.source === "builtin" && e.runtime !== null,
+      ),
+    [sdkEntriesQuery.data],
+  );
+  const buildRows = useMemo(() => sdkBuildsQuery.data ?? [], [sdkBuildsQuery.data]);
+
   const installMut = useMutation({
     mutationFn: (path: string) => ipc.pluginInstallFromPath(path),
     onSuccess: (info) => {
@@ -320,6 +444,46 @@ export function PluginsView(): ReactNode {
             <ul className="mt-2 grid gap-2">
               {builtinExts.map((ext) => (
                 <BuiltinExtRow key={ext.id} ext={ext} />
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section className="mt-4">
+          <h2 className="text-xs font-semibold uppercase tracking-wide text-ink-muted/70">
+            {t("plugins.languageSection")}
+          </h2>
+          {languageRows.length === 0 ? (
+            <p className="mt-1 text-sm text-ink-muted">{t("common.empty")}</p>
+          ) : (
+            <ul className="mt-2 grid gap-2">
+              {languageRows.map((entry) => (
+                <LanguageRow
+                  key={entry.language}
+                  entry={entry}
+                  enabled={configs.languages[entry.language]?.enabled ?? true}
+                  onToggle={(next) => updateLanguage(entry.language, { enabled: next })}
+                />
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section className="mt-4">
+          <h2 className="text-xs font-semibold uppercase tracking-wide text-ink-muted/70">
+            {t("plugins.buildsSection")}
+          </h2>
+          {buildRows.length === 0 ? (
+            <p className="mt-1 text-sm text-ink-muted">{t("common.empty")}</p>
+          ) : (
+            <ul className="mt-2 grid gap-2">
+              {buildRows.map((build) => (
+                <BuildRow
+                  key={build.id}
+                  build={build}
+                  enabled={configs.builds[build.id]?.enabled ?? true}
+                  onToggle={(next) => updateBuild(build.id, { enabled: next })}
+                />
               ))}
             </ul>
           )}

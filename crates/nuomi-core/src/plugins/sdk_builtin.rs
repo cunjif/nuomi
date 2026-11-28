@@ -1,83 +1,41 @@
-//! Builtin SDK plugin: contributes the 9 built-in language runtime configs,
-//! 7 build configs, and 11 LSP detection strategies to the `SdkRegistry`
-//! (ADR-0035).
+//! Builtin language SDK plugins (ADR-0037): one parameterized plugin per
+//! language (`sdk.lang.<language>`) contributing its runtime/LSP entry and
+//! detector to the shared `SdkRegistry`, plus one builtin build-types plugin
+//! (`sdk.builds`).
 //!
-//! This is the Plugin trait implementation that replaces the hardcoded
-//! `sdkConfigs.ts` frontend constants and `detector.rs` match dispatch with
-//! a Cordis-style plugin contribution — the same pattern as LoopEngine,
-//! SystemPrompt, Memory, MCP, and Hooks.
+//! ADR-0035 established the `SdkRegistry`; ADR-0037 splits the former single
+//! `BuiltinSdkPlugin` into per-language plugin instances so the Plugins page
+//! can list each language as a first-class plugin row with its own config
+//! page (the VS Code language-extension model).
+//!
+//! Config pages ride the same NPP `config/schema|get|set` contract as
+//! side-loaded plugins (ADR-0036): builtin plugins implement `ConfigRpc`
+//! in-process and register into the shared `ConfigBridgeRegistry`, so the
+//! shell's `plugin_config_call` IPC cannot tell the difference between a
+//! builtin plugin and an out-of-process one. Config values persist into the
+//! existing `sdk_configs` app_settings blob — the same user-override layer
+//! the run panel reads — so no new storage is introduced.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde_json::{Map, Value, json};
 
+use crate::harness::config_bridge::ConfigRpc;
 use crate::harness::{Context, HarnessError, Plugin};
 use crate::lsp::types::LspServerConfig;
 use crate::sdk::{
-    BuildConfig, BuildType, LanguageDetector, LspContribution, RuntimeConfig, SdkEntry,
-    SdkRegistry, SdkSource,
+    BuildType, LanguageDetector, LspContribution, RuntimeConfig, SdkEntry, SdkRegistry, SdkSource,
 };
 
-/// The built-in SDK plugin: registers all default language runtime configs,
-/// build configs, and LSP detection strategies into the `SdkRegistry`.
-pub struct BuiltinSdkPlugin {
-    registry: Arc<SdkRegistry>,
-}
+/// app_settings key holding the frontend-owned `sdk_configs` JSON blob
+/// (`{ "languages": {…}, "builds": {…} }`). Shared with `useSdkConfigs.ts`.
+pub const SDK_CONFIGS_KEY: &str = "sdk_configs";
 
-impl BuiltinSdkPlugin {
-    pub fn new(registry: Arc<SdkRegistry>) -> Self {
-        Self { registry }
-    }
-}
-
-impl Default for BuiltinSdkPlugin {
-    fn default() -> Self {
-        Self::new(Arc::new(SdkRegistry::new()))
-    }
-}
-
-#[async_trait]
-impl Plugin for BuiltinSdkPlugin {
-    fn id(&self) -> &str {
-        "sdk-builtin"
-    }
-
-    async fn init(&self, ctx: &Context) -> Result<(), HarnessError> {
-        ctx.register_service("sdk", "sdk", self.registry.clone())
-            .await?;
-
-        self.register_language_entries().await;
-        self.register_build_types().await;
-        self.register_detectors().await;
-
-        Ok(())
-    }
-}
-
-impl BuiltinSdkPlugin {
-    async fn register_language_entries(&self) {
-        let entries = builtin_entries();
-        for entry in entries {
-            self.registry.register_entry(entry).await;
-        }
-    }
-
-    async fn register_build_types(&self) {
-        for build in builtin_build_types() {
-            self.registry.register_build(build).await;
-        }
-    }
-
-    async fn register_detectors(&self) {
-        let detectors = builtin_detectors();
-        for detector in detectors {
-            self.registry.register_detector(detector).await;
-        }
-    }
-}
-
-/// Build all built-in SDK entries (9 languages + 7 build types).
-fn builtin_entries() -> Vec<SdkEntry> {
+/// Build all built-in SDK entries (12 languages: 9 with runtime + 3 LSP-only).
+/// Used by the facade to instantiate one `BuiltinLanguagePlugin` per language
+/// (ADR-0037) and by tests.
+pub fn builtin_entries() -> Vec<SdkEntry> {
     vec![
         SdkEntry {
             language: "python".into(),
@@ -115,7 +73,7 @@ fn builtin_entries() -> Vec<SdkEntry> {
                 working_dir: None,
                 env_vars: vec![],
             }),
-            build: Some(BuildConfig {
+            build: Some(crate::sdk::BuildConfig {
                 command: "npm run build".into(),
                 args: "".into(),
                 pre_run_command: None,
@@ -144,7 +102,7 @@ fn builtin_entries() -> Vec<SdkEntry> {
                 working_dir: None,
                 env_vars: vec![],
             }),
-            build: Some(BuildConfig {
+            build: Some(crate::sdk::BuildConfig {
                 command: "npm run build".into(),
                 args: "".into(),
                 pre_run_command: None,
@@ -173,7 +131,7 @@ fn builtin_entries() -> Vec<SdkEntry> {
                 working_dir: None,
                 env_vars: vec![],
             }),
-            build: Some(BuildConfig {
+            build: Some(crate::sdk::BuildConfig {
                 command: "go build".into(),
                 args: "".into(),
                 pre_run_command: None,
@@ -202,7 +160,7 @@ fn builtin_entries() -> Vec<SdkEntry> {
                 working_dir: None,
                 env_vars: vec![],
             }),
-            build: Some(BuildConfig {
+            build: Some(crate::sdk::BuildConfig {
                 command: "cargo build".into(),
                 args: "".into(),
                 pre_run_command: None,
@@ -231,7 +189,7 @@ fn builtin_entries() -> Vec<SdkEntry> {
                 working_dir: None,
                 env_vars: vec![],
             }),
-            build: Some(BuildConfig {
+            build: Some(crate::sdk::BuildConfig {
                 command: "mvn package".into(),
                 args: "".into(),
                 pre_run_command: None,
@@ -370,7 +328,7 @@ fn builtin_entries() -> Vec<SdkEntry> {
 
 /// Build the 7 built-in project build types (ADR-0035 §3) — the Rust
 /// counterpart of the former `DEFAULT_BUILD_CONFIGS` frontend constant.
-fn builtin_build_types() -> Vec<BuildType> {
+pub fn builtin_build_types() -> Vec<BuildType> {
     let build =
         |id: &str, label: &str, manifest_file: &str, command: &str, output_dir: Option<&str>| {
             BuildType {
@@ -421,24 +379,6 @@ fn builtin_build_types() -> Vec<BuildType> {
             "cmake --build build",
             Some("build"),
         ),
-    ]
-}
-
-/// Build all built-in LSP detectors. Each wraps the existing `detect_*`
-/// logic from `detector.rs` as a `LanguageDetector` trait implementation.
-fn builtin_detectors() -> Vec<Arc<dyn LanguageDetector>> {
-    vec![
-        Arc::new(JavaDetector),
-        Arc::new(PythonDetector),
-        Arc::new(TypescriptDetector("typescript")),
-        Arc::new(TypescriptDetector("javascript")),
-        Arc::new(HtmlDetector),
-        Arc::new(CssDetector),
-        Arc::new(JsonDetector),
-        Arc::new(GoDetector),
-        Arc::new(RustDetector),
-        Arc::new(ClangdDetector("c")),
-        Arc::new(ClangdDetector("cpp")),
     ]
 }
 
@@ -538,108 +478,640 @@ impl LanguageDetector for ClangdDetector {
     }
 }
 
+/// Resolve the builtin detection strategy for one language. Each plugin
+/// instance carries its own detector so per-language registration (ADR-0037)
+/// preserves the exact detector set the former monolithic plugin installed.
+fn detector_for(language: &str) -> Option<Arc<dyn LanguageDetector>> {
+    match language {
+        "java" => Some(Arc::new(JavaDetector)),
+        "python" => Some(Arc::new(PythonDetector)),
+        "typescript" => Some(Arc::new(TypescriptDetector("typescript"))),
+        "javascript" => Some(Arc::new(TypescriptDetector("javascript"))),
+        "html" => Some(Arc::new(HtmlDetector)),
+        "css" => Some(Arc::new(CssDetector)),
+        "json" => Some(Arc::new(JsonDetector)),
+        "go" => Some(Arc::new(GoDetector)),
+        "rust" => Some(Arc::new(RustDetector)),
+        "c" => Some(Arc::new(ClangdDetector("c"))),
+        "cpp" => Some(Arc::new(ClangdDetector("cpp"))),
+        _ => None,
+    }
+}
+
+/// One builtin language plugin: contributes a single language's entry and
+/// detector to the `SdkRegistry`, and (when the language has a runtime
+/// config) serves a config page over the in-process `ConfigRpc` surface.
+pub struct BuiltinLanguagePlugin {
+    plugin_id: String,
+    entry: SdkEntry,
+    detector: Option<Arc<dyn LanguageDetector>>,
+    db_path: Arc<str>,
+}
+
+impl BuiltinLanguagePlugin {
+    pub fn new(entry: SdkEntry, db_path: Arc<str>) -> Self {
+        let detector = detector_for(&entry.language);
+        let plugin_id = format!("sdk.lang.{}", entry.language);
+        Self {
+            plugin_id,
+            entry,
+            detector,
+            db_path,
+        }
+    }
+
+    /// True when the language has a runtime config to expose on a config
+    /// page. LSP-only entries (html/css/json) are install/status-managed in
+    /// `LspSection` and have nothing user-editable, so they get no config
+    /// page and never register into the config bridge.
+    pub fn configurable(&self) -> bool {
+        self.entry.runtime.is_some()
+    }
+}
+
+#[async_trait]
+impl Plugin for BuiltinLanguagePlugin {
+    fn id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    async fn init(&self, ctx: &Context) -> Result<(), HarnessError> {
+        // Qualifier must match the facade's registration and the sideloaded
+        // plugins' lookup ("sdk").
+        if let Some(registry) = ctx.service::<SdkRegistry>("sdk").await {
+            registry.register_entry(self.entry.clone()).await;
+            if let Some(detector) = &self.detector {
+                registry.register_detector(Arc::clone(detector)).await;
+            }
+        } else {
+            tracing::warn!(
+                language = %self.entry.language,
+                "SdkRegistry service missing; builtin SDK contribution skipped"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ConfigRpc for BuiltinLanguagePlugin {
+    async fn rpc_request(&self, method: &str, params: Value) -> Result<Value, HarnessError> {
+        match method {
+            "config/schema" => Ok(json!({ "schema": language_config_schema() })),
+            "config/get" => {
+                let cfg = self.merged_config().await?;
+                Ok(json!({ "config": cfg }))
+            }
+            "config/set" => {
+                let submitted = params.get("config").cloned().unwrap_or(Value::Null);
+                self.write_config(submitted).await?;
+                Ok(json!({ "ok": true }))
+            }
+            _ => Err(config_err(&self.entry.language, format!("method '{method}' is not a valid config method"))),
+        }
+    }
+}
+
+impl BuiltinLanguagePlugin {
+    /// The user-override-merged runtime config in the form shape the config
+    /// page renders (camelCase, envVars as "KEY=VALUE" strings).
+    async fn merged_config(&self) -> Result<Value, HarnessError> {
+        let Some(runtime) = &self.entry.runtime else {
+            return Err(config_err(
+                &self.entry.language,
+                "language has no runtime config".into(),
+            ));
+        };
+        let mut cfg = runtime_config_to_form(runtime);
+        let blob = load_sdk_blob(&self.db_path, &self.entry.language).await?;
+        if let Some(user) = blob.get("languages").and_then(|l| l.get(&self.entry.language)) {
+            if let (Some(base), Some(user)) = (cfg.as_object_mut(), user.as_object()) {
+                for (k, v) in user {
+                    base.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        // The KV layer stores envVars as an object (the frontend Record
+        // shape); the form contract wants "KEY=VALUE" strings — normalize.
+        if let Some(base) = cfg.as_object_mut() {
+            if let Some(env) = base.get("envVars") {
+                if !env.is_array() {
+                    let normalized = env_object_to_form(env);
+                    base.insert("envVars".into(), normalized);
+                }
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// Writes the submitted form values into the language's own segment of
+    /// the `sdk_configs` blob. Other languages' segments are untouched.
+    async fn write_config(&self, submitted: Value) -> Result<(), HarnessError> {
+        let Some(obj) = submitted.as_object() else {
+            return Err(config_err(
+                &self.entry.language,
+                "config/set expects a JSON object".into(),
+            ));
+        };
+        let mut record = Map::new();
+        for (k, v) in obj {
+            if k == "envVars" {
+                record.insert("envVars".into(), env_vars_from_form(v));
+            } else {
+                record.insert(k.clone(), v.clone());
+            }
+        }
+        let mut blob = load_sdk_blob(&self.db_path, &self.entry.language).await?;
+        {
+            let Some(root) = blob.as_object_mut() else {
+                return Err(config_err(
+                    &self.entry.language,
+                    "sdk_configs blob is not a JSON object".into(),
+                ));
+            };
+            let seg = root
+                .entry("languages".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let Some(seg_obj) = seg.as_object_mut() else {
+                return Err(config_err(
+                    &self.entry.language,
+                    "sdk_configs.languages is not a JSON object".into(),
+                ));
+            };
+            seg_obj.insert(self.entry.language.clone(), Value::Object(record));
+        }
+        save_sdk_blob(&self.db_path, blob, &self.entry.language).await
+    }
+}
+
+/// One builtin build-types plugin (`sdk.builds`): contributes the 7 project
+/// build types to the `SdkRegistry` and serves one config page covering all
+/// of them (build types map to manifest files, not to a single language).
+pub struct BuiltinBuildTypesPlugin {
+    builds: Vec<BuildType>,
+    db_path: Arc<str>,
+}
+
+impl BuiltinBuildTypesPlugin {
+    pub fn new(builds: Vec<BuildType>, db_path: Arc<str>) -> Self {
+        Self { builds, db_path }
+    }
+}
+
+#[async_trait]
+impl Plugin for BuiltinBuildTypesPlugin {
+    fn id(&self) -> &str {
+        "sdk.builds"
+    }
+
+    async fn init(&self, ctx: &Context) -> Result<(), HarnessError> {
+        if let Some(registry) = ctx.service::<SdkRegistry>("sdk").await {
+            for build in &self.builds {
+                registry.register_build(build.clone()).await;
+            }
+        } else {
+            tracing::warn!("SdkRegistry service missing; builtin build types skipped");
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ConfigRpc for BuiltinBuildTypesPlugin {
+    async fn rpc_request(&self, method: &str, params: Value) -> Result<Value, HarnessError> {
+        match method {
+            "config/schema" => Ok(json!({ "schema": build_config_schema(&self.builds) })),
+            "config/get" => {
+                let cfg = self.merged_builds().await?;
+                Ok(json!({ "config": cfg }))
+            }
+            "config/set" => {
+                let submitted = params.get("config").cloned().unwrap_or(Value::Null);
+                self.write_builds(submitted).await?;
+                Ok(json!({ "ok": true }))
+            }
+            _ => Err(config_err(
+                "sdk.builds",
+                format!("method '{method}' is not a valid config method"),
+            )),
+        }
+    }
+}
+
+impl BuiltinBuildTypesPlugin {
+    /// All build types merged with user overrides, keyed by build id.
+    async fn merged_builds(&self) -> Result<Value, HarnessError> {
+        let blob = load_sdk_blob(&self.db_path, "sdk.builds").await?;
+        let mut out = Map::new();
+        for build in &self.builds {
+            let mut form = build_type_to_form(build);
+            if let Some(user) = blob.get("builds").and_then(|s| s.get(&build.id)) {
+                if let (Some(base), Some(user)) = (form.as_object_mut(), user.as_object()) {
+                    for (k, v) in user {
+                        base.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            out.insert(build.id.clone(), form);
+        }
+        Ok(Value::Object(out))
+    }
+
+    /// Writes only the build ids the plugin knows about; unknown keys in the
+    /// submitted object (e.g. sideloaded build types) are left untouched.
+    async fn write_builds(&self, submitted: Value) -> Result<(), HarnessError> {
+        let Some(obj) = submitted.as_object() else {
+            return Err(config_err(
+                "sdk.builds",
+                "config/set expects a JSON object".into(),
+            ));
+        };
+        let mut blob = load_sdk_blob(&self.db_path, "sdk.builds").await?;
+        {
+            let Some(root) = blob.as_object_mut() else {
+                return Err(config_err(
+                    "sdk.builds",
+                    "sdk_configs blob is not a JSON object".into(),
+                ));
+            };
+            let seg = root
+                .entry("builds".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let Some(seg_obj) = seg.as_object_mut() else {
+                return Err(config_err(
+                    "sdk.builds",
+                    "sdk_configs.builds is not a JSON object".into(),
+                ));
+            };
+            for build in &self.builds {
+                if let Some(v) = obj.get(&build.id) {
+                    seg_obj.insert(build.id.clone(), v.clone());
+                }
+            }
+        }
+        save_sdk_blob(&self.db_path, blob, "sdk.builds").await
+    }
+}
+
+// ---------- Config value shapes (the form contract) ----------
+
+/// Registry `RuntimeConfig` → config-page form shape (camelCase, matching
+/// the frontend `SdkLanguageConfig` field names).
+fn runtime_config_to_form(runtime: &RuntimeConfig) -> Value {
+    json!({
+        "command": runtime.command,
+        "args": runtime.args,
+        "enabled": runtime.enabled,
+        "preRunCommand": runtime.pre_run_command.clone().unwrap_or_default(),
+        "workingDir": runtime.working_dir.clone().unwrap_or_default(),
+        "envVars": env_vars_to_form(&runtime.env_vars),
+    })
+}
+
+/// Registry `BuildType` → config-page form shape (camelCase).
+fn build_type_to_form(build: &BuildType) -> Value {
+    json!({
+        "manifestFile": build.manifest_file,
+        "command": build.command,
+        "enabled": build.enabled,
+        "outputDir": build.output_dir.clone().unwrap_or_default(),
+    })
+}
+
+/// Vec<(K, V)> → sorted `["K=V", …]` strings (stable form rendering order).
+fn env_vars_to_form(vars: &[(String, String)]) -> Vec<String> {
+    let mut pairs: Vec<String> = vars
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+/// `["K=V", …]` strings → object. Entries without `=` are dropped.
+fn env_vars_from_form(value: &Value) -> Value {
+    let mut map = Map::new();
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(s) = item.as_str() {
+                if let Some((k, v)) = s.split_once('=') {
+                    let key = k.trim();
+                    if !key.is_empty() {
+                        map.insert(key.to_string(), Value::String(v.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+/// KV Record object → sorted `["K=V", …]` form strings.
+fn env_object_to_form(value: &Value) -> Value {
+    let mut pairs: Vec<String> = value
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| match v.as_str() {
+                    Some(s) => format!("{k}={s}"),
+                    None => format!("{k}"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    pairs.sort();
+    Value::Array(pairs.into_iter().map(Value::String).collect())
+}
+
+/// JSON Schema for one language's runtime config page. All language plugins
+/// share the same template — their fields are isomorphic (ADR-0037 §3).
+fn language_config_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "enabled": {
+                "type": "boolean",
+                "description": "Whether this language's run entry is active"
+            },
+            "command": {
+                "type": "string",
+                "description": "Base command to execute (e.g. python, cargo run)"
+            },
+            "args": {
+                "type": "string",
+                "description": "Extra arguments inserted before the file path"
+            },
+            "preRunCommand": {
+                "type": "string",
+                "description": "Command to run before the main run command (compile step)"
+            },
+            "workingDir": {
+                "type": "string",
+                "description": "Working directory (defaults to the file's directory)"
+            },
+            "envVars": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Environment variables as KEY=VALUE strings"
+            }
+        },
+        "required": ["command"]
+    })
+}
+
+/// JSON Schema for the build-types config page: one object per build id.
+fn build_config_schema(builds: &[BuildType]) -> Value {
+    let mut props = Map::new();
+    for build in builds {
+        props.insert(
+            build.id.clone(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "manifestFile": { "type": "string" },
+                    "command": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "outputDir": { "type": "string" }
+                },
+                "required": ["manifestFile", "command"]
+            }),
+        );
+    }
+    json!({ "type": "object", "properties": props })
+}
+
+// ---------- sdk_configs blob persistence ----------
+
+fn config_err(plugin: &str, message: String) -> HarnessError {
+    HarnessError::PluginFailed {
+        plugin: plugin.to_string(),
+        phase: "config",
+        message,
+    }
+}
+
+/// Loads and normalizes the `sdk_configs` blob (missing/corrupt → `{}`).
+async fn load_sdk_blob(db_path: &Arc<str>, plugin: &str) -> Result<Value, HarnessError> {
+    let path = Arc::clone(db_path);
+    let plugin_owned = plugin.to_string();
+    let raw = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let db = crate::store::Db::open(&path).map_err(|e| e.to_string())?;
+        crate::store::repos::settings::get(&db.0, SDK_CONFIGS_KEY).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| config_err(&plugin_owned, e.to_string()))?
+    .map_err(|e| config_err(&plugin_owned, e))?;
+    let blob = match raw {
+        Some(s) if !s.trim().is_empty() => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
+        _ => json!({}),
+    };
+    Ok(if blob.is_object() { blob } else { json!({}) })
+}
+
+/// Persists the `sdk_configs` blob (UPSERT on the single KV key).
+async fn save_sdk_blob(
+    db_path: &Arc<str>,
+    blob: Value,
+    plugin: &str,
+) -> Result<(), HarnessError> {
+    let path = Arc::clone(db_path);
+    let plugin_owned = plugin.to_string();
+    let raw = serde_json::to_string(&blob)
+        .map_err(|e| config_err(&plugin_owned, e.to_string()))?;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let db = crate::store::Db::open(&path).map_err(|e| e.to_string())?;
+        crate::store::repos::settings::set(&db.0, SDK_CONFIGS_KEY, &raw).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| config_err(&plugin_owned, e.to_string()))?
+    .map_err(|e| config_err(&plugin_owned, e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::migrations;
+
+    async fn init_db(path: &Arc<str>) {
+        let p = Arc::clone(path);
+        tokio::task::spawn_blocking(move || {
+            let db = crate::store::Db::open(&p).unwrap();
+            migrations::run(&db.0).unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    fn temp_db() -> (tempfile::TempDir, Arc<str>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path: Arc<str> = Arc::from(dir.path().join("test.db").to_string_lossy().to_string());
+        (dir, path)
+    }
+
+    async fn ctx_with_registry() -> (Context, Arc<SdkRegistry>) {
+        let registry = Arc::new(SdkRegistry::new());
+        let ctx = Context::default();
+        ctx.register_service("sdk", "sdk", Arc::clone(&registry))
+            .await
+            .unwrap();
+        (ctx, registry)
+    }
+
+    fn entry_for(language: &str) -> SdkEntry {
+        builtin_entries()
+            .into_iter()
+            .find(|e| e.language == language)
+            .unwrap_or_else(|| panic!("no builtin entry for {language}"))
+    }
 
     #[tokio::test]
-    async fn builtin_plugin_registers_all_entries() {
-        let registry = Arc::new(SdkRegistry::new());
-        let plugin = BuiltinSdkPlugin::new(Arc::clone(&registry));
-        let ctx = Context::default();
-        plugin.init(&ctx).await.unwrap();
+    async fn language_plugins_contribute_all_entries_and_detectors() {
+        let (ctx, registry) = ctx_with_registry().await;
+        for entry in builtin_entries() {
+            let plugin = BuiltinLanguagePlugin::new(entry, Arc::from("unused"));
+            plugin.init(&ctx).await.unwrap();
+        }
+        let builds = BuiltinBuildTypesPlugin::new(builtin_build_types(), Arc::from("unused"));
+        builds.init(&ctx).await.unwrap();
 
         assert_eq!(registry.entry_count().await, 12); // 9 runtime + 3 LSP-only
+        assert_eq!(registry.detector_count().await, 11);
+        assert_eq!(registry.build_count().await, 7);
         let langs = registry.languages().await;
         for expected in [
-            "c",
-            "cpp",
-            "css",
-            "go",
-            "html",
-            "java",
-            "javascript",
-            "json",
-            "python",
-            "rust",
-            "shell",
-            "typescript",
+            "c", "cpp", "css", "go", "html", "java", "javascript", "json", "python", "rust",
+            "shell", "typescript",
         ] {
-            assert!(
-                langs.contains(&expected.into()),
-                "missing language: {expected}"
-            );
+            assert!(langs.contains(&expected.into()), "missing language: {expected}");
+        }
+        let python = registry.entry("python").await.unwrap();
+        assert_eq!(python.runtime.unwrap().command, "python");
+        let html = registry.entry("html").await.unwrap();
+        assert!(html.runtime.is_none());
+        assert!(html.lsp.is_some());
+    }
+
+    #[tokio::test]
+    async fn plugin_ids_use_sdk_lang_prefix() {
+        let python = BuiltinLanguagePlugin::new(entry_for("python"), Arc::from("unused"));
+        assert_eq!(python.id(), "sdk.lang.python");
+        let builds = BuiltinBuildTypesPlugin::new(builtin_build_types(), Arc::from("unused"));
+        assert_eq!(builds.id(), "sdk.builds");
+    }
+
+    #[tokio::test]
+    async fn configurable_requires_runtime() {
+        let python = BuiltinLanguagePlugin::new(entry_for("python"), Arc::from("unused"));
+        let html = BuiltinLanguagePlugin::new(entry_for("html"), Arc::from("unused"));
+        assert!(python.configurable());
+        assert!(!html.configurable());
+    }
+
+    #[tokio::test]
+    async fn config_schema_exposes_runtime_fields() {
+        let python = BuiltinLanguagePlugin::new(entry_for("python"), Arc::from("unused"));
+        let result = python
+            .rpc_request("config/schema", json!({}))
+            .await
+            .unwrap();
+        let props = result["schema"]["properties"].as_object().unwrap();
+        for key in ["command", "args", "enabled", "preRunCommand", "workingDir", "envVars"] {
+            assert!(props.contains_key(key), "schema missing {key}");
         }
     }
 
     #[tokio::test]
-    async fn builtin_plugin_registers_all_detectors() {
-        let registry = Arc::new(SdkRegistry::new());
-        let plugin = BuiltinSdkPlugin::new(Arc::clone(&registry));
-        let ctx = Context::default();
-        plugin.init(&ctx).await.unwrap();
-
-        assert_eq!(registry.detector_count().await, 11);
+    async fn config_get_returns_defaults_without_kv() {
+        let (_dir, path) = temp_db();
+        init_db(&path).await;
+        let python = BuiltinLanguagePlugin::new(entry_for("python"), path);
+        let result = python.rpc_request("config/get", json!({})).await.unwrap();
+        assert_eq!(result["config"]["command"], "python");
+        assert_eq!(result["config"]["enabled"], true);
+        assert_eq!(result["config"]["envVars"], json!([]));
     }
 
     #[tokio::test]
-    async fn builtin_plugin_registers_service_in_context() {
-        let registry = Arc::new(SdkRegistry::new());
-        let plugin = BuiltinSdkPlugin::new(Arc::clone(&registry));
-        let ctx = Context::default();
-        plugin.init(&ctx).await.unwrap();
-
-        let resolved = ctx.service::<SdkRegistry>("sdk").await;
-        assert!(resolved.is_some());
-    }
-
-    #[tokio::test]
-    async fn python_entry_has_runtime_and_lsp() {
-        let registry = Arc::new(SdkRegistry::new());
-        let plugin = BuiltinSdkPlugin::new(Arc::clone(&registry));
-        let ctx = Context::default();
-        plugin.init(&ctx).await.unwrap();
-
-        let entry = registry.entry("python").await.unwrap();
-        assert!(entry.runtime.is_some());
-        assert!(entry.lsp.is_some());
-        assert_eq!(entry.runtime.unwrap().command, "python");
-        assert_eq!(entry.lsp.unwrap().server_command, "basedpyright-langserver");
-    }
-
-    #[tokio::test]
-    async fn html_entry_is_lsp_only() {
-        let registry = Arc::new(SdkRegistry::new());
-        let plugin = BuiltinSdkPlugin::new(Arc::clone(&registry));
-        let ctx = Context::default();
-        plugin.init(&ctx).await.unwrap();
-
-        let entry = registry.entry("html").await.unwrap();
-        assert!(entry.runtime.is_none());
-        assert!(entry.lsp.is_some());
-    }
-
-    #[tokio::test]
-    async fn builtin_plugin_registers_build_types() {
-        let registry = Arc::new(SdkRegistry::new());
-        let plugin = BuiltinSdkPlugin::new(Arc::clone(&registry));
-        let ctx = Context::default();
-        plugin.init(&ctx).await.unwrap();
-
-        assert_eq!(registry.build_count().await, 7);
-        let ids: Vec<String> = registry
-            .all_builds()
+    async fn config_set_writes_only_own_language_segment() {
+        let (_dir, path) = temp_db();
+        init_db(&path).await;
+        let python = BuiltinLanguagePlugin::new(entry_for("python"), Arc::clone(&path));
+        python
+            .rpc_request(
+                "config/set",
+                json!({ "config": { "command": "python3.11", "args": "-u", "enabled": false,
+                                     "envVars": ["PYTHONDONTWRITEBYTECODE=1"] } }),
+            )
             .await
-            .into_iter()
-            .map(|b| b.id)
-            .collect();
+            .unwrap();
+
+        // config/get reflects the override
+        let result = python.rpc_request("config/get", json!({})).await.unwrap();
+        assert_eq!(result["config"]["command"], "python3.11");
+        assert_eq!(result["config"]["enabled"], false);
+        assert_eq!(result["config"]["envVars"], json!(["PYTHONDONTWRITEBYTECODE=1"]));
+
+        // the KV blob holds only python's segment; other languages untouched
+        let blob = load_sdk_blob(&path, "test").await.unwrap();
+        let langs = blob["languages"].as_object().unwrap();
+        assert_eq!(langs.len(), 1, "other language segments must not appear");
+        assert_eq!(langs["python"]["command"], "python3.11");
         assert_eq!(
-            ids,
-            vec!["cargo", "cmake", "go", "gradle", "make", "maven", "node"]
+            langs["python"]["envVars"],
+            json!({ "PYTHONDONTWRITEBYTECODE": "1" })
         );
-        let cargo = registry.build("cargo").await.unwrap();
-        assert_eq!(cargo.manifest_file, "Cargo.toml");
-        assert_eq!(cargo.command, "cargo build");
-        assert_eq!(cargo.output_dir.as_deref(), Some("target/debug"));
+
+        // rust's plugin still sees its own registry default
+        let rust = BuiltinLanguagePlugin::new(entry_for("rust"), path);
+        let result = rust.rpc_request("config/get", json!({})).await.unwrap();
+        assert_eq!(result["config"]["command"], "cargo run");
+    }
+
+    #[tokio::test]
+    async fn config_set_rejects_non_object() {
+        let (_dir, path) = temp_db();
+        init_db(&path).await;
+        let python = BuiltinLanguagePlugin::new(entry_for("python"), path);
+        let err = python
+            .rpc_request("config/set", json!({ "config": "nope" }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("expects a JSON object"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn builds_config_roundtrip_touches_only_known_ids() {
+        let (_dir, path) = temp_db();
+        init_db(&path).await;
+        let builds = BuiltinBuildTypesPlugin::new(builtin_build_types(), Arc::clone(&path));
+        builds
+            .rpc_request(
+                "config/set",
+                json!({ "config": { "node": { "manifestFile": "package.json",
+                                               "command": "pnpm build", "enabled": true,
+                                               "outputDir": "dist" } } }),
+            )
+            .await
+            .unwrap();
+
+        let result = builds.rpc_request("config/get", json!({})).await.unwrap();
+        assert_eq!(result["config"]["node"]["command"], "pnpm build");
+        assert_eq!(result["config"]["cargo"]["command"], "cargo build");
+        assert_eq!(result["config"]["cargo"]["enabled"], true);
+
+        let blob = load_sdk_blob(&path, "test").await.unwrap();
+        let seg = blob["builds"].as_object().unwrap();
+        assert_eq!(seg.len(), 1, "only the submitted build id is persisted");
+        assert_eq!(seg["node"]["command"], "pnpm build");
+    }
+
+    #[tokio::test]
+    async fn unknown_config_method_is_rejected() {
+        let python = BuiltinLanguagePlugin::new(entry_for("python"), Arc::from("unused"));
+        let err = python
+            .rpc_request("tools/call", json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not a valid config method"), "{err}");
     }
 }

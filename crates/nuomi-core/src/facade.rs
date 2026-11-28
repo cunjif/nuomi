@@ -14,16 +14,19 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::domain::{new_id, now_ms, AutoRemember, EventRecord, ProviderProtocol, Session};
+use crate::harness::config_bridge::ConfigRpc;
 use crate::harness::sideload::{
     apply_to_report, scan, BootReport, LoadOutcome, SideloadedPlugin, Tolerant,
 };
-use crate::harness::{Context, HarnessError, Kernel};
+use crate::harness::{Context, HarnessError, Kernel, Plugin};
 use crate::plugins::{
     agent_task_tools::{build_agent_task_tools, AgentTaskToolContext},
-    BuiltinSdkPlugin, DeltaCallback, HookRegistry, HooksPlugin, LoopConfig, LoopEngine,
-    LoopRunResult, MemoryPlugin, MemoryService, SandboxPlugin, SandboxService, SystemPromptPlugin,
-    SystemPromptService, ToolRegistry, ToolsPlugin, TurnHook, TurnOverride,
+    BuiltinBuildTypesPlugin, BuiltinLanguagePlugin, DeltaCallback, HookRegistry, HooksPlugin,
+    LoopConfig, LoopEngine, LoopRunResult, MemoryPlugin, MemoryService, SandboxPlugin,
+    SandboxService, SystemPromptPlugin, SystemPromptService, ToolRegistry, ToolsPlugin, TurnHook,
+    TurnOverride,
 };
+use crate::plugins::sdk_builtin;
 use crate::providers::{
     sensenova_base_url, AnthropicCompatibleClient, ChatMessage, ChatResponse, FakeLlm, LlmProvider,
     MessageRole, OpenAiCompatibleClient,
@@ -310,12 +313,41 @@ impl NuomiKernel {
             db_path.clone(),
         )))?;
 
-        // SDK & Runtime Environment (ADR-0035): the builtin plugin
-        // contributes 12 language entries + 11 LSP detection strategies
-        // to the SdkRegistry. Third-party plugins can add more via
-        // `[[sdk]]` manifest entries.
+        // SDK & Runtime Environment (ADR-0035/0037): the SdkRegistry service
+        // is shared by builtin language plugins and sideloaded `[[sdk]]`
+        // contributions (qualifier "sdk"). One builtin plugin per language
+        // (`sdk.lang.<language>`) plus one build-types plugin (`sdk.builds`) —
+        // each is configurable from the Plugins page through the in-process
+        // ConfigRpc surface (ADR-0036 contract, in-memory transport).
         let sdk_registry = Arc::new(SdkRegistry::new());
-        kernel.register(Arc::new(BuiltinSdkPlugin::new(Arc::clone(&sdk_registry))))?;
+        ctx.register_service("sdk", "sdk", Arc::clone(&sdk_registry)).await?;
+        let config_bridge = ctx
+            .service::<crate::harness::ConfigBridgeRegistry>("config_bridge")
+            .await;
+        for entry in sdk_builtin::builtin_entries() {
+            let plugin = Arc::new(BuiltinLanguagePlugin::new(entry, Arc::clone(&db_path)));
+            if plugin.configurable() {
+                if let Some(bridge) = &config_bridge {
+                    bridge
+                        .register(plugin.id().to_string(), Arc::clone(&plugin) as Arc<dyn ConfigRpc>)
+                        .await;
+                }
+            }
+            kernel.register(plugin)?;
+        }
+        let builds_plugin = Arc::new(BuiltinBuildTypesPlugin::new(
+            sdk_builtin::builtin_build_types(),
+            Arc::clone(&db_path),
+        ));
+        if let Some(bridge) = &config_bridge {
+            bridge
+                .register(
+                    builds_plugin.id().to_string(),
+                    Arc::clone(&builds_plugin) as Arc<dyn ConfigRpc>,
+                )
+                .await;
+        }
+        kernel.register(builds_plugin)?;
 
         // Side-loaded third-party plugins (ADR 0009). Failures are recorded
         // into the boot report and never abort boot (Tolerant adapter).

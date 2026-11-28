@@ -989,6 +989,8 @@
     "title": "扩展中心",
     "subtitle": "一套系统管理内置编辑器扩展与内核插件（ADR 0009 / 0010）。",
     "builtinSection": "内置编辑器扩展",
+    "languageSection": "语言运行环境",
+    "buildsSection": "构建环境",
     "pluginSection": "内核插件",
     "kindBuiltin": "编辑器扩展",
     "kindPlugin": "内核插件",

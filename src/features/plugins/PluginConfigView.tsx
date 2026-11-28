@@ -18,6 +18,29 @@ export function PluginConfigView(): ReactNode {
   const qc = useQueryClient();
   const [formValues, setFormValues] = useState<Record<string, JsonValue>>({});
 
+  // Builtin language/build plugins (ADR-0037) resolve a human label from the
+  // SdkRegistry listings; side-loaded plugins keep their id as the title.
+  const sdkEntriesQuery = useQuery({
+    queryKey: ["sdk-entries"],
+    queryFn: () => ipc.sdkListConfigs(),
+    enabled: pluginId !== null && pluginId.startsWith("sdk.lang."),
+  });
+  const sdkBuildsQuery = useQuery({
+    queryKey: ["sdk-build-types"],
+    queryFn: () => ipc.sdkListBuilds(),
+    enabled: pluginId !== null && pluginId === "sdk.builds",
+  });
+  let displayName = pluginId ?? "";
+  if (pluginId !== null && pluginId.startsWith("sdk.lang.")) {
+    const lang = pluginId.slice("sdk.lang.".length);
+    displayName =
+      sdkEntriesQuery.data?.find((e) => e.language === lang)?.label ?? pluginId;
+  } else if (pluginId === "sdk.builds") {
+    displayName = sdkBuildsQuery.data?.length
+      ? t("plugins.buildsSection")
+      : (pluginId ?? "");
+  }
+
   const schemaQuery = useQuery({
     queryKey: ["plugin-config-schema", pluginId],
     queryFn: async () => {
@@ -92,7 +115,7 @@ export function PluginConfigView(): ReactNode {
             ← {t("plugins.back")}
           </button>
           <h1 className="font-note-hand text-xl text-ink-accent">
-            {t("plugins.configTitle", { name: pluginId })}
+            {t("plugins.configTitle", { name: displayName })}
           </h1>
         </div>
       </header>
