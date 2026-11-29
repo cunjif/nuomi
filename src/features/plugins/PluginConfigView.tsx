@@ -25,20 +25,11 @@ export function PluginConfigView(): ReactNode {
     queryFn: () => ipc.sdkListConfigs(),
     enabled: pluginId !== null && pluginId.startsWith("sdk.lang."),
   });
-  const sdkBuildsQuery = useQuery({
-    queryKey: ["sdk-build-types"],
-    queryFn: () => ipc.sdkListBuilds(),
-    enabled: pluginId !== null && pluginId === "sdk.builds",
-  });
   let displayName = pluginId ?? "";
   if (pluginId !== null && pluginId.startsWith("sdk.lang.")) {
     const lang = pluginId.slice("sdk.lang.".length);
     displayName =
       sdkEntriesQuery.data?.find((e) => e.language === lang)?.label ?? pluginId;
-  } else if (pluginId === "sdk.builds") {
-    displayName = sdkBuildsQuery.data?.length
-      ? t("plugins.buildsSection")
-      : (pluginId ?? "");
   }
 
   const schemaQuery = useQuery({

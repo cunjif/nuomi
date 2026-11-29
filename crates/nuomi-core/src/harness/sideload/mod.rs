@@ -773,6 +773,61 @@ server_command = "elixir-ls"
     }
 
     #[tokio::test]
+    async fn sdk_manifest_overrides_builtin_entry() {
+        // A user plugin tweaking an existing language (ADR-0038): only the
+        // runtime command is provided, everything else stays builtin.
+        let (plugin, _dir) = plugin_from_toml(
+            r#"
+id = "python-plus"
+name = "Python Plus"
+version = "0.1.0"
+api_version = 1
+entry = ["python", "plugin.py"]
+
+[[sdk]]
+language = "python"
+
+[sdk.runtime]
+command = "python-custom"
+"#,
+        );
+        let ctx = Context::default();
+        let registry = Arc::new(SdkRegistry::new());
+        ctx.register_service("kernel", "sdk", Arc::clone(&registry))
+            .await
+            .unwrap();
+
+        // Builtin language plugin contributes first (boot order)…
+        let builtin = crate::plugins::sdk_builtin::builtin_entries()
+            .into_iter()
+            .find(|e| e.language == "python")
+            .expect("builtin python entry exists");
+        registry.register_entry(builtin).await;
+        assert_eq!(
+            registry
+                .entry("python")
+                .await
+                .unwrap()
+                .runtime
+                .unwrap()
+                .command,
+            "python"
+        );
+
+        // …then the sideloaded plugin overrides the runtime.
+        let (_config_conn, detect_conn) = idle_conn();
+        plugin.register_sdk(&ctx, &detect_conn).await;
+
+        let entry = registry.entry("python").await.unwrap();
+        assert_eq!(entry.runtime.unwrap().command, "python-custom");
+        assert_eq!(entry.source, SdkSource::Sideloaded("python-plus".into()));
+        assert!(
+            entry.lsp.is_some(),
+            "an unprovided lsp subsection keeps the builtin one"
+        );
+    }
+
+    #[tokio::test]
     async fn config_manifest_registers_on_the_bridge() {
         let (plugin, _dir) = plugin_from_toml(
             r#"

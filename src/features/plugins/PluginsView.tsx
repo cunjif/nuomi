@@ -6,7 +6,7 @@ import { describeError } from "../../i18n";
 import { ipc } from "../../lib/ipc/client";
 import { toast } from "../../lib/store/toastStore";
 import { useUiStore } from "../../lib/store/uiStore";
-import type { PluginInfoDto, SdkBuildTypeDto, SdkEntryDto } from "../../lib/ipc/bindings.gen";
+import type { PluginInfoDto, SdkEntryDto } from "../../lib/ipc/bindings.gen";
 import { Icon } from "../../components/ui/Icon/Icon";
 import { useSdkConfigs } from "../shell/run/useSdkConfigs";
 import {
@@ -124,7 +124,10 @@ function ConfigureButton({ pluginId }: { pluginId: string }): ReactNode {
   );
 }
 
-/** One builtin language plugin row: toggle + rightmost configure button. */
+/** One language row. Builtin rows expose the builtin config page; when a
+ * sideloaded plugin overrides the language (ADR-0038), the row shows the
+ * overriding plugin and no button — that plugin's config lives on its own
+ * card. */
 function LanguageRow({
   entry,
   enabled,
@@ -134,12 +137,24 @@ function LanguageRow({
   enabled: boolean;
   onToggle: (next: boolean) => void;
 }): ReactNode {
+  const { t } = useTranslation();
+  const overrideSource =
+    typeof entry.source === "object" ? entry.source.sideloaded : null;
   return (
     <li className="flex items-center gap-3 rounded-[12px_255px_15px_225px/225px_15px_255px_12px] border border-ink-muted/25 bg-surface-overlay px-4 py-3">
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <span className="font-note-hand text-base text-ink-accent">{entry.label}</span>
-          <KindBadge kind="builtin" />
+          {overrideSource !== null ? (
+            <span
+              className="rounded-full bg-ink-accent/10 px-2 py-0.5 text-[10px] tracking-wide text-ink-accent"
+              title={overrideSource}
+            >
+              {t("plugins.overriddenBy", { id: overrideSource })}
+            </span>
+          ) : (
+            <KindBadge kind="builtin" />
+          )}
           <span className="font-mono text-[10px] text-ink-muted">sdk.lang.{entry.language}</span>
         </div>
         <p className="mt-0.5 truncate font-mono text-[11px] text-ink-muted">
@@ -147,35 +162,9 @@ function LanguageRow({
         </p>
       </div>
       <SdkToggle enabled={enabled} label={entry.label} onToggle={onToggle} />
-      <ConfigureButton pluginId={`sdk.lang.${entry.language}`} />
-    </li>
-  );
-}
-
-/** One builtin build-type row. All rows share the `sdk.builds` config page. */
-function BuildRow({
-  build,
-  enabled,
-  onToggle,
-}: {
-  build: SdkBuildTypeDto;
-  enabled: boolean;
-  onToggle: (next: boolean) => void;
-}): ReactNode {
-  return (
-    <li className="flex items-center gap-3 rounded-[12px_255px_15px_225px/225px_15px_255px_12px] border border-ink-muted/25 bg-surface-overlay px-4 py-3">
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
-          <span className="font-note-hand text-base text-ink-accent">{build.label}</span>
-          <KindBadge kind="builtin" />
-          <span className="font-mono text-[10px] text-ink-muted">sdk.builds.{build.id}</span>
-        </div>
-        <p className="mt-0.5 truncate font-mono text-[11px] text-ink-muted">
-          {build.manifestFile} → {build.command}
-        </p>
-      </div>
-      <SdkToggle enabled={enabled} label={build.label} onToggle={onToggle} />
-      <ConfigureButton pluginId="sdk.builds" />
+      {overrideSource === null && (
+        <ConfigureButton pluginId={`sdk.lang.${entry.language}`} />
+      )}
     </li>
   );
 }
@@ -341,26 +330,20 @@ export function PluginsView(): ReactNode {
     queryFn: () => ipc.pluginList(),
   });
 
-  // Builtin language/build plugin rows (ADR-0037). Registry entries carry the
-  // defaults; the merged configs (user overrides over defaults) drive the
-  // enable chips, reusing the same queries useSdkConfigs subscribes to.
-  const { configs, updateLanguage, updateBuild } = useSdkConfigs();
+  // Builtin language plugin rows (ADR-0037): one row per language plugin
+  // (`sdk.lang.*`), each carrying that language's runtime + its owned project
+  // build types in its config page. Registry entries carry the defaults; the
+  // merged configs (user overrides over defaults) drive the enable chips,
+  // reusing the same queries useSdkConfigs subscribes to.
+  const { configs, updateLanguage } = useSdkConfigs();
   const sdkEntriesQuery = useQuery({
     queryKey: ["sdk-entries"],
     queryFn: () => ipc.sdkListConfigs(),
   });
-  const sdkBuildsQuery = useQuery({
-    queryKey: ["sdk-build-types"],
-    queryFn: () => ipc.sdkListBuilds(),
-  });
   const languageRows = useMemo(
-    () =>
-      (sdkEntriesQuery.data ?? []).filter(
-        (e) => e.source === "builtin" && e.runtime !== null,
-      ),
+    () => (sdkEntriesQuery.data ?? []).filter((e) => e.runtime !== null),
     [sdkEntriesQuery.data],
   );
-  const buildRows = useMemo(() => sdkBuildsQuery.data ?? [], [sdkBuildsQuery.data]);
 
   const installMut = useMutation({
     mutationFn: (path: string) => ipc.pluginInstallFromPath(path),
@@ -463,26 +446,6 @@ export function PluginsView(): ReactNode {
                   entry={entry}
                   enabled={configs.languages[entry.language]?.enabled ?? true}
                   onToggle={(next) => updateLanguage(entry.language, { enabled: next })}
-                />
-              ))}
-            </ul>
-          )}
-        </section>
-
-        <section className="mt-4">
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-ink-muted/70">
-            {t("plugins.buildsSection")}
-          </h2>
-          {buildRows.length === 0 ? (
-            <p className="mt-1 text-sm text-ink-muted">{t("common.empty")}</p>
-          ) : (
-            <ul className="mt-2 grid gap-2">
-              {buildRows.map((build) => (
-                <BuildRow
-                  key={build.id}
-                  build={build}
-                  enabled={configs.builds[build.id]?.enabled ?? true}
-                  onToggle={(next) => updateBuild(build.id, { enabled: next })}
                 />
               ))}
             </ul>

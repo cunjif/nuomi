@@ -21,10 +21,9 @@ use crate::harness::sideload::{
 use crate::harness::{Context, HarnessError, Kernel, Plugin};
 use crate::plugins::{
     agent_task_tools::{build_agent_task_tools, AgentTaskToolContext},
-    BuiltinBuildTypesPlugin, BuiltinLanguagePlugin, DeltaCallback, HookRegistry, HooksPlugin,
-    LoopConfig, LoopEngine, LoopRunResult, MemoryPlugin, MemoryService, SandboxPlugin,
-    SandboxService, SystemPromptPlugin, SystemPromptService, ToolRegistry, ToolsPlugin, TurnHook,
-    TurnOverride,
+    BuiltinLanguagePlugin, DeltaCallback, HookRegistry, HooksPlugin, LoopConfig, LoopEngine,
+    LoopRunResult, MemoryPlugin, MemoryService, SandboxPlugin, SandboxService, SystemPromptPlugin,
+    SystemPromptService, ToolRegistry, ToolsPlugin, TurnHook, TurnOverride,
 };
 use crate::plugins::sdk_builtin;
 use crate::providers::{
@@ -315,17 +314,22 @@ impl NuomiKernel {
 
         // SDK & Runtime Environment (ADR-0035/0037): the SdkRegistry service
         // is shared by builtin language plugins and sideloaded `[[sdk]]`
-        // contributions (qualifier "sdk"). One builtin plugin per language
-        // (`sdk.lang.<language>`) plus one build-types plugin (`sdk.builds`) —
-        // each is configurable from the Plugins page through the in-process
-        // ConfigRpc surface (ADR-0036 contract, in-memory transport).
+        // contributions (qualifier "sdk"). ONE builtin plugin per language
+        // (`sdk.lang.<language>`), each contributing its runtime/LSP entry,
+        // detector, and its owned project build types — configurable from the
+        // Plugins page through the in-process ConfigRpc surface (ADR-0036
+        // contract, in-memory transport).
         let sdk_registry = Arc::new(SdkRegistry::new());
         ctx.register_service("sdk", "sdk", Arc::clone(&sdk_registry)).await?;
         let config_bridge = ctx
             .service::<crate::harness::ConfigBridgeRegistry>("config_bridge")
             .await;
         for entry in sdk_builtin::builtin_entries() {
-            let plugin = Arc::new(BuiltinLanguagePlugin::new(entry, Arc::clone(&db_path)));
+            let plugin = Arc::new(BuiltinLanguagePlugin::new(
+                entry,
+                Arc::clone(&sdk_registry),
+                Arc::clone(&db_path),
+            ));
             if plugin.configurable() {
                 if let Some(bridge) = &config_bridge {
                     bridge
@@ -335,19 +339,6 @@ impl NuomiKernel {
             }
             kernel.register(plugin)?;
         }
-        let builds_plugin = Arc::new(BuiltinBuildTypesPlugin::new(
-            sdk_builtin::builtin_build_types(),
-            Arc::clone(&db_path),
-        ));
-        if let Some(bridge) = &config_bridge {
-            bridge
-                .register(
-                    builds_plugin.id().to_string(),
-                    Arc::clone(&builds_plugin) as Arc<dyn ConfigRpc>,
-                )
-                .await;
-        }
-        kernel.register(builds_plugin)?;
 
         // Side-loaded third-party plugins (ADR 0009). Failures are recorded
         // into the boot report and never abort boot (Tolerant adapter).

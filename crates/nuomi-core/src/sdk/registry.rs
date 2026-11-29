@@ -201,12 +201,38 @@ impl LanguageDetector for CandidateDetector {
     }
 }
 
+/// Field-level merge for a language entry (ADR-0038): the incoming
+/// (sideloaded) contribution wins for every field it provides; absent fields
+/// keep the existing value. Runtime/build/LSP are subsection-level
+/// replacements — a provided subsection replaces the existing one whole.
+fn merge_entry(base: SdkEntry, incoming: SdkEntry) -> SdkEntry {
+    SdkEntry {
+        language: base.language,
+        label: if incoming.label.trim().is_empty() {
+            base.label
+        } else {
+            incoming.label
+        },
+        file_extensions: if incoming.file_extensions.is_empty() {
+            base.file_extensions
+        } else {
+            incoming.file_extensions
+        },
+        runtime: incoming.runtime.or(base.runtime),
+        build: incoming.build.or(base.build),
+        lsp: incoming.lsp.or(base.lsp),
+        source: incoming.source,
+    }
+}
+
 /// Central registry for SDK & runtime configuration, shared via the plugin
 /// Context (same pattern as `ToolRegistry` / `HookRegistry`).
 #[derive(Default)]
 pub struct SdkRegistry {
     entries: RwLock<HashMap<String, SdkEntry>>,
-    detectors: RwLock<Vec<Arc<dyn LanguageDetector>>>,
+    /// Keyed by language: one detector per language, later registrations
+    /// replace earlier ones (ADR-0038: sideloaded strategies win).
+    detectors: RwLock<HashMap<String, Arc<dyn LanguageDetector>>>,
     builds: RwLock<HashMap<String, BuildType>>,
 }
 
@@ -215,42 +241,54 @@ impl SdkRegistry {
         Self::default()
     }
 
-    /// Register or replace an SDK entry. Built-in entries take precedence
-    /// over sideloaded entries for the same language (builtin wins).
+    /// Register or replace an SDK entry. User (sideloaded) contributions win
+    /// over builtin ones (ADR-0038): when a sideloaded entry targets an
+    /// existing language, the fields it provides replace the existing ones,
+    /// and absent fields (`None` / empty label / empty file_extensions) keep
+    /// the existing value — an override may be a partial tweak. Builtin
+    /// contributions never clobber a sideloaded entry.
     pub async fn register_entry(&self, entry: SdkEntry) {
         let mut entries = self.entries.write().await;
         match entries.get(&entry.language) {
-            Some(existing)
-                if existing.source == SdkSource::Builtin && entry.source != SdkSource::Builtin =>
-            {
-                tracing::warn!(
-                    "SDK entry for '{}' from {:?} ignored — builtin takes precedence",
-                    entry.language,
-                    entry.source
-                );
-                return;
+            Some(existing) => {
+                let incoming_wins = !(existing.source != SdkSource::Builtin
+                    && entry.source == SdkSource::Builtin);
+                if !incoming_wins {
+                    return;
+                }
+                if existing.source == SdkSource::Builtin
+                    && entry.source != SdkSource::Builtin
+                {
+                    tracing::info!(
+                        language = %entry.language,
+                        source = ?entry.source,
+                        "SDK entry overridden by sideloaded contribution (ADR-0038)"
+                    );
+                }
+                let merged = merge_entry(existing.clone(), entry);
+                entries.insert(merged.language.clone(), merged);
             }
-            _ => {}
+            None => {
+                entries.insert(entry.language.clone(), entry);
+            }
         }
-        entries.insert(entry.language.clone(), entry);
     }
 
-    /// Register or replace a project-level build type. Built-in build types
-    /// take precedence over sideloaded ones, same as `register_entry`.
+    /// Register or replace a project-level build type. Sideloaded (user)
+    /// contributions override builtin ones (ADR-0038); builtin contributions
+    /// never clobber a sideloaded override.
     pub async fn register_build(&self, build: BuildType) {
         let mut builds = self.builds.write().await;
-        match builds.get(&build.id) {
-            Some(existing)
-                if existing.source == SdkSource::Builtin && build.source != SdkSource::Builtin =>
-            {
-                tracing::warn!(
-                    "build type '{}' from {:?} ignored — builtin takes precedence",
-                    build.id,
-                    build.source
-                );
+        if let Some(existing) = builds.get(&build.id) {
+            if existing.source != SdkSource::Builtin && build.source == SdkSource::Builtin {
                 return;
             }
-            _ => {}
+            if existing.source == SdkSource::Builtin && build.source != SdkSource::Builtin {
+                tracing::info!(
+                    build = %build.id,
+                    "build type overridden by sideloaded contribution (ADR-0038)"
+                );
+            }
         }
         builds.insert(build.id.clone(), build);
     }
@@ -273,10 +311,12 @@ impl SdkRegistry {
         self.builds.read().await.len()
     }
 
-    /// Register a language detector.
+    /// Register a language detector. Later registrations for the same
+    /// language replace earlier ones — sideloaded strategies (registered
+    /// after builtin plugins at boot) override builtin ones (ADR-0038).
     pub async fn register_detector(&self, detector: Arc<dyn LanguageDetector>) {
         let mut detectors = self.detectors.write().await;
-        detectors.push(detector);
+        detectors.insert(detector.language().to_string(), detector);
     }
 
     /// Get the SDK entry for a language.
@@ -300,15 +340,13 @@ impl SdkRegistry {
         langs
     }
 
-    /// Run the registered detector for a language, if any.
+    /// Run the registered detector for a language, if any (the one detector
+    /// per language — later registrations replace earlier ones).
     pub async fn detect(&self, language: &LspLanguageId) -> Option<LspServerConfig> {
         let detectors = self.detectors.read().await;
-        for detector in detectors.iter() {
-            if detector.language() == language.as_str() {
-                return detector.detect();
-            }
-        }
-        None
+        detectors
+            .get(language.as_str())
+            .and_then(|detector| detector.detect())
     }
 
     /// Get the default LSP config for a language from the SDK entry's LSP
@@ -390,32 +428,103 @@ mod tests {
         assert!(registry.entry("brainfuck").await.is_none());
     }
 
+    fn runtime(command: &str) -> RuntimeConfig {
+        RuntimeConfig {
+            command: command.into(),
+            args: "".into(),
+            enabled: true,
+            pre_run_command: None,
+            working_dir: None,
+            env_vars: vec![],
+        }
+    }
+
+    fn lsp(server: &str) -> LspContribution {
+        LspContribution {
+            server_command: server.into(),
+            server_args: vec![],
+            install_source: None,
+            install_repo: None,
+            install_package: None,
+            asset_glob: None,
+            requires_runtime: None,
+        }
+    }
+
     #[tokio::test]
-    async fn builtin_takes_precedence_over_sideloaded() {
+    async fn sideloaded_overrides_builtin_entry_field_level() {
         let registry = SdkRegistry::new();
         let builtin = SdkEntry {
             language: "python".into(),
             label: "Python".into(),
+            file_extensions: vec![".py".into()],
+            runtime: Some(runtime("python")),
+            build: None,
+            lsp: Some(lsp("basedpyright-langserver")),
+            source: SdkSource::Builtin,
+        };
+        // partial tweak: swaps the runtime command only; label/extensions/lsp
+        // are absent and must survive from the builtin entry.
+        let sideloaded = SdkEntry {
+            language: "python".into(),
+            label: "".into(),
             file_extensions: vec![],
-            runtime: None,
+            runtime: Some(runtime("python-custom")),
+            build: None,
+            lsp: None,
+            source: SdkSource::Sideloaded("acme-python".into()),
+        };
+        registry.register_entry(builtin).await;
+        registry.register_entry(sideloaded).await;
+
+        let result = registry.entry("python").await.unwrap();
+        assert_eq!(result.runtime.unwrap().command, "python-custom");
+        assert_eq!(result.label, "Python", "empty label keeps builtin value");
+        assert_eq!(result.file_extensions, vec![".py".to_string()]);
+        assert!(
+            result.lsp.is_some(),
+            "absent lsp subsection keeps the builtin one"
+        );
+        assert_eq!(
+            result.source,
+            SdkSource::Sideloaded("acme-python".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_never_clobbers_sideloaded_override() {
+        let registry = SdkRegistry::new();
+        let user = SdkEntry {
+            language: "python".into(),
+            label: "Python (custom)".into(),
+            file_extensions: vec![],
+            runtime: Some(runtime("python-custom")),
+            build: None,
+            lsp: None,
+            source: SdkSource::Sideloaded("acme-python".into()),
+        };
+        let builtin = SdkEntry {
+            language: "python".into(),
+            label: "Python".into(),
+            file_extensions: vec![".py".into()],
+            runtime: Some(runtime("python")),
             build: None,
             lsp: None,
             source: SdkSource::Builtin,
         };
-        let sideloaded = SdkEntry {
-            language: "python".into(),
-            label: "Python (custom)".into(),
-            file_extensions: vec![],
-            runtime: None,
-            build: None,
-            lsp: None,
-            source: SdkSource::Sideloaded("my-plugin".into()),
-        };
-        registry.register_entry(builtin.clone()).await;
-        registry.register_entry(sideloaded).await;
+        registry.register_entry(user).await;
+        registry.register_entry(builtin).await;
+
         let result = registry.entry("python").await.unwrap();
-        assert_eq!(result.label, "Python");
-        assert_eq!(result.source, SdkSource::Builtin);
+        assert_eq!(
+            result.runtime.unwrap().command,
+            "python-custom",
+            "builtin must not clobber a user override"
+        );
+        assert_eq!(
+            result.source,
+            SdkSource::Sideloaded("acme-python".into())
+        );
     }
 
     #[tokio::test]
@@ -569,20 +678,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_build_type_takes_precedence_over_sideloaded() {
+    async fn sideloaded_build_type_overrides_builtin() {
         let registry = SdkRegistry::new();
         registry
             .register_build(build_type("node", SdkSource::Builtin))
             .await;
-        registry
-            .register_build(build_type(
-                "node",
-                SdkSource::Sideloaded("my-plugin".into()),
-            ))
-            .await;
+        let mut user = build_type("node", SdkSource::Sideloaded("acme-node".into()));
+        user.command = "pnpm build".into();
+        registry.register_build(user).await;
 
         let build = registry.build("node").await.unwrap();
-        assert_eq!(build.source, SdkSource::Builtin);
+        assert_eq!(build.command, "pnpm build");
+        assert_eq!(build.source, SdkSource::Sideloaded("acme-node".into()));
+
+        // a late builtin contribution must not clobber the override
+        registry
+            .register_build(build_type("node", SdkSource::Builtin))
+            .await;
+        let build = registry.build("node").await.unwrap();
+        assert_eq!(build.command, "pnpm build");
+        assert_eq!(build.source, SdkSource::Sideloaded("acme-node".into()));
+    }
+
+    #[tokio::test]
+    async fn detector_same_language_later_registration_wins() {
+        let registry = SdkRegistry::new();
+        registry
+            .register_detector(Arc::new(StubDetector {
+                lang: "python".into(),
+                result: Some(LspServerConfig::new("python", "pyright-langserver")),
+            }))
+            .await;
+        registry
+            .register_detector(Arc::new(StubDetector {
+                lang: "python".into(),
+                result: Some(LspServerConfig::new("python", "basedpyright-langserver")),
+            }))
+            .await;
+
+        assert_eq!(registry.detector_count().await, 1, "one detector per language");
+        let cfg = registry
+            .detect(&LspLanguageId::new("python"))
+            .await
+            .unwrap();
+        assert_eq!(cfg.command, "basedpyright-langserver");
     }
 
     #[test]

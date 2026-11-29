@@ -631,9 +631,10 @@ impl LspManager {
         on_progress: super::installer::InstallProgressFn<'_>,
     ) -> Result<super::installer::InstallReport, LspError> {
         let reg = registry::Registry::get();
-        // Compiled TOML declarations win; a plugin-contributed [[sdk.lsp]]
-        // install source is the fallback for languages the registry does not
-        // know (ADR-0035 §1, "builtin wins, sideloaded supplements").
+        // Install-source resolution is separate from entry precedence
+        // (ADR-0038): compiled TOML declarations win, and a plugin-contributed
+        // [[sdk.lsp]] install source is the fallback for languages the TOML
+        // registry does not know.
         let server = match reg
             .default_server_id(language)
             .and_then(|id| reg.server(id))

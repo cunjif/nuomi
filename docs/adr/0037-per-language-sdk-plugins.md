@@ -156,4 +156,6 @@ Kernel::new
 2. **config 页 v1 只覆盖 runtime/build 字段**（§3 的收窄）：LSP 服务器配置不进 v1 表单——LspSection 的安装/状态链路会注册用户配置，表单直写 KV 会与 LspManager 内存态不同步；LSP-only 语言（html/css/json）无 runtime，`configurable() = runtime.is_some()`，不注册进 config bridge。
 3. **`DEFAULT_LANGUAGE_CONFIGS`/`DEFAULT_BUILD_CONFIGS` 保留**（§6 的修正）：test-double/headless 下 `sdk_list_configs` 返回空列表，`parseSdkConfigs` 需要兜底（ADR-0035 首次接入时验证过的教训）；退役的只有 SdkSection 的 UI 常量（`LANGUAGE_LABELS`/`BUILD_LABELS`）与整个组件。
 
-另：ADR-0038（NPP 插件懒激活与空闲卸载）为本 ADR 的独立后续，不阻塞本批。
+另：NPP 插件懒激活与空闲卸载为独立后续（ADR 编号顺延），不阻塞本批。
+
+4. **定稿：每语言一个插件，构建类型随语言插件（2026-11-28 用户澄清）**：中途曾尝试合并为单一 `sdk.environments` 插件，用户澄清"是每种语言一个单独的插件"——**每语言一个插件（`sdk.lang.<language>`）是最终形态**，而"语言运行环境和构建环境集成到单个插件"的正确含义是：一门语言的运行环境与**它拥有的项目构建类型**并入同一个语言插件（及其配置页），而不是所有语言合成一个插件。7 个构建类型按工具链归属到语言插件：node→javascript、cargo→rust、go→go、maven/gradle→java、make→c、cmake→cpp（每个 build type 恰好一个 owner）；registry 仍以 build id 暴露，贡献者与配置者变为语言插件。配置页 schema = 该语言 runtime 字段 + `builds` 分组（仅含其拥有的构建类型，不泄漏其他语言的）。§2「构建独立成插件」由此废弃；§1 的每语言粒度不变。

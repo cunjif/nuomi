@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../test/helpers";
 import { injectIpcCommands, resetIpcCommands } from "../../lib/ipc/client";
 import { i18n } from "../../i18n";
-import type { PluginInfoDto, PluginListResultDto, SdkBuildTypeDto, SdkEntryDto } from "../../lib/ipc/bindings.gen";
+import type { PluginInfoDto, PluginListResultDto, SdkEntryDto } from "../../lib/ipc/bindings.gen";
 import {
   getRegisteredEditorExtensions,
   registerEditorExtension,
@@ -36,15 +36,6 @@ const pythonEntry: SdkEntryDto = {
   source: "builtin",
 };
 
-const nodeBuild: SdkBuildTypeDto = {
-  id: "node",
-  label: "Node.js",
-  manifestFile: "package.json",
-  command: "npm run build",
-  enabled: true,
-  outputDir: "dist",
-  source: "builtin",
-};
 
 const samplePlugin: PluginInfoDto = {
   id: "upper",
@@ -214,11 +205,27 @@ describe("PluginsView", () => {
     expect(screen.getByText(/\/upper\.ask/)).toBeInTheDocument();
   });
 
-  it("lists builtin language/build plugins with toggles and configure buttons (ADR-0037)", async () => {
+  it("marks sideloaded overrides and hides the builtin configure button (ADR-0038)", async () => {
+    injectIpcCommands({
+      pluginList: async () => ({ status: "ok", data: emptyList }),
+      sdkListConfigs: async () => ({
+        status: "ok",
+        data: [{ ...pythonEntry, source: { sideloaded: "acme-python" } }],
+      }),
+      appSettingGet: async () => ({ status: "ok", data: null }),
+    });
+
+    renderWithProviders(<PluginsView />);
+
+    expect(await screen.findByText("Overridden by acme-python")).toBeInTheDocument();
+    // the builtin config page is not the editing surface for an override
+    expect(screen.queryByRole("button", { name: /^configure$/i })).toBeNull();
+  });
+
+  it("lists builtin language plugins with toggles and configure buttons (ADR-0037)", async () => {
     injectIpcCommands({
       pluginList: async () => ({ status: "ok", data: emptyList }),
       sdkListConfigs: async () => ({ status: "ok", data: [pythonEntry] }),
-      sdkListBuilds: async () => ({ status: "ok", data: [nodeBuild] }),
       appSettingGet: async () => ({ status: "ok", data: null }),
     });
 
@@ -231,7 +238,6 @@ describe("PluginsView", () => {
       "aria-pressed",
       "true",
     );
-    expect(screen.getByText("sdk.builds.node")).toBeInTheDocument();
 
     // Configure jumps to the plugin-provided config page with the builtin id.
     const pythonRow = screen.getByText("sdk.lang.python").closest("li");

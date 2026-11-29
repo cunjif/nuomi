@@ -23,6 +23,6 @@ pub use loop_engine::{
 };
 pub use memory::{MemoryPlugin, MemoryService};
 pub use sandbox::{SandboxPlugin, SandboxService, DEFAULT_POLL_INTERVAL};
-pub use sdk_builtin::{BuiltinBuildTypesPlugin, BuiltinLanguagePlugin};
+pub use sdk_builtin::BuiltinLanguagePlugin;
 pub use system_prompt::{SystemPromptPlugin, SystemPromptService};
 pub use tools::{Tool, ToolRegistry, ToolsPlugin};
