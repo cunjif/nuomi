@@ -158,10 +158,12 @@ function LanguageRow({
           <span className="font-mono text-[10px] text-ink-muted">sdk.lang.{entry.language}</span>
         </div>
         <p className="mt-0.5 truncate font-mono text-[11px] text-ink-muted">
-          {entry.runtime?.command ?? ""}
+          {entry.runtime?.command ?? entry.lsp?.serverCommand ?? ""}
         </p>
       </div>
-      <SdkToggle enabled={enabled} label={entry.label} onToggle={onToggle} />
+      {entry.runtime !== null && (
+        <SdkToggle enabled={enabled} label={entry.label} onToggle={onToggle} />
+      )}
       {overrideSource === null && (
         <ConfigureButton pluginId={`sdk.lang.${entry.language}`} />
       )}
@@ -341,9 +343,20 @@ export function PluginsView(): ReactNode {
     queryFn: () => ipc.sdkListConfigs(),
   });
   const languageRows = useMemo(
-    () => (sdkEntriesQuery.data ?? []).filter((e) => e.runtime !== null),
+    () =>
+      (sdkEntriesQuery.data ?? []).filter(
+        (e) => e.runtime !== null || e.lsp !== null,
+      ),
     [sdkEntriesQuery.data],
   );
+  // Loaded LSP editor plugins (ADR-0032 R4-6): read-only visibility, moved
+  // here from the retired Settings LSP tab.
+  const lspPluginsQuery = useQuery({
+    queryKey: ["lsp-plugins"],
+    queryFn: () => ipc.lspPluginsList(),
+    staleTime: 30_000,
+  });
+  const lspPlugins = lspPluginsQuery.data ?? [];
 
   const installMut = useMutation({
     mutationFn: (path: string) => ipc.pluginInstallFromPath(path),
@@ -451,6 +464,30 @@ export function PluginsView(): ReactNode {
             </ul>
           )}
         </section>
+
+        {lspPlugins.length > 0 && (
+          <section className="mt-4">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-ink-muted/70">
+              {t("settings.lsp.pluginsTitle")}
+            </h2>
+            <ul className="mt-1 space-y-1">
+              {lspPlugins.map((p) => (
+                <li key={p.id} className="flex flex-wrap items-baseline gap-1.5 text-xs">
+                  <span className="font-mono text-ink">{p.id}</span>
+                  <span className="text-ink-muted">v{p.version}</span>
+                  {p.permissions.map((perm) => (
+                    <span
+                      key={perm}
+                      className="rounded bg-ink-muted/15 px-1 py-px text-[10px] text-ink-muted"
+                    >
+                      {perm}
+                    </span>
+                  ))}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
 
         <section className="mt-4">
           <h2 className="text-xs font-semibold uppercase tracking-wide text-ink-muted/70">

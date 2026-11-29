@@ -1,11 +1,10 @@
 /**
- * LspSection install-button state tests: the button must reflect whether the
- * language server is already in place. A probe-confirmed autodetect or a
- * registered user config (github-release installs register the extracted
- * binary as user config — outside PATH, so redetect never sees it) render as
- * "installed" (disabled); anything else stays installable. Guards the
- * regression where a finished install kept showing "安装" instead of
- * "已安装" because the source label was only computed once.
+ * LspLanguagePanel install-button state tests (ported from the retired
+ * Settings LSP section): the button must reflect whether the language server
+ * is already in place. A probe-confirmed autodetect or a registered user
+ * config (github-release installs register the extracted binary as user
+ * config — outside PATH, so redetect never sees it) render as "installed"
+ * (disabled); anything else stays installable.
  */
 import { screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
@@ -13,13 +12,13 @@ import { renderWithProviders } from "../../test/helpers";
 import { injectIpcCommands } from "../../lib/ipc/client";
 import { ok } from "../../lib/ipc/test-double-commands";
 import type { LspServerConfigDto } from "../../lib/ipc/client";
-import { LspSection } from "./LspSection";
+import { LspLanguagePanel } from "./LspLanguagePanel";
 
 function rustConfig(): LspServerConfigDto {
   return { language: "rust", command: "rust-analyzer", args: [], enabled: true };
 }
 
-describe("LspSection — install button state", () => {
+describe("LspLanguagePanel — install button state", () => {
   it("shows 已安装 (disabled) when the config is autodetected", async () => {
     injectIpcCommands({
       lspGetConfigs: async () => ok([rustConfig()]),
@@ -27,7 +26,7 @@ describe("LspSection — install button state", () => {
       lspInstallStatus: async () => ok([] as string[]),
       lspConfigSource: async (language: string) => ok({ language, source: "autodetected" }),
     });
-    renderWithProviders(<LspSection />);
+    renderWithProviders(<LspLanguagePanel language="rust" />);
     const btn = await screen.findByRole("button", { name: "已安装" });
     expect(btn).toBeDisabled();
   });
@@ -39,7 +38,7 @@ describe("LspSection — install button state", () => {
       lspInstallStatus: async () => ok([] as string[]),
       lspConfigSource: async (language: string) => ok({ language, source: "user" }),
     });
-    renderWithProviders(<LspSection />);
+    renderWithProviders(<LspLanguagePanel language="rust" />);
     const btn = await screen.findByRole("button", { name: "已安装" });
     expect(btn).toBeDisabled();
   });
@@ -51,7 +50,7 @@ describe("LspSection — install button state", () => {
       lspInstallStatus: async () => ok([] as string[]),
       lspConfigSource: async (language: string) => ok({ language, source: "default" }),
     });
-    renderWithProviders(<LspSection />);
+    renderWithProviders(<LspLanguagePanel language="rust" />);
     const btn = await screen.findByRole("button", { name: "安装" });
     expect(btn).toBeEnabled();
   });

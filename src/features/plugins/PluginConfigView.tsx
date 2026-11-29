@@ -8,6 +8,7 @@ import { useUiStore } from "../../lib/store/uiStore";
 import { toast } from "../../lib/store/toastStore";
 import { JsonSchemaForm } from "./JsonSchemaForm";
 import type { JsonSchema, JsonValue } from "./JsonSchemaForm";
+import { LanguageConfigPage } from "./LanguageConfigPage";
 
 export function PluginConfigView(): ReactNode {
   const { t } = useTranslation();
@@ -25,11 +26,15 @@ export function PluginConfigView(): ReactNode {
     queryFn: () => ipc.sdkListConfigs(),
     enabled: pluginId !== null && pluginId.startsWith("sdk.lang."),
   });
+  const lang =
+    pluginId !== null && pluginId.startsWith("sdk.lang.")
+      ? pluginId.slice("sdk.lang.".length)
+      : null;
+  const entry =
+    sdkEntriesQuery.data?.find((e) => e.language === lang) ?? null;
   let displayName = pluginId ?? "";
-  if (pluginId !== null && pluginId.startsWith("sdk.lang.")) {
-    const lang = pluginId.slice("sdk.lang.".length);
-    displayName =
-      sdkEntriesQuery.data?.find((e) => e.language === lang)?.label ?? pluginId;
+  if (lang !== null) {
+    displayName = entry?.label ?? pluginId ?? "";
   }
 
   const schemaQuery = useQuery({
@@ -41,7 +46,9 @@ export function PluginConfigView(): ReactNode {
       const envelope = result as { schema?: JsonSchema };
       return envelope.schema ?? (result as JsonSchema);
     },
-    enabled: pluginId !== null,
+    // Builtin language pages render LanguageConfigPage instead of the
+    // generic JSON-Schema form.
+    enabled: pluginId !== null && lang === null,
   });
 
   const configQuery = useQuery({
@@ -52,7 +59,7 @@ export function PluginConfigView(): ReactNode {
       const envelope = result as { config?: Record<string, JsonValue> };
       return envelope.config ?? (result as Record<string, JsonValue>);
     },
-    enabled: pluginId !== null,
+    enabled: pluginId !== null && lang === null,
   });
 
   const saveMut = useMutation({
@@ -112,7 +119,9 @@ export function PluginConfigView(): ReactNode {
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
-        {schemaQuery.isLoading || configQuery.isLoading ? (
+        {lang !== null ? (
+          <LanguageConfigPage language={lang} />
+        ) : schemaQuery.isLoading || configQuery.isLoading ? (
           <p className="text-sm text-ink-muted">…</p>
         ) : schemaQuery.isError ? (
           <div className="flex flex-col gap-2">

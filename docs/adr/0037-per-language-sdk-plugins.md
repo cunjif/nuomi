@@ -153,7 +153,7 @@ Kernel::new
 实施过程中有三处与上文有出入的最终落法：
 
 1. **插件列表不扩 `PluginInfoDto`**（§4 的替代）：`SdkEntryDto` 已带 `source`/`runtime` 字段，前端直接从 `sdk_list_configs`/`sdk_list_builds` 派生语言/构建分区（enabled 从 useSdkConfigs 合并结果取），`plugin_list`（纯磁盘扫描）与 bindings 零改动。配置页标题用 `sdk-entries` 缓存把 `sdk.lang.*` 解析成 label。
-2. **config 页 v1 只覆盖 runtime/build 字段**（§3 的收窄）：LSP 服务器配置不进 v1 表单——LspSection 的安装/状态链路会注册用户配置，表单直写 KV 会与 LspManager 内存态不同步；LSP-only 语言（html/css/json）无 runtime，`configurable() = runtime.is_some()`，不注册进 config bridge。
+2. **config 页 v1 只覆盖 runtime/build 字段**（§3 的收窄；**2026-11-29 修订**）：v1 曾把 LSP 留在 Settings 的 LspSection，表单直写 KV 会与 LspManager 内存态不同步。后续按用户要求完成原提案的"LSP 合并进语言插件"：**Settings 的 LSP tab 退役**，每语言配置页内嵌 LSP 服务器面板（服务器命令/参数编辑、启停、安装/重装/探测、索引、日志尾），全部经既有 `lsp_*` IPC 走 LspManager（内存 + 持久化单一事实源，不再有直写 KV 的问题）；LSP-only 语言（html/css/json）也获得配置页（空表单 + LSP 面板），`configurable() = runtime.is_some() || lsp.is_some()`。原先只留在 Settings 的全局片段：编辑器 LSP 插件只读列表移入 Plugins 页，安装/状态/日志随每语言面板。
 3. **`DEFAULT_LANGUAGE_CONFIGS`/`DEFAULT_BUILD_CONFIGS` 保留**（§6 的修正）：test-double/headless 下 `sdk_list_configs` 返回空列表，`parseSdkConfigs` 需要兜底（ADR-0035 首次接入时验证过的教训）；退役的只有 SdkSection 的 UI 常量（`LANGUAGE_LABELS`/`BUILD_LABELS`）与整个组件。
 
 另：NPP 插件懒激活与空闲卸载为独立后续（ADR 编号顺延），不阻塞本批。
