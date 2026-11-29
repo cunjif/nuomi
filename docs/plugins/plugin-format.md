@@ -117,10 +117,24 @@ env_bin_dirs = ["ELIXIR_LS_HOME"]   # 可选：额外 bin 目录（单目录或 
 | `[sdk.lsp]` | LSP 服务器命令 + 参数 + 安装源 | 该语言不进入 LSP 列表 |
 
 - 条目注册进 `SdkRegistry`：用户配置 > 已持久化的自动检测 > 实时探测 > registry 默认（ADR-0028 四层优先级不变，第 3/4 层来源改为 registry）。
-- 同一语言**内置优先**：侧载条目被忽略并记 warning；新语言则直接补充。
+- 同一语言**用户插件覆盖内置**（ADR 0038）：字段级合并——侧载条目提供的字段替换内置对应字段，缺省字段（None / 空 label / 空 file_extensions）保留内置值；内置贡献永不冲掉已存在的侧载覆盖。合并后 registry 条目的 `source` 记录覆盖者（插件 id），日志记录 INFO。
 - 检测有两条路：声明 `[sdk.lsp.detection]` 时宿主按 `candidates` 探测 PATH、再按 `env_bin_dirs` 探测目录（静态策略，无进程往返）；未声明时宿主以 `sdk/detect` 请求插件探测（参数 `{ "language": "<id>" }`，响应 `{ "command": "...", "args": [...] }`；无可用服务器时返回空对象），5s 超时视为未探测到。
 - 安装：编译期 `lsp-registry.toml` 已声明的语言沿用 TOML 的安装定义；TOML 未声明的语言回退到本条目 `[sdk.lsp]` 的 `install_*` 字段。
 - `[[sdk]]` 只影响配置与检测，不授予任何执行权限。
+
+**`[activation]`（ADR 0039）— 懒激活与空闲卸载（opt-in）**：
+
+```toml
+[activation]
+lazy = true          # 首次使用才启动进程；空闲 300s 后卸载
+keep_alive = true    # 顶层键，可选：显式退出懒加载（优先于 lazy）
+```
+
+- 默认 eager（boot 时启动并常驻），存量插件零迁移。
+- lazy 插件 boot 时**只注册静态贡献**（`[[sdk]]` 条目、`[[tools]]` 声明、`[config]`/`[editor]` 能力位），不启动进程；工具调用 / 配置页 / editor 调用 / sdk 检测首次触发时 spawn（约 100–500 ms 冷启动）。
+- 声明了 `hooks` 或 `events` 的插件**强制 eager**（热路径分发不吃 spawn 延迟），`lazy = true` 被忽略并记 warning；`keep_alive = true` 同样强制 eager。
+- 空闲 300 s 无 RPC 往返后卸载子进程（贡献保留，registry 不受影响），下次触发自动重启；插件配置自管存储，重启后 `config/get` 原样恢复。
+- lazy 插件初始化时无法枚举 `tools/list`，`[[tools]]` 声明即权威（eager 插件仍做"声明 vs 实际提供"的校验）。
 
 **`[config]`（ADR 0036）** — 存在即声明能力：
 
@@ -143,6 +157,7 @@ env_bin_dirs = ["ELIXIR_LS_HOME"]   # 可选：额外 bin 目录（单目录或 
 | `editor.overlays[].url` 非 https / 非 loopback http | `failed` |
 | `editor.overlays[].id` 重复或为空 | `failed` |
 | `[[sdk]].language` 为空 | `failed` |
+| `[activation] lazy = true` 但声明了 `hooks`/`events` | 警告并强制 eager（不失败） |
 | `sdk.runtime.command` / `sdk.build.command` / `sdk.lsp.server_command` 声明了但为空 | `failed` |
 | **未知键** | **警告不报错**（前向兼容：旧内核跑新清单只丢新能力） |
 | 同 `id` 插件出现在多个扫描目录 | 先到先得（`NUOMI_PLUGIN_PATH` > 用户配置目录 > 工作区 `.nuomi/plugins`），后者 `skipped(duplicate)` |

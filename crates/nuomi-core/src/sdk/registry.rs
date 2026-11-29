@@ -251,14 +251,12 @@ impl SdkRegistry {
         let mut entries = self.entries.write().await;
         match entries.get(&entry.language) {
             Some(existing) => {
-                let incoming_wins = !(existing.source != SdkSource::Builtin
-                    && entry.source == SdkSource::Builtin);
+                let incoming_wins =
+                    !(existing.source != SdkSource::Builtin && entry.source == SdkSource::Builtin);
                 if !incoming_wins {
                     return;
                 }
-                if existing.source == SdkSource::Builtin
-                    && entry.source != SdkSource::Builtin
-                {
+                if existing.source == SdkSource::Builtin && entry.source != SdkSource::Builtin {
                     tracing::info!(
                         language = %entry.language,
                         source = ?entry.source,
@@ -485,10 +483,7 @@ mod tests {
             result.lsp.is_some(),
             "absent lsp subsection keeps the builtin one"
         );
-        assert_eq!(
-            result.source,
-            SdkSource::Sideloaded("acme-python".into())
-        );
+        assert_eq!(result.source, SdkSource::Sideloaded("acme-python".into()));
     }
 
     #[tokio::test]
@@ -521,10 +516,7 @@ mod tests {
             "python-custom",
             "builtin must not clobber a user override"
         );
-        assert_eq!(
-            result.source,
-            SdkSource::Sideloaded("acme-python".into())
-        );
+        assert_eq!(result.source, SdkSource::Sideloaded("acme-python".into()));
     }
 
     #[tokio::test]
@@ -716,7 +708,11 @@ mod tests {
             }))
             .await;
 
-        assert_eq!(registry.detector_count().await, 1, "one detector per language");
+        assert_eq!(
+            registry.detector_count().await,
+            1,
+            "one detector per language"
+        );
         let cfg = registry
             .detect(&LspLanguageId::new("python"))
             .await

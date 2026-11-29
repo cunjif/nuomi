@@ -283,6 +283,18 @@ pub struct SdkLspDetection {
     pub env_bin_dirs: Vec<String>,
 }
 
+/// ADR-0039: lazy activation. When `lazy = true` the plugin process is only
+/// spawned on first use and unloaded after the idle timeout; manifest static
+/// contributions (SDK entries, tool declarations, [config]/[editor] capability
+/// bits) register at boot without a process. Plugins declaring hooks or
+/// events are always eager (hot-path dispatch must not eat a spawn), as are
+/// plugins with `keep_alive = true`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ActivationSection {
+    #[serde(default)]
+    pub lazy: bool,
+}
+
 /// The parsed manifest. Field order follows docs/plugins/plugin-format.md.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PluginManifest {
@@ -314,6 +326,13 @@ pub struct PluginManifest {
     /// ADR-0035: SDK & runtime environment contributions.
     #[serde(default)]
     pub sdk: Vec<SdkContribution>,
+    /// ADR-0039: lazy activation policy. Absent = eager (pre-ADR behavior).
+    #[serde(default)]
+    pub activation: Option<ActivationSection>,
+    /// ADR-0039: opt out of lazy activation explicitly (keeps the process
+    /// resident even if `[activation] lazy = true` is set).
+    #[serde(default)]
+    pub keep_alive: bool,
     /// ADR-0025 §3 Slice 4: tracks which evolution snapshot produced this
     /// plugin. `None` for manually-installed plugins; `Some(id)` for
     /// self-evolution-generated plugins in `.nuomi/plugins/evolved/`.
@@ -366,6 +385,8 @@ impl PluginManifest {
             "editor",
             "config",
             "sdk",
+            "activation",
+            "keep_alive",
         ];
         for key in table.keys() {
             if !KNOWN.contains(&key.as_str()) {
@@ -385,7 +406,25 @@ impl PluginManifest {
         }
     }
 
+    /// ADR-0039: true when this plugin should be lazily activated. Hooks and
+    /// events force eager (hot-path dispatch), as does `keep_alive`.
+    pub fn is_lazy(&self) -> bool {
+        self.activation.as_ref().is_some_and(|a| a.lazy)
+            && !self.keep_alive
+            && self.hooks.is_empty()
+            && self.events.is_empty()
+    }
+
     fn validate(&self) -> Result<(), ManifestError> {
+        if self.activation.as_ref().is_some_and(|a| a.lazy)
+            && (!self.hooks.is_empty() || !self.events.is_empty())
+        {
+            tracing::warn!(
+                plugin = %self.id,
+                "plugin.toml requests [activation] lazy but declares hooks/events; \
+                 hot-path plugins stay eager (ADR-0039)"
+            );
+        }
         if !is_kebab(&self.id) {
             return invalid(format!("id '{}' must match ^[a-z][a-z0-9-]*$", self.id));
         }
@@ -920,5 +959,86 @@ candidates = []
         );
         let err = PluginManifest::load(dir.path()).unwrap_err().to_string();
         assert!(err.contains("sdk.lsp.detection"), "{err}");
+    }
+
+    #[test]
+    fn parses_activation_section_and_keep_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest(
+            dir.path(),
+            r#"
+id = "lazy-plugin"
+name = "Lazy"
+version = "0.1.0"
+api_version = 1
+entry = ["python", "plugin.py"]
+
+[activation]
+lazy = true
+"#,
+        );
+        let manifest = PluginManifest::load(dir.path()).unwrap();
+        assert!(manifest.activation.as_ref().unwrap().lazy);
+        assert!(!manifest.keep_alive);
+        assert!(manifest.is_lazy());
+    }
+
+    #[test]
+    fn activation_defaults_to_eager() {
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest(
+            dir.path(),
+            r#"
+id = "plain-plugin"
+name = "Plain"
+version = "0.1.0"
+api_version = 1
+entry = ["python", "plugin.py"]
+"#,
+        );
+        let manifest = PluginManifest::load(dir.path()).unwrap();
+        assert!(manifest.activation.is_none());
+        assert!(!manifest.is_lazy());
+    }
+
+    #[test]
+    fn keep_alive_and_hot_path_plugins_force_eager() {
+        // keep_alive overrides the lazy request.
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest(
+            dir.path(),
+            r#"
+id = "keeper"
+name = "Keeper"
+version = "0.1.0"
+api_version = 1
+entry = ["python", "plugin.py"]
+keep_alive = true
+
+[activation]
+lazy = true
+"#,
+        );
+        assert!(!PluginManifest::load(dir.path()).unwrap().is_lazy());
+
+        // hooks/events are hot-path: lazy is ignored (warn, not error).
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest(
+            dir.path(),
+            r#"
+id = "hot-plugin"
+name = "Hot"
+version = "0.1.0"
+api_version = 1
+entry = ["python", "plugin.py"]
+
+[activation]
+lazy = true
+
+[[hooks]]
+point = "pre_tool_call"
+"#,
+        );
+        assert!(!PluginManifest::load(dir.path()).unwrap().is_lazy());
     }
 }

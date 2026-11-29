@@ -19,13 +19,13 @@ use crate::harness::sideload::{
     apply_to_report, scan, BootReport, LoadOutcome, SideloadedPlugin, Tolerant,
 };
 use crate::harness::{Context, HarnessError, Kernel, Plugin};
+use crate::plugins::sdk_builtin;
 use crate::plugins::{
     agent_task_tools::{build_agent_task_tools, AgentTaskToolContext},
     BuiltinLanguagePlugin, DeltaCallback, HookRegistry, HooksPlugin, LoopConfig, LoopEngine,
     LoopRunResult, MemoryPlugin, MemoryService, SandboxPlugin, SandboxService, SystemPromptPlugin,
     SystemPromptService, ToolRegistry, ToolsPlugin, TurnHook, TurnOverride,
 };
-use crate::plugins::sdk_builtin;
 use crate::providers::{
     sensenova_base_url, AnthropicCompatibleClient, ChatMessage, ChatResponse, FakeLlm, LlmProvider,
     MessageRole, OpenAiCompatibleClient,
@@ -320,7 +320,8 @@ impl NuomiKernel {
         // Plugins page through the in-process ConfigRpc surface (ADR-0036
         // contract, in-memory transport).
         let sdk_registry = Arc::new(SdkRegistry::new());
-        ctx.register_service("sdk", "sdk", Arc::clone(&sdk_registry)).await?;
+        ctx.register_service("sdk", "sdk", Arc::clone(&sdk_registry))
+            .await?;
         let config_bridge = ctx
             .service::<crate::harness::ConfigBridgeRegistry>("config_bridge")
             .await;
@@ -333,7 +334,10 @@ impl NuomiKernel {
             if plugin.configurable() {
                 if let Some(bridge) = &config_bridge {
                     bridge
-                        .register(plugin.id().to_string(), Arc::clone(&plugin) as Arc<dyn ConfigRpc>)
+                        .register(
+                            plugin.id().to_string(),
+                            Arc::clone(&plugin) as Arc<dyn ConfigRpc>,
+                        )
                         .await;
                 }
             }

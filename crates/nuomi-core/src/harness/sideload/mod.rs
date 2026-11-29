@@ -15,6 +15,7 @@ pub mod protocol;
 pub mod report;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,6 +57,195 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(5);
 const HOOK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Grace for the `shutdown` handshake before the process is killed.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// ADR-0039: idle scan cadence for lazily-activated plugins.
+const IDLE_TICK: Duration = Duration::from_secs(60);
+/// ADR-0039: unload a lazy plugin's process after this much inactivity.
+const IDLE_TIMEOUT_MS: i64 = 300_000;
+
+fn plugin_err(plugin: &str, phase: &'static str, message: impl Into<String>) -> HarnessError {
+    HarnessError::PluginFailed {
+        plugin: plugin.to_string(),
+        phase,
+        message: message.into(),
+    }
+}
+
+/// Restartable NPP connection holder (ADR-0039).
+///
+/// Eager plugins start it once at init and keep the process resident. Lazy
+/// plugins start it on first use (`conn`/`request`) and are unloaded by the
+/// idle supervisor; the next request respawns. The spawn/teardown is
+/// serialized by the state mutex, so concurrent first-triggers spawn exactly
+/// one process.
+pub struct PluginHandle {
+    plugin_id: String,
+    argv: Vec<PathBuf>,
+    dir: PathBuf,
+    state: Mutex<Option<Running>>,
+    /// `now_ms()` of the last request round-trip (0 = never used).
+    last_activity_ms: AtomicI64,
+    closed: AtomicBool,
+}
+
+struct Running {
+    process: PluginProcess,
+    conn: Arc<ChildNpp>,
+}
+
+impl PluginHandle {
+    fn new(manifest: &PluginManifest, dir: &Path) -> Self {
+        Self {
+            plugin_id: manifest.id.clone(),
+            argv: manifest.resolved_entry(dir),
+            dir: dir.to_path_buf(),
+            state: Mutex::new(None),
+            last_activity_ms: AtomicI64::new(0),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    fn touch(&self) {
+        self.last_activity_ms
+            .store(crate::domain::now_ms(), Ordering::Relaxed);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    pub async fn is_running(&self) -> bool {
+        self.state.lock().await.is_some()
+    }
+
+    /// Returns a live connection, spawning + handshaking the process when
+    /// dormant. The state lock is held across the spawn so concurrent
+    /// first-triggers wait instead of double-spawning.
+    async fn conn(&self) -> Result<Arc<ChildNpp>, HarnessError> {
+        let mut state = self.state.lock().await;
+        if let Some(running) = state.as_ref() {
+            self.touch();
+            return Ok(Arc::clone(&running.conn));
+        }
+        let (process, stdio) = PluginProcess::spawn(&self.argv, &self.dir)?;
+        let conn = Arc::new(ChildNpp::new(BufReader::new(stdio.stdout), stdio.stdin));
+        let host_version = env!("CARGO_PKG_VERSION");
+        match tokio::time::timeout(INIT_TIMEOUT, conn.initialize(host_version)).await {
+            Err(_) => {
+                let detail = format_stderr_tail(&process);
+                process.kill().await;
+                return Err(plugin_err(
+                    &self.plugin_id,
+                    "initialize",
+                    format!("timed out during init{detail}"),
+                ));
+            }
+            Ok(Err(e)) => {
+                let detail = format_stderr_tail(&process);
+                process.kill().await;
+                return Err(plugin_err(
+                    &self.plugin_id,
+                    "initialize",
+                    format!("{e}{detail}"),
+                ));
+            }
+            Ok(Ok(_)) => {}
+        }
+        // Protocol: notify after a successful handshake. Sent here (not in
+        // Plugin::start) so respawned lazy plugins get it too (ADR-0039).
+        conn.notify("initialized", json!({}))
+            .await
+            .map_err(|e| plugin_err(&self.plugin_id, "initialized", e.to_string()))?;
+        *state = Some(Running {
+            process,
+            conn: Arc::clone(&conn),
+        });
+        self.touch();
+        tracing::info!(plugin = %self.plugin_id, "plugin process started");
+        Ok(conn)
+    }
+
+    /// One NPP round-trip through the handle (spawns on demand).
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, HarnessError> {
+        let conn = self.conn().await?;
+        let result = conn.request(method, params).await;
+        self.touch();
+        result
+    }
+
+    /// Shuts the child process down but keeps the handle usable — the next
+    /// request respawns it (lazy idle unload).
+    async fn unload_process(&self) {
+        let running = self.state.lock().await.take();
+        if let Some(Running { process, conn }) = running {
+            let _ = tokio::time::timeout(SHUTDOWN_GRACE, conn.request("shutdown", json!({}))).await;
+            process.kill().await;
+        }
+    }
+
+    /// Unloads the process when it has been idle past the threshold.
+    /// Returns true when an unload happened.
+    async fn unload_if_idle(&self) -> bool {
+        let mut state = self.state.lock().await;
+        if state.is_none() {
+            return false;
+        }
+        let idle_ms =
+            crate::domain::now_ms().saturating_sub(self.last_activity_ms.load(Ordering::Relaxed));
+        if idle_ms < IDLE_TIMEOUT_MS {
+            return false;
+        }
+        let running = state.take();
+        if let Some(Running { process, conn }) = running {
+            let _ = tokio::time::timeout(SHUTDOWN_GRACE, conn.request("shutdown", json!({}))).await;
+            process.kill().await;
+        }
+        true
+    }
+
+    /// Final teardown: unload the process and stop the idle supervisor.
+    pub async fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.unload_process().await;
+    }
+}
+
+/// ADR-0039: one self-supervising idle scan per lazy plugin (60 s cadence).
+fn spawn_idle_supervisor(handle: Arc<PluginHandle>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(IDLE_TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if handle.is_closed() {
+                return;
+            }
+            if handle.unload_if_idle().await {
+                tracing::info!(
+                    plugin = %handle.plugin_id(),
+                    "lazy plugin unloaded after idle timeout; contributions kept",
+                );
+            }
+        }
+    });
+}
+
+#[async_trait]
+impl ConfigRpc for PluginHandle {
+    async fn rpc_request(&self, method: &str, params: Value) -> Result<Value, HarnessError> {
+        self.request(method, params).await
+    }
+}
+
+#[async_trait]
+impl EditorRpc for PluginHandle {
+    async fn rpc_request(&self, method: &str, params: Value) -> Result<Value, HarnessError> {
+        self.request(method, params).await
+    }
+}
 
 /// Matches an `[[events]].topic` pattern against a bus topic. Accepts `*`,
 /// exact, dot-prefix (`session`) and the documented `session.*` spelling.
@@ -82,7 +272,9 @@ struct NppTool {
     bare_name: String,
     description: String,
     parameters: Value,
-    conn: Arc<ChildNpp>,
+    /// Restartable handle: a lazy plugin respawns on the first tool call
+    /// (ADR-0039); eager plugins' handles stay running.
+    conn: Arc<PluginHandle>,
     timeout: Duration,
 }
 
@@ -163,6 +355,15 @@ where
     }
 }
 
+/// Lazy detection: the first sdk/detect call respawns the plugin (ADR-0039).
+#[async_trait]
+impl SdkDetectRpc for PluginHandle {
+    async fn detect_request(&self, language: &str) -> Result<Value, HarnessError> {
+        self.request("sdk/detect", json!({ "language": language }))
+            .await
+    }
+}
+
 /// NPP-backed `LanguageDetector`: asks a side-loaded plugin to probe for an
 /// available LSP server via the `sdk/detect` RPC method (ADR-0035).
 struct NppLanguageDetector {
@@ -222,12 +423,13 @@ impl LanguageDetector for NppLanguageDetector {
     }
 }
 
-/// One side-loaded plugin: manifest + child process + NPP connection.
+/// One side-loaded plugin: manifest + restartable process handle (ADR-0039).
 pub struct SideloadedPlugin {
     manifest: PluginManifest,
     dir: PathBuf,
-    process: Mutex<Option<PluginProcess>>,
-    conn: Mutex<Option<Arc<ChildNpp>>>,
+    /// The restartable NPP handle. Eager plugins start it in `init`; lazy
+    /// plugins start it on first use and unload it after the idle timeout.
+    handle: Mutex<Option<Arc<PluginHandle>>>,
     /// Editor bridge handle captured at init (when the manifest declares an
     /// `[editor]` section); used by `dispose` to drop the bridge entry.
     editor_bridge: Mutex<Option<Arc<EditorBridgeRegistry>>>,
@@ -242,8 +444,7 @@ impl SideloadedPlugin {
         Self {
             manifest,
             dir,
-            process: Mutex::new(None),
-            conn: Mutex::new(None),
+            handle: Mutex::new(None),
             editor_bridge: Mutex::new(None),
             config_bridge: Mutex::new(None),
         }
@@ -265,24 +466,33 @@ impl SideloadedPlugin {
         }
     }
 
+    /// Registers manifest-declared tools. Eager plugins (conn = Some) also
+    /// enumerate over NPP (tools/list) and validate declarations against what
+    /// the plugin actually offers; lazy plugins cannot enumerate without a
+    /// process, so their manifest declarations are authoritative (ADR-0039).
     async fn register_tools(
         &self,
         ctx: &Context,
-        conn: &Arc<ChildNpp>,
+        conn: Option<&Arc<ChildNpp>>,
+        handle: &Arc<PluginHandle>,
     ) -> Result<(), HarnessError> {
         if self.manifest.tools.is_empty() {
             return Ok(());
         }
-        let listed = tokio::time::timeout(INIT_TIMEOUT, conn.request("tools/list", json!({})))
-            .await
-            .map_err(|_| self.err("tools/list", "timed out during init"))??;
-        let offered: Vec<&Value> = listed
-            .get("tools")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .collect();
+        let offered: Vec<Value> = match conn {
+            Some(conn) => {
+                let listed =
+                    tokio::time::timeout(INIT_TIMEOUT, conn.request("tools/list", json!({})))
+                        .await
+                        .map_err(|_| self.err("tools/list", "timed out during init"))??;
+                listed
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
         let registry = ctx
             .service::<ToolRegistry>("tools")
             .await
@@ -294,13 +504,26 @@ impl SideloadedPlugin {
                 t.get("name").and_then(Value::as_str) == Some(contribution.name.as_str())
             });
             let Some(offered_tool) = offered_tool else {
-                return Err(self.err(
-                    "tools/list",
-                    format!(
-                        "declared tool '{}' not offered by the plugin",
-                        contribution.name
-                    ),
-                ));
+                if conn.is_some() {
+                    return Err(self.err(
+                        "tools/list",
+                        format!(
+                            "declared tool '{}' not offered by the plugin",
+                            contribution.name
+                        ),
+                    ));
+                }
+                // Lazy plugin: declarations are authoritative.
+                let tool = NppTool {
+                    qualified_name: format!("{}.{}", self.manifest.id, contribution.name),
+                    bare_name: contribution.name.clone(),
+                    description: contribution.description.clone(),
+                    parameters: contribution.input.clone(),
+                    conn: Arc::clone(handle),
+                    timeout: Duration::from_millis(contribution.timeout_ms),
+                };
+                registry.register(Arc::new(tool)).await?;
+                continue;
             };
             let parameters = offered_tool
                 .get("inputSchema")
@@ -316,7 +539,7 @@ impl SideloadedPlugin {
                     .unwrap_or(&contribution.description)
                     .to_string(),
                 parameters,
-                conn: Arc::clone(conn),
+                conn: Arc::clone(handle),
                 timeout: Duration::from_millis(contribution.timeout_ms),
             };
             registry.register(Arc::new(tool)).await?;
@@ -386,7 +609,7 @@ impl SideloadedPlugin {
     /// Registers the plugin on the editor bridge when its manifest declares
     /// an `[editor]` section. A missing bridge service is a warning, not an
     /// error: editor contributions are optional shell affordances.
-    async fn register_editor_bridge(&self, ctx: &Context, conn: &Arc<ChildNpp>) {
+    async fn register_editor_bridge(&self, ctx: &Context, conn: &Arc<dyn EditorRpc>) {
         let Some(section) = self.manifest.editor.clone() else {
             return;
         };
@@ -400,9 +623,8 @@ impl SideloadedPlugin {
             );
             return;
         };
-        let conn_dyn: Arc<dyn EditorRpc> = conn.clone();
         bridge
-            .register(self.manifest.id.clone(), conn_dyn, section)
+            .register(self.manifest.id.clone(), Arc::clone(conn), section)
             .await;
         *self.editor_bridge.lock().await = Some(bridge);
     }
@@ -538,6 +760,27 @@ impl SideloadedPlugin {
     }
 }
 
+impl SideloadedPlugin {
+    /// Eager registration: everything that needs a live process (ADR-0039).
+    async fn register_eager(
+        &self,
+        ctx: &Context,
+        handle: &Arc<PluginHandle>,
+        conn: &Arc<ChildNpp>,
+    ) -> Result<(), HarnessError> {
+        self.register_tools(ctx, Some(conn), handle).await?;
+        self.register_hooks(ctx, conn).await?;
+        self.spawn_event_forwarders(ctx, conn).await;
+        let editor_rpc: Arc<dyn EditorRpc> = Arc::clone(handle) as Arc<dyn EditorRpc>;
+        self.register_editor_bridge(ctx, &editor_rpc).await;
+        let config_rpc: Arc<dyn ConfigRpc> = Arc::clone(handle) as Arc<dyn ConfigRpc>;
+        self.register_config_bridge(ctx, &config_rpc).await;
+        let detect_rpc: Arc<dyn SdkDetectRpc> = Arc::clone(handle) as Arc<dyn SdkDetectRpc>;
+        self.register_sdk(ctx, &detect_rpc).await;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Plugin for SideloadedPlugin {
     fn id(&self) -> &str {
@@ -545,63 +788,53 @@ impl Plugin for SideloadedPlugin {
     }
 
     async fn init(&self, ctx: &Context) -> Result<(), HarnessError> {
-        let argv = self.manifest.resolved_entry(&self.dir);
-        let (process, stdio) = PluginProcess::spawn(&argv, &self.dir)?;
-        let conn = Arc::new(ChildNpp::new(BufReader::new(stdio.stdout), stdio.stdin));
-        // Handshake under a strict budget; a hung plugin must not block boot.
-        let host_version = env!("CARGO_PKG_VERSION");
-        match tokio::time::timeout(INIT_TIMEOUT, conn.initialize(host_version)).await {
-            Err(_) => {
-                let detail = format_stderr_tail(&process);
-                process.kill().await;
-                return Err(self.err("initialize", format!("timed out during init{detail}")));
-            }
-            Ok(Err(e)) => {
-                let detail = format_stderr_tail(&process);
-                process.kill().await;
-                return Err(self.err("initialize", format!("{e}{detail}")));
-            }
-            Ok(Ok(_)) => {}
+        let handle = Arc::new(PluginHandle::new(&self.manifest, &self.dir));
+        *self.handle.lock().await = Some(Arc::clone(&handle));
+
+        // ADR-0039: lazy plugins register their static contributions without
+        // starting a process; the first use spawns it, idle unload kills it.
+        if self.manifest.is_lazy() {
+            self.register_tools(ctx, None, &handle).await?;
+            let editor_rpc: Arc<dyn EditorRpc> = Arc::clone(&handle) as Arc<dyn EditorRpc>;
+            self.register_editor_bridge(ctx, &editor_rpc).await;
+            let config_rpc: Arc<dyn ConfigRpc> = Arc::clone(&handle) as Arc<dyn ConfigRpc>;
+            self.register_config_bridge(ctx, &config_rpc).await;
+            let detect_rpc: Arc<dyn SdkDetectRpc> = Arc::clone(&handle) as Arc<dyn SdkDetectRpc>;
+            self.register_sdk(ctx, &detect_rpc).await;
+            spawn_idle_supervisor(Arc::clone(&handle));
+            tracing::info!(
+                plugin = %self.manifest.id,
+                "lazy plugin registered (process starts on first use)"
+            );
+            return Ok(());
         }
-        self.register_tools(ctx, &conn).await?;
-        self.register_hooks(ctx, &conn).await?;
-        self.spawn_event_forwarders(ctx, &conn).await;
-        self.register_editor_bridge(ctx, &conn).await;
-        let config_conn: Arc<dyn ConfigRpc> = conn.clone();
-        self.register_config_bridge(ctx, &config_conn).await;
-        let detect_conn: Arc<dyn SdkDetectRpc> = conn.clone();
-        self.register_sdk(ctx, &detect_conn).await;
-        *self.process.lock().await = Some(process);
-        *self.conn.lock().await = Some(conn);
+
+        // Eager path: start the process now and register live contributions.
+        let conn = handle.conn().await?;
+        let result = self.register_eager(ctx, &handle, &conn).await;
+        if let Err(e) = result {
+            handle.close().await;
+            return Err(e);
+        }
         Ok(())
     }
 
     async fn start(&self) -> Result<(), HarnessError> {
-        let conn = self.conn.lock().await;
-        if let Some(conn) = conn.as_ref() {
-            conn.notify("initialized", json!({}))
-                .await
-                .map_err(|e| self.err("start", e.to_string()))?;
-        }
+        // The "initialized" notification is sent by PluginHandle on spawn, so
+        // respawned lazy plugins get it too (ADR-0039); start is a no-op.
         Ok(())
     }
 
     async fn dispose(&self) -> Result<(), HarnessError> {
-        let conn = self.conn.lock().await.take();
-        let process = self.process.lock().await.take();
+        let handle = self.handle.lock().await.take();
         if let Some(bridge) = self.editor_bridge.lock().await.take() {
             bridge.remove(&self.manifest.id).await;
         }
         if let Some(bridge) = self.config_bridge.lock().await.take() {
             bridge.remove(&self.manifest.id).await;
         }
-        if let Some(conn) = conn {
-            match tokio::time::timeout(SHUTDOWN_GRACE, conn.request("shutdown", json!({}))).await {
-                Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {} // Shutdown is best-effort by protocol; kill below is the backstop.
-            }
-        }
-        if let Some(process) = process {
-            process.kill().await;
+        if let Some(handle) = handle {
+            handle.close().await;
         }
         Ok(())
     }
@@ -825,6 +1058,52 @@ command = "python-custom"
             entry.lsp.is_some(),
             "an unprovided lsp subsection keeps the builtin one"
         );
+    }
+
+    #[tokio::test]
+    async fn lazy_plugin_registers_contributions_without_spawning() {
+        let (plugin, _dir) = plugin_from_toml(
+            r#"
+id = "lazy-tools"
+name = "Lazy Tools"
+version = "0.1.0"
+api_version = 1
+entry = ["python", "plugin.py"]
+
+[activation]
+lazy = true
+
+[config]
+
+[[tools]]
+name = "echo"
+description = "Echo"
+"#,
+        );
+        let ctx = Context::default();
+        let tools = Arc::new(crate::plugins::tools::ToolRegistry::new());
+        ctx.register_service("tools", "tools", Arc::clone(&tools))
+            .await
+            .unwrap();
+        let bridge = Arc::new(ConfigBridgeRegistry::new());
+        ctx.register_service("kernel", "config_bridge", Arc::clone(&bridge))
+            .await
+            .unwrap();
+        let registry = Arc::new(SdkRegistry::new());
+        ctx.register_service("kernel", "sdk", Arc::clone(&registry))
+            .await
+            .unwrap();
+
+        plugin.init(&ctx).await.unwrap();
+
+        // No process yet, but every static contribution is registered.
+        let handle = plugin.handle.lock().await.clone().expect("handle created");
+        assert!(!handle.is_running().await, "lazy init must not spawn");
+        assert!(
+            tools.get("lazy-tools.echo").await.is_some(),
+            "manifest-declared tool registered without a process"
+        );
+        assert!(bridge.is_registered("lazy-tools").await);
     }
 
     #[tokio::test]
