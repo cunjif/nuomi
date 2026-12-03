@@ -35,6 +35,13 @@ pub mod uri;
 pub mod watcher;
 
 pub use client::LspClient;
+
+/// True when a language-server command resolves on disk / PATH. Cheap probe
+/// (no process start) used by the settings panel to distinguish "installed
+/// but not started" from "missing binary".
+pub fn server_command_available(command: &str) -> bool {
+    client::command_available(command)
+}
 pub use docstore::DocStore;
 pub use dto::{DocSymbolDto, HoverDto, LocationDto, NavResult, Precision, WsSymbolDto};
 pub use manager::{ConfigSource, LspManager};

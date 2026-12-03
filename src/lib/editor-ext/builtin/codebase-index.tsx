@@ -25,15 +25,20 @@ import { ipc } from "../../../lib/ipc/client";
 import { i18n } from "../../../i18n";
 import { useUiStore } from "../../../lib/store/uiStore";
 import {
-  jumpBack,
-  jumpForward,
   getWorkspaceIndex,
   reindexWorkspace,
   requestOpenSymbol,
   type ReferenceHit,
 } from "../indexer/workspace-index";
-import { LSP_LANGUAGES, lspBlocked, lspReady, nextReqId, seqOfDoc } from "./lsp-bridge";
-import { absoluteDocUri, lspFileUri } from "./lsp-uri";
+import {
+  getWorkspaceRootPaths,
+  isLspLanguage,
+  lspBlocked,
+  lspReady,
+  nextReqId,
+  resolveDocContext,
+  seqOfDoc,
+} from "./lsp-bridge";
 import type { LspCallHierarchyItemDto } from "../../../lib/ipc/client";
 import { groupByPath } from "./outline-symbols";
 
@@ -60,6 +65,18 @@ const REFERENCES_PANEL_CAP = 500;
 function wordAt(model: Monaco.editor.ITextModel, position: Monaco.Position): string | null {
   const word = model.getWordAtPosition(position);
   return word === null ? null : word.word;
+}
+
+/** Relativize an absolute fsPath against the first matching work directory. */
+function relativeFromRoots(fsPath: string, roots: string[]): string {
+  const norm = fsPath.replaceAll("\\", "/");
+  for (const root of roots) {
+    const normRoot = root.replaceAll("\\", "/").replace(/\/+$/, "");
+    if (norm.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)) {
+      return norm.slice(normRoot.length + 1);
+    }
+  }
+  return norm;
 }
 
 /**
@@ -420,15 +437,15 @@ async function expandHierarchyEntry(
 ): Promise<void> {
   if ((hit.depth ?? 0) >= 3) return;
   const language = editor?.getModel()?.getLanguageId() ?? "";
-  if (!LSP_LANGUAGES.includes(language) || lspBlocked(language)) return;
+  if (!isLspLanguage(language) || lspBlocked(language)) return;
   try {
-    const ws = await ipc.getWorkspace();
-    const root = ws.root ?? "";
-    if (root === "") return;
-    const rootUri = lspFileUri(root);
     const model = editor?.getModel() ?? null;
-    const docUri = model !== null ? absoluteDocUri(root, model.uri.toString()) : rootUri;
-    const req = { id: nextReqId(), seq: seqOfDoc(docUri), line: 0, character: 0 };
+    if (model === null) return;
+    const docCtx = await resolveDocContext(model);
+    if (docCtx === null) return;
+    const { rootUri, docUri } = docCtx;
+    const roots = await getWorkspaceRootPaths();
+    const req = { id: nextReqId(), seq: seqOfDoc(model.uri.toString()), line: 0, character: 0 };
     const item = JSON.parse(hit.itemJson) as LspCallHierarchyItemDto;
     const raw: Array<{ item: LspCallHierarchyItemDto }> =
       family === "call"
@@ -441,9 +458,7 @@ async function expandHierarchyEntry(
     const { Uri } = await import("monaco-editor");
     const children: NavHit[] = raw.map((entry) => {
       const fsPath = Uri.parse(entry.item.uri).fsPath.replaceAll("\\", "/");
-      const rel = fsPath.toLowerCase().startsWith(`${root.toLowerCase()}/`)
-        ? fsPath.slice(root.length + 1)
-        : fsPath;
+      const rel = relativeFromRoots(fsPath, roots);
       return {
         path: rel,
         line: entry.item.selectionRange.start.line,
@@ -476,7 +491,7 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
     // the server is ready the index providers stood down, so delegating to
     // Monaco's built-in action resolves through the LSP definition path
     // (including cross-file jumps through the editor opener).
-    if (model !== null && LSP_LANGUAGES.includes(language) && lspReady(language)) {
+    if (model !== null && isLspLanguage(language) && lspReady(language)) {
       void editor.getAction("editor.action.goToDefinition")?.run();
       return;
     }
@@ -514,22 +529,26 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
     position: Monaco.Position | null,
   ): Promise<void> {
     const language = model?.getLanguageId() ?? "";
-    if (model !== null && position !== null && LSP_LANGUAGES.includes(language) && !lspBlocked(language)) {
+    if (model !== null && position !== null && isLspLanguage(language) && !lspBlocked(language)) {
       useNavPanelStore.getState().showLoading(word, "references");
       try {
-        const ws = await ipc.getWorkspace();
-        const root = ws.root ?? "";
-        if (root !== "") {
-          const rootUri = lspFileUri(root);
+        const docCtx = await resolveDocContext(model);
+        if (docCtx !== null) {
+          const { rootUri, docUri } = docCtx;
+          const roots = await getWorkspaceRootPaths();
           const [{ Channel }, { Uri }] = await Promise.all([
             import("@tauri-apps/api/core"),
             import("monaco-editor"),
           ]);
-          const normRoot = root.replaceAll("\\", "/").replace(/\/+$/, "");
+          const normRoots = roots.map((root) => root.replaceAll("\\", "/").replace(/\/+$/, ""));
           const relativeOf = (uri: string): string | null => {
             const fsPath = Uri.parse(uri).fsPath.replaceAll("\\", "/");
-            if (!fsPath.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)) return null;
-            return fsPath.slice(normRoot.length + 1);
+            for (const normRoot of normRoots) {
+              if (fsPath.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)) {
+                return fsPath.slice(normRoot.length + 1);
+              }
+            }
+            return null;
           };
 
           const channel = new Channel<NavStreamMessage>();
@@ -558,7 +577,7 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
           await ipc.lspReferencesStream(
             language,
             rootUri,
-            absoluteDocUri(root, model.uri.toString()),
+            docUri,
             {
               id: nextReqId(),
               seq: seqOfDoc(model.uri.toString()),
@@ -614,23 +633,22 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
     family: "call" | "type",
   ): Promise<void> {
     const language = model?.getLanguageId() ?? "";
-    if (model === null || position === null || !LSP_LANGUAGES.includes(language) || lspBlocked(language)) {
+    if (model === null || position === null || !isLspLanguage(language) || lspBlocked(language)) {
       useNavPanelStore.getState().show(word, [], { kind: direction, source: null });
       return;
     }
     useNavPanelStore.getState().showLoading(word, direction);
     try {
-      const ws = await ipc.getWorkspace();
-      const root = ws.root ?? "";
-      if (root === "") {
+      const docCtx = await resolveDocContext(model);
+      if (docCtx === null) {
         useNavPanelStore.getState().show(word, [], { kind: direction, source: null });
         return;
       }
-      const rootUri = lspFileUri(root);
-      const docUri = absoluteDocUri(root, model.uri.toString());
+      const { rootUri, docUri } = docCtx;
+      const roots = await getWorkspaceRootPaths();
       const req = {
         id: nextReqId(),
-        seq: seqOfDoc(docUri),
+        seq: seqOfDoc(model.uri.toString()),
         line: position.lineNumber - 1,
         character: position.column - 1,
       };
@@ -661,9 +679,7 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
         // The related item's URI is the navigation target; its selectionRange
         // marks the caller/callee/parent/child definition.
         const fsPath = Uri.parse(entry.item.uri).fsPath.replaceAll("\\", "/");
-        const rel = fsPath.toLowerCase().startsWith(`${root.toLowerCase()}/`)
-          ? fsPath.slice(root.length + 1)
-          : fsPath;
+        const rel = relativeFromRoots(fsPath, roots);
         hits.push({
           path: rel,
           line: entry.item.selectionRange.start.line,
@@ -695,24 +711,6 @@ function bindEditorCommands(monaco: typeof Monaco, editor: Monaco.editor.IStanda
     monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyT,
     () => showTypeHierarchy("subtypes"),
   );
-  // ADR-0031: VSCode navigateBack/Forward over the cross-tab jump history.
-  // Alt+←/→ deliberately — Ctrl+- is the browser/webview zoom chord.
-  editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.LeftArrow, () => jumpBack());
-  editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.RightArrow, () => jumpForward());
-  editor.addAction({
-    id: "nuomi.jumpBack",
-    label: i18n.t("editor.nav.jumpBack"),
-    keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.LeftArrow],
-    contextMenuGroupId: "navigation",
-    run: () => jumpBack(),
-  });
-  editor.addAction({
-    id: "nuomi.jumpForward",
-    label: i18n.t("editor.nav.jumpForward"),
-    keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.RightArrow],
-    contextMenuGroupId: "navigation",
-    run: () => jumpForward(),
-  });
   editor.addAction({
     id: "nuomi.gotoDefinition",
     label: i18n.t("editor.nav.gotoDefinition"),

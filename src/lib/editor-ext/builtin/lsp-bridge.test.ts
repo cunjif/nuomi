@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { injectIpcCommands, resetIpcCommands } from "../../ipc/client";
 import { testDoubleCommands, tdState } from "../../ipc/test-double";
 import { useToastStore } from "../../../lib/store/toastStore";
@@ -7,7 +7,10 @@ import { useUiStore } from "../../store/uiStore";
 import {
   applyLspTextEdits,
   bumpDocSeq,
+  clearLspMarkers,
   ensureLspEditorOpener,
+  ensureLspLanguageWired,
+  isNavigationTokenType,
   lspCodeActionsToMonaco,
   lspDocumentSymbolsToMonaco,
   lspReady,
@@ -19,14 +22,35 @@ import {
   makeTypeDefinitionProvider,
   monacoChangesToLsp,
   nextReqId,
+  openWorkspaceLocation,
   parseWorkspaceEdit,
   releaseDocSeq,
   resetDocSeq,
+  resetLspDocResolutionForTest,
+  resetLspEditorOpenerForTest,
+  resetLspWiringForTest,
   seqOfDoc,
+  resolveDocUri,
   updateLspStatusCache,
   withTimeout,
 } from "./lsp-bridge";
 import type * as Monaco from "monaco-editor";
+import {
+  applySdkLanguageEntries,
+  resetLanguageRegistryForTest,
+} from "../../../lib/languageRegistry";
+
+describe("lsp-bridge diagnostics lifecycle", () => {
+  it("clears the LSP marker owner without touching other owners", () => {
+    const setModelMarkers = vi.fn();
+    const model = { uri: { toString: () => "file:///src/a.ts" } };
+    clearLspMarkers(
+      { editor: { setModelMarkers } } as unknown as typeof Monaco,
+      model as unknown as Monaco.editor.ITextModel,
+    );
+    expect(setModelMarkers).toHaveBeenCalledWith(model, "lsp", []);
+  });
+});
 
 describe("lsp-bridge withTimeout", () => {
   it("returns the resolved value when the promise fulfills first", async () => {
@@ -423,12 +447,23 @@ describe("lsp-bridge M3 — typeDefinition / implementation / codeAction", () =>
 describe("lsp-bridge editor opener (ADR-0031)", () => {
   afterEach(() => {
     resetIpcCommands();
+    resetLspEditorOpenerForTest();
   });
 
-  it("maps file:// locations inside the workspace root onto requestOpenSymbol", async () => {
+  it("maps in-root locations to workspace jumps and outside-root locations to read-only tabs", async () => {
     tdState.workspaceRoot = "C:/ws";
     tdState.workspaceConfigured = true;
-    useUiStore.setState({ jumpBackStack: [], jumpForwardStack: [], activeWorkspaceId: "ws-a" });
+    tdState.files.clear();
+    tdState.files.set("D:/elsewhere/x.ts", { isDir: false, size: 20, content: "export const x = 1;" });
+    useUiStore.setState({
+      jumpBackStack: [],
+      jumpForwardStack: [],
+      activeWorkspaceId: "ws-a",
+      tempFileTab: null,
+      tempFileTabs: [],
+      activeTempFile: null,
+      pendingTempJump: null,
+    });
     injectIpcCommands(testDoubleCommands());
     const openers: Array<{ openCodeEditor: (src: unknown, resource: unknown, sel: unknown) => boolean | Promise<boolean> }> = [];
     ensureLspEditorOpener({
@@ -451,12 +486,68 @@ describe("lsp-bridge editor opener (ADR-0031)", () => {
     expect(handled).toBe(true);
     expect(useUiStore.getState().editorByWorkspace["ws-a"]?.openFiles).toContain("sub/b.ts");
 
-    // Outside the workspace root → not ours, let other openers try.
+    // Outside the workspace root → read-only external library tab (P0).
     expect(
       await handler.openCodeEditor(null, { scheme: "file", fsPath: "D:/elsewhere/x.ts" }, { startLineNumber: 1 }),
-    ).toBe(false);
+    ).toBe(true);
+    const external = useUiStore.getState();
+    expect(external.tempFileTabs).toHaveLength(1);
+    expect(external.tempFileTabs[0]?.absPath).toBe("D:/elsewhere/x.ts");
+    expect(external.tempFileTabs[0]?.readOnly).toBe(true);
+    expect(external.pendingTempJump).toEqual({ absPath: "D:/elsewhere/x.ts", line: 0 });
+
     // Non-file scheme → passthrough.
     expect(await handler.openCodeEditor(null, { scheme: "https", fsPath: "x" }, undefined)).toBe(false);
+    tdState.files.clear();
+  });
+
+  it("opens jdt:// class sources through java/classFileContents", async () => {
+    tdState.workspaceRoot = "C:/ws";
+    tdState.workspaceConfigured = true;
+    tdState.files.clear();
+    useUiStore.setState({
+      jumpBackStack: [],
+      jumpForwardStack: [],
+      activeWorkspaceId: "ws-a",
+      tempFileTab: null,
+      tempFileTabs: [],
+      activeTempFile: null,
+      pendingTempJump: null,
+    });
+    injectIpcCommands(testDoubleCommands());
+    const openers: Array<{ openCodeEditor: (src: unknown, resource: unknown, sel: unknown) => boolean | Promise<boolean> }> = [];
+    ensureLspEditorOpener({
+      editor: {
+        registerEditorOpener: (o: (typeof openers)[number]) => {
+          openers.push(o);
+        },
+      },
+    } as unknown as typeof Monaco);
+    const handler = openers[0];
+    if (handler === undefined) throw new Error("opener not registered");
+    const jdtUri = "jdt://contents/java.base/java.util/List.java?=x";
+    const sourceModel = {
+      uri: { toString: () => "file:///C:/ws/A.java" },
+      getLanguageId: () => "java",
+      getValue: () => "import java.util.List;",
+    };
+    const source = { getModel: () => sourceModel };
+    expect(
+      await handler.openCodeEditor(
+        source,
+        { scheme: "jdt", fsPath: "/contents/List.java", toString: () => jdtUri },
+        { startLineNumber: 142 },
+      ),
+    ).toBe(true);
+    const s = useUiStore.getState();
+    expect(s.tempFileTabs).toHaveLength(1);
+    expect(s.tempFileTabs[0]).toMatchObject({
+      absPath: jdtUri,
+      name: "List.java",
+      readOnly: true,
+      content: "public class VirtualSource {\n}\n",
+    });
+    expect(s.pendingTempJump).toEqual({ absPath: jdtUri, line: 141 });
   });
 });
 
@@ -527,6 +618,9 @@ describe("lsp-bridge install offer (VS-3, VSCode parity)", () => {
 
   afterEach(() => {
     useToastStore.setState({ toasts: [] });
+    resetIpcCommands();
+    updateLspStatusCache({});
+    resetLanguageRegistryForTest();
   });
 
   function toastItems() {
@@ -536,50 +630,117 @@ describe("lsp-bridge install offer (VS-3, VSCode parity)", () => {
     const t = useToastStore.getState().toasts;
     return t[t.length - 1];
   }
+  /** The backend error shape for a command that could not be spawned. */
+  function spawnFailure() {
+    return { code: "lsp.process_spawn", message: "typescript-language-server: not found" };
+  }
 
-  afterEach(() => {
-    resetIpcCommands();
-    updateLspStatusCache({});
-  });
-
-  it("offers install when the server failed, with an install action", async () => {
-    updateLspStatusCache({ python: "failed: spawn ENOENT" });
-    await maybeOfferLspInstall("python");
+  it("offers install after a spawn failure, with an install action", async () => {
+    await maybeOfferLspInstall("python", spawnFailure());
     const t = lastToast();
     expect(t).toBeDefined();
     expect(t?.message).toContain("python");
     expect(t?.action?.label).toBeTruthy();
   });
 
-  it("offers install when the server is not_started", async () => {
-    updateLspStatusCache({ go: "not_started" });
+  it("never offers merely because the server has not started yet", async () => {
+    // Regression: a cache miss / not_started used to be treated as "not
+    // installed", so opening a file prompted an install for an installed
+    // server that simply had not been lazily started (or polled) yet.
+    updateLspStatusCache({ go: "not_started", python: "failed: spawn ENOENT" });
     await maybeOfferLspInstall("go");
-    expect(lastToast()).toBeDefined();
+    await maybeOfferLspInstall("python");
+    expect(toastItems()).toHaveLength(0);
   });
 
-  it("never offers when ready, initializing, or user-disabled", async () => {
-    for (const status of ["ready", "initializing", "disabled"]) {
-      updateLspStatusCache({ rust: status });
-      await maybeOfferLspInstall("rust");
-      // Vitest toBe takes a single argument (no jest-style message param) —
-      // the failure output already shows got/received.
-      expect(toastItems().length).toBe(0);
+  it("does not offer for failures an install cannot fix", async () => {
+    for (const code of ["lsp.initialize_failed", "lsp.transport", "lsp.timeout"]) {
+      await maybeOfferLspInstall("rust", { code, message: code });
     }
+    expect(toastItems()).toHaveLength(0);
+  });
+
+  it("never offers when the user disabled the server", async () => {
+    updateLspStatusCache({ rust: "disabled" });
+    await maybeOfferLspInstall("rust", spawnFailure());
+    expect(toastItems()).toHaveLength(0);
   });
 
   it("offers once per language per session", async () => {
-    updateLspStatusCache({ python: "not_started" });
-    await maybeOfferLspInstall("python");
+    await maybeOfferLspInstall("python", spawnFailure());
     const count = toastItems().length;
-    await maybeOfferLspInstall("python");
-    await maybeOfferLspInstall("python");
+    await maybeOfferLspInstall("python", spawnFailure());
+    await maybeOfferLspInstall("python", spawnFailure());
     expect(toastItems().length).toBe(count);
   });
 
+  it("only offers for plugin languages that declare an install source", async () => {
+    applySdkLanguageEntries([{ language: "elixir", fileExtensions: [".ex"], lsp: {} }]);
+    // Default double: empty SDK list → no declared installer.
+    await maybeOfferLspInstall("elixir", spawnFailure());
+    expect(toastItems()).toHaveLength(0);
+
+    resetInstallOffers();
+    injectIpcCommands({
+      ...testDoubleCommands(),
+      sdkListConfigs: async () => ({
+        status: "ok" as const,
+        data: [
+          {
+            language: "elixir",
+            label: "Elixir",
+            fileExtensions: [".ex"],
+            runtime: null,
+            build: null,
+            source: "builtin" as const,
+            lsp: {
+              serverCommand: "elixir-ls",
+              serverArgs: [],
+              installSource: "github-release",
+              installRepo: "elixir-lsp/elixir-ls",
+              installPackage: null,
+              assetGlob: null,
+              requiresRuntime: null,
+            },
+          },
+        ],
+      }),
+    });
+    await maybeOfferLspInstall("elixir", spawnFailure());
+    expect(lastToast()).toBeDefined();
+  });
+
   it("non-LSP languages never nag", async () => {
-    updateLspStatusCache({ plaintext: "not_started" });
-    await maybeOfferLspInstall("plaintext");
+    await maybeOfferLspInstall("plaintext", spawnFailure());
     expect(toastItems().length).toBe(0);
+  });
+});
+
+describe("lsp-bridge ctrl-hover cursor (token filter)", () => {
+  it("accepts identifier-like tokens", () => {
+    for (const type of ["identifier", "type.identifier", "variable", "function", "property"]) {
+      expect(isNavigationTokenType(type)).toBe(true);
+    }
+  });
+
+  it("rejects comments, strings, keywords, numbers and punctuation", () => {
+    for (const type of [
+      "comment",
+      "comment.doc",
+      "string",
+      "string.quote",
+      "keyword",
+      "keyword.control",
+      "number",
+      "number.hex",
+      "delimiter",
+      "operator",
+      "whitespace",
+      "tag",
+      "attribute.name",
+    ]) {
+      expect(isNavigationTokenType(type)).toBe(false);
+    }
   });
 });
 
@@ -589,5 +750,153 @@ describe("lspReady", () => {
     expect(lspReady("typescript")).toBe(true);
     updateLspStatusCache({ typescript: "initializing" });
     expect(lspReady("typescript")).toBe(false);
+  });
+});
+
+describe("lsp-bridge — dynamic language provider wiring (ADR-0037)", () => {
+  const PROVIDER_METHODS = [
+    "registerCompletionItemProvider",
+    "registerSignatureHelpProvider",
+    "registerHoverProvider",
+    "registerDefinitionProvider",
+    "registerDeclarationProvider",
+    "registerReferenceProvider",
+    "registerDocumentSymbolProvider",
+    "registerTypeDefinitionProvider",
+    "registerImplementationProvider",
+    "registerCodeActionProvider",
+    "registerDocumentFormattingEditProvider",
+  ] as const;
+
+  function fakeMonaco(calls: string[]): typeof Monaco {
+    const languages: Record<string, (language: string, provider: unknown) => void> = {};
+    for (const method of PROVIDER_METHODS) {
+      languages[method] = (language: string, provider: unknown) => {
+        void provider;
+        calls.push(`${method}:${language}`);
+      };
+    }
+    return { languages } as unknown as typeof Monaco;
+  }
+
+  afterEach(() => {
+    resetLspWiringForTest();
+    resetLanguageRegistryForTest();
+  });
+
+  it("wires every provider for a plugin-contributed language exactly once", () => {
+    applySdkLanguageEntries([
+      { language: "elixir", fileExtensions: [".ex"], lsp: {} },
+    ]);
+    const calls: string[] = [];
+    const monaco = fakeMonaco(calls);
+    ensureLspLanguageWired(monaco, "elixir");
+    ensureLspLanguageWired(monaco, "elixir"); // idempotent
+    expect(calls).toHaveLength(PROVIDER_METHODS.length);
+    expect(calls.every((call) => call.endsWith(":elixir"))).toBe(true);
+  });
+
+  it("does not wire a language without an LSP contribution", () => {
+    applySdkLanguageEntries([
+      { language: "shell", fileExtensions: [".sh"], lsp: null },
+    ]);
+    const calls: string[] = [];
+    ensureLspLanguageWired(fakeMonaco(calls), "shell");
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("lsp-bridge — multi-root document URI (ADR-0021 / ADR-0040)", () => {
+  function seedTwoRoots(): void {
+    tdState.workspaceRoot = "C:/proj/a";
+    tdState.workspaceConfigured = true;
+    tdState.workspaces.length = 0;
+    tdState.workspaces.push({
+      id: "w1",
+      rootPath: "C:/proj/a",
+      colorTag: "paper-yellow",
+      createdAt: 1,
+      isActive: true,
+      directoryPresent: true,
+      isPinned: false,
+      isOpen: true,
+      isFocused: true,
+      openedAt: null,
+      lastFocusedAt: null,
+      label: null,
+      labelFull: null,
+      directories: [
+        {
+          id: "d1",
+          absPath: "C:/proj/a",
+          displayName: "a",
+          mounted: true,
+          available: true,
+          addedAt: 1,
+          isActive: true,
+        },
+        {
+          id: "d2",
+          absPath: "C:/proj/b",
+          displayName: "b",
+          mounted: true,
+          available: true,
+          addedAt: 2,
+          isActive: false,
+        },
+      ],
+    } as unknown as (typeof tdState.workspaces)[number]);
+  }
+
+  beforeEach(() => {
+    resetLspDocResolutionForTest();
+    tdState.sourceProbes.clear();
+    seedTwoRoots();
+    injectIpcCommands(testDoubleCommands());
+  });
+
+  afterEach(() => {
+    resetLspDocResolutionForTest();
+    tdState.sourceProbes.clear();
+    tdState.workspaces.length = 0;
+  });
+
+  it("resolves a file under a non-active work directory against its real root", async () => {
+    tdState.sourceProbes.set("C:/proj/b/src/Main.java", {
+      kind: "workspace_file",
+      workspaceId: "w1",
+      directoryId: "d2",
+      relativePath: "src/Main.java",
+      normalizedTarget: null,
+      available: true,
+    });
+    const loc = await resolveDocUri("file:///src/Main.java");
+    expect(loc).toEqual({
+      root: "C:/proj/b",
+      rootUri: "file:///C:/proj/b",
+      docUri: "file:///C:/proj/b/src/Main.java",
+    });
+  });
+
+  it("falls back to the active root when no work directory contains the file", async () => {
+    const loc = await resolveDocUri("file:///src/Missing.java");
+    expect(loc).toEqual({
+      root: "C:/proj/a",
+      rootUri: "file:///C:/proj/a",
+      docUri: "file:///C:/proj/a/src/Missing.java",
+    });
+  });
+
+  it("focuses the target work directory before opening a cross-root jump", async () => {
+    useUiStore.setState({
+      activeWorkspaceId: "w1",
+      editorByWorkspace: {},
+      jumpBackStack: [],
+      jumpForwardStack: [],
+    });
+    const opened = await openWorkspaceLocation("C:/proj/b/src/Main.java", 4);
+    expect(opened).toBe(true);
+    expect(tdState.activeDirectoryId).toBe("d2");
+    expect(useUiStore.getState().editorByWorkspace["w1"]?.openFiles).toContain("src/Main.java");
   });
 });

@@ -196,8 +196,30 @@ describe("EditorArea — workbench enhancement integration", () => {
     });
     renderPanel();
 
-    // The temp file tab shows the file name as a title.
-    expect(await screen.findByText("notes.txt")).toBeInTheDocument();
+    // The temp file appears both as a tab-strip chip and as the viewer title.
+    expect(await screen.findByRole("tab", { name: /notes\.txt/ })).toBeInTheDocument();
+    expect(screen.getAllByText("notes.txt").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("renders the tab strip when only library tabs exist", async () => {
+    useUiStore.setState({
+      editorByWorkspace: {},
+      tempFileTabs: [
+        {
+          absPath: "jdt://contents/X.class",
+          name: "X.java",
+          content: "class X {}",
+          draft: "class X {}",
+          dirty: false,
+          readOnly: true,
+          library: true,
+          language: "java",
+        },
+      ],
+      activeTempFile: "jdt://contents/X.class",
+    });
+    renderPanel();
+    expect(await screen.findByRole("tab", { name: /X\.java/ })).toBeInTheDocument();
   });
 });
 

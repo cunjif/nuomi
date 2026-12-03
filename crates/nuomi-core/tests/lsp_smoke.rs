@@ -176,6 +176,15 @@ fn flatten_symbol_names(symbols: &serde_json::Value) -> Vec<String> {
     out
 }
 
+/// Java fixture: a class that references the JDK type `java.util.List`.
+fn java_fixture(root: &Path) -> PathBuf {
+    std::fs::create_dir_all(root).unwrap();
+    let src = "import java.util.List;\n\npublic class Mini {\n    public int size(List<String> xs) {\n        return xs.size();\n    }\n}\n";
+    let path = root.join("Mini.java");
+    std::fs::write(&path, src).unwrap();
+    path
+}
+
 fn temp_fixture_root(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "nuomi_lsp_smoke_{tag}_{}",
@@ -217,8 +226,9 @@ async fn smoke_rust_analyzer() {
 /// A3-2 probe: multi-root behavior - initialize with workspaceFolders =
 /// [alpha, beta], then didOpen a file under beta (non-first root) and check
 /// hover quality. Answers whether the server serves files outside its first
-/// root when workspaceFolders is declared. NOTE: client.initialize currently
-/// sends rootUri only, so this probe hand-rolls the initialize params.
+/// root when workspaceFolders is declared. The probe hand-rolls a minimal
+/// initialize so it stays a pure server-behaviour test (independent of the
+/// client's capability payload).
 #[tokio::test]
 #[ignore = "requires rust-analyzer on PATH; run with -- --ignored"]
 async fn probe_multi_root_workspace_folders() {
@@ -341,5 +351,69 @@ async fn smoke_gopls() {
         "documentSymbol should list `compute`: {:?}",
         outcome.symbols
     );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Java: definition into a JDK class must return a `jdt://` virtual document
+/// and `java/classFileContents` must yield its source. This is the exact
+/// chain the editor uses for third-party library navigation: without
+/// `extendedClientCapabilities.classFileContentsSupport` jdtls suppresses
+/// these locations, and without the content request the URI is unopenable.
+#[tokio::test]
+#[ignore = "requires jdtls + a JDK; run with -- --ignored"]
+async fn smoke_java_class_file_contents() {
+    print_skip_banner();
+    if !smoke_available("java") {
+        println!("jdtls not available — skipping (see banner)");
+        return;
+    }
+    let root = temp_fixture_root("java");
+    let doc = java_fixture(&root);
+    let lang = LspLanguageId::new("java");
+    let config = detector::detect_config(&lang).expect("jdtls config");
+    let client = LspClient::spawn(config).await.expect("spawn jdtls");
+    let root_uri = nuomi_core::lsp::uri::path_to_uri(&root).unwrap();
+    let options = nuomi_core::lsp::manager::builtin_initialization_options("java");
+    client
+        .initialize(&root_uri, &options, &[])
+        .await
+        .expect("initialize jdtls");
+    let doc_uri = nuomi_core::lsp::uri::path_to_uri(&doc).unwrap();
+    let text = std::fs::read_to_string(&doc).unwrap();
+    client.did_open(&doc_uri, "java", 1, &text).await.unwrap();
+    // jdtls creates the invisible project + classpath asynchronously.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    let token = CancellationToken::new();
+    let definition = client
+        .definition(&doc_uri, 3, 21, &token)
+        .await
+        .expect("java definition");
+    println!("[java] definition: {definition}");
+    let uri = definition
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|loc| loc.get("uri").or_else(|| loc.get("targetUri")))
+        .and_then(|u| u.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| panic!("no definition location for java.util.List: {definition}"));
+    assert!(
+        uri.starts_with("jdt://"),
+        "expected a jdt:// virtual document, got {uri}"
+    );
+
+    let content = client
+        .request("java/classFileContents", serde_json::json!({ "uri": uri }))
+        .await
+        .expect("java/classFileContents");
+    let source = content.as_str().unwrap_or_default();
+    assert!(
+        source.contains("interface List"),
+        "classFileContents should return the JDK source, got: {}",
+        &source[..source.len().min(200)]
+    );
+    println!("[java] classFileContents ok ({} bytes)", source.len());
+
+    let _ = client.shutdown().await;
     std::fs::remove_dir_all(&root).ok();
 }

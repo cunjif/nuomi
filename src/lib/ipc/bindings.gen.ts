@@ -2008,6 +2008,14 @@ async lspDefinition(language: string, rootUri: string, uri: string, req: LspPosR
     else return { status: "error", error: e  as any };
 }
 },
+async lspClassFileContents(language: string, rootUri: string, uri: string) : Promise<Result<string, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lsp_class_file_contents", { language, rootUri, uri }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async lspDeclaration(language: string, rootUri: string, uri: string, req: LspPosReq) : Promise<Result<LspNavLocationsDto | null, IpcError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("lsp_declaration", { language, rootUri, uri, req }) };
@@ -2504,7 +2512,15 @@ export type LspRangeDto = { start: LspPositionDto; end: LspPositionDto }
  */
 export type LspRefStreamMessageDto = { kind: "batch"; source: string; precision: LspPrecisionDto; items: LspLocationDto[] } | { kind: "done"; total: number }
 export type LspRenameReq = { id: number; seq: number; line: number; character: number; newName: string }
-export type LspServerConfigDto = { language: string; command: string; args?: string[]; enabled?: boolean; env?: ([string, string])[]; working_dir?: string | null; init_timeout_secs?: number }
+export type LspServerConfigDto = { language: string; command: string; args?: string[]; enabled?: boolean; env?: ([string, string])[]; working_dir?: string | null; init_timeout_secs?: number; 
+/**
+ * Derived, not persisted: the configured command resolves on disk/PATH.
+ */
+server_available?: boolean; 
+/**
+ * Derived, not persisted: an installer exists for this language.
+ */
+server_installable?: boolean }
 export type LspServerStatusDto = { language: string; status: string }
 export type LspVirtualOpenDto = 
 /**

@@ -9,11 +9,15 @@
  * Reactivity mirrors the editor-ext registry: a version counter + subscribe
  * API, so consumers re-render when a rebuild lands.
  */
+import type * as Monaco from "monaco-editor";
 import { ipc } from "../../ipc/client";
 import { languageForPath } from "../../../features/shell/editorLanguage";
 import { useUiStore } from "../../store/uiStore";
 import type { JumpEntry } from "../../store/uiStore";
+import { toast } from "../../store/toastStore";
+import { describeError, i18n } from "../../../i18n";
 import { getOutlineProviders } from "../registry";
+import { registerExternalModelPath } from "../builtin/lsp-uri";
 import type { DocumentSymbol, SymbolProvider } from "../types";
 
 export interface IndexedSymbol {
@@ -302,6 +306,8 @@ let activeEditor: {
   find?: () => void;
   /** Current 1-based cursor position (jump-history origin capture); null when unavailable. */
   position?: () => { line: number; col: number } | null;
+  /** True when `path` is an absolute external-library path. */
+  external: boolean;
 } | null = null;
 let pendingJump: { path: string; line: number } | null = null;
 
@@ -314,8 +320,20 @@ export function registerActiveEditor(
     /** 1-based cursor position getter; omit in surfaces without a caret (wysiwyg). */
     position?(): { line: number; col: number } | null;
   },
+  external = false,
 ): void {
-  activeEditor = { path, reveal, find: actions?.find, position: actions?.position };
+  activeEditor = {
+    path,
+    reveal,
+    find: actions?.find,
+    position: actions?.position,
+    external,
+  };
+}
+
+/** Clears the active-editor registration only when it still points at `path`. */
+export function unregisterActiveEditor(path: string): void {
+  if (activeEditor !== null && activeEditor.path === path) activeEditor = null;
 }
 
 /** ADR-0031: the current editor position as a jump-history entry (null outside Monaco tabs). */
@@ -324,13 +342,24 @@ function currentJumpEntry(): JumpEntry | null {
   const pos = activeEditor.position?.() ?? null;
   if (pos === null) return null;
   const workspaceId = useUiStore.getState().activeWorkspaceId;
-  return workspaceId === null ? null : { workspaceId, path: activeEditor.path, line: pos.line, col: pos.col };
+  if (workspaceId === null) return null;
+  return {
+    workspaceId,
+    path: activeEditor.path,
+    line: pos.line,
+    col: pos.col,
+    ...(activeEditor.external ? { external: true } : {}),
+  };
 }
 
 /** Execute a recorded jump entry through the same plumbing as requestOpenSymbol. */
 function navigateTo(entry: JumpEntry): void {
   if (activeEditor !== null && activeEditor.path === entry.path) {
     activeEditor.reveal(entry.line - 1);
+    return;
+  }
+  if (entry.external === true) {
+    void openExternalFileAt(entry.path, entry.line - 1);
     return;
   }
   pendingJump = { path: entry.path, line: entry.line - 1 };
@@ -344,6 +373,148 @@ function navigateTo(entry: JumpEntry): void {
     return;
   }
   s.openFile(entry.path, s.activeWorkspaceId);
+}
+
+// --- virtual library sources (jdt:// class-file contents) --------------------
+//
+// jdtls answers definitions into JDK/Maven classes with `jdt://` URIs whose
+// text only exists through `java/classFileContents`. The fetched source is
+// cached so re-opening the tab (jump history, repeated Ctrl+Click) needs no
+// second server round-trip.
+
+const MAX_VIRTUAL_SOURCES = 32;
+interface VirtualSource {
+  content: string;
+  name: string;
+  language: string;
+}
+const virtualSourceCache = new Map<string, VirtualSource>();
+
+/** True for a non-file scheme URI (jdt://, untitled:, …). */
+function isVirtualSourceUri(value: string): boolean {
+  return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value) && !/^file:/i.test(value);
+}
+
+/**
+ * Remembers a virtual document (text + display name + Monaco language) so a
+ * jump-history re-open needs neither the server nor the URI for its title.
+ */
+export function cacheVirtualSource(uri: string, source: VirtualSource): void {
+  if (virtualSourceCache.has(uri)) virtualSourceCache.delete(uri);
+  virtualSourceCache.set(uri, source);
+  while (virtualSourceCache.size > MAX_VIRTUAL_SOURCES) {
+    const oldest = virtualSourceCache.keys().next().value;
+    if (oldest === undefined) break;
+    virtualSourceCache.delete(oldest);
+  }
+}
+
+/** Test-only: drops cached virtual sources. */
+export function resetVirtualSourceCacheForTest(): void {
+  virtualSourceCache.clear();
+}
+
+/**
+ * Opens (or focuses) an external library file in a read-only tab at a 0-based
+ * line. Returns false when the file cannot be read (binary / oversized /
+ * missing) — the toast explains why.
+ *
+ * Tab policy:
+ * - a workspace-file jump opens a NEW library tab (previous library tabs stay);
+ * - a jump made from inside a library tab reuses that tab in place, so a nested
+ *   chain (A → B → C) lives in one tab and Alt+←/→ walks it (ADR-0031 history);
+ * - an already-open target is focused instead of duplicated.
+ *
+ * `opts.content` short-circuits the disk read (virtual jdt:// sources);
+ * `opts.name` / `opts.language` override title and syntax highlighting.
+ */
+export async function openExternalFileAt(
+  absPath: string,
+  line: number,
+  opts?: { name?: string; content?: string; language?: string },
+): Promise<boolean> {
+  const initial = useUiStore.getState();
+  initial.requestTempJump(absPath, line);
+  const existing = initial.tempFileTabs.find((t) => t.absPath === absPath);
+  if (existing !== undefined) {
+    if (existing.readOnly === true) {
+      // Reuse the loaded content; upgrade the provenance to a library target.
+      useUiStore
+        .getState()
+        .openTempFileTab(existing.absPath, existing.name, existing.content, {
+          readOnly: true,
+          library: true,
+          ...(existing.language !== undefined ? { language: existing.language } : {}),
+        });
+    } else {
+      // An editable temp file keeps its editability — just focus it.
+      useUiStore.getState().focusTempFileTab(absPath);
+    }
+    return true;
+  }
+  try {
+    const cached = isVirtualSourceUri(absPath) ? virtualSourceCache.get(absPath) : undefined;
+    const content = opts?.content ?? cached?.content ?? (await ipc.readExternalFile(absPath));
+    const name = opts?.name ?? cached?.name ?? absPath.split(/[\\/]/).pop() ?? absPath;
+    const language = opts?.language ?? cached?.language;
+    if (!isVirtualSourceUri(absPath)) registerExternalModelPath(absPath);
+    const store = useUiStore.getState();
+    const active =
+      store.activeTempFile !== null
+        ? (store.tempFileTabs.find((t) => t.absPath === store.activeTempFile) ?? null)
+        : null;
+    const reuseActiveTab = active !== null && active.readOnly === true && active.library === true;
+    const tabOpts = {
+      readOnly: true,
+      library: true,
+      ...(language !== undefined ? { language } : {}),
+    };
+    if (reuseActiveTab) {
+      store.replaceTempFileTab(active.absPath, absPath, name, content, language !== undefined ? { language } : undefined);
+    } else {
+      store.openTempFileTab(absPath, name, content, tabOpts);
+    }
+    return true;
+  } catch (error) {
+    useUiStore.setState({ pendingTempJump: null });
+    toast.error(`${i18n.t("editor.externalFileOpenFailed")}: ${describeError(error)}`);
+    return false;
+  }
+}
+
+/** Records the current position, then opens a server-defined virtual document. */
+export async function requestOpenVirtualFile(
+  uri: string,
+  name: string,
+  content: string,
+  line: number,
+  language: string,
+): Promise<boolean> {
+  const origin = currentJumpEntry();
+  if (
+    origin !== null &&
+    !(origin.external === true && origin.path === uri && origin.line === line + 1)
+  ) {
+    useUiStore.getState().recordJumpOrigin(origin);
+  }
+  cacheVirtualSource(uri, { content, name, language });
+  return openExternalFileAt(uri, line, { name, content, language });
+}
+
+/** Records the current position, then opens an external library file. */
+export async function requestOpenExternalFile(
+  absPath: string,
+  line: number,
+  language?: string,
+): Promise<boolean> {
+  const origin = currentJumpEntry();
+  if (
+    origin !== null &&
+    !(origin.external === true && origin.path === absPath && origin.line === line + 1)
+  ) {
+    useUiStore.getState().recordJumpOrigin(origin);
+  }
+  return openExternalFileAt(absPath, line, language !== undefined ? { language } : undefined);
 }
 
 /** Open a workspace file at a 0-based line (go-to-definition / references). */
@@ -390,6 +561,37 @@ export function consumePendingJump(path: string): number | null {
     return line;
   }
   return null;
+}
+
+/**
+ * ADR-0031: VSCode-style navigateBack / navigateForward keyboard chords.
+ *
+ * Alt+Left / Alt+Right while the editor has focus (captured by the editor, so
+ * it never fights browser zoom or text editing). Bound here rather than in an
+ * optional editor extension: the history lives in workspace-index, so the
+ * chords must keep working when codebase-index or the LSP bridge is disabled.
+ *
+ * Mouse side buttons are global (lib/jump-history-mouse.ts): they must also
+ * suppress the WebView's own history navigation, which is a window concern.
+ */
+export function bindJumpHistoryNavigation(
+  monaco: typeof Monaco,
+  editor: Monaco.editor.IStandaloneCodeEditor,
+): void {
+  editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.LeftArrow, () => jumpBack());
+  editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.RightArrow, () => jumpForward());
+  editor.addAction({
+    id: "nuomi.jumpBack",
+    label: i18n.t("editor.nav.jumpBack"),
+    contextMenuGroupId: "navigation",
+    run: () => jumpBack(),
+  });
+  editor.addAction({
+    id: "nuomi.jumpForward",
+    label: i18n.t("editor.nav.jumpForward"),
+    contextMenuGroupId: "navigation",
+    run: () => jumpForward(),
+  });
 }
 
 /**

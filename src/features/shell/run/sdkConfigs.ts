@@ -129,15 +129,6 @@ export function sdkBuildTypesToBuildConfigs(
   return result;
 }
 
-/**
- * Extract the list of languages that have LSP support from SdkEntryDto[].
- * Used to dynamically build the LSP_LANGUAGES list.
- */
-export function sdkEntriesToLspLanguages(entries: SdkEntryDto[]): string[] {
-  return entries
-    .filter((e) => e.lsp !== null)
-    .map((e) => e.language);
-}
 
 /**
  * Parse a JSON string into SdkConfigs, falling back to defaults on any error

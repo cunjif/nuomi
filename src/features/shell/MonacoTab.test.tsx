@@ -1,13 +1,21 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { injectIpcCommands } from "../../lib/ipc/client";
 import { tdSeedFiles, tdState, testDoubleCommands } from "../../lib/ipc/test-double";
 import { renderWithProviders } from "../../test/helpers";
 import { Toaster } from "../../components/ui/Toaster";
-import { activateBuiltinEditorExtensions } from "../../lib/editor-ext";
+import {
+  activateBuiltinEditorExtensions,
+  ensureEditorExtensionsActivated,
+  setEditorExtensionEnabled,
+} from "../../lib/editor-ext";
 import { requestOpenSymbol } from "../../lib/editor-ext/indexer/workspace-index";
+import {
+  applySdkLanguageEntries,
+  resetLanguageRegistryForTest,
+} from "../../lib/languageRegistry";
 import { MonacoTab } from "./MonacoTab";
 
 // MonacoTab is normally hosted by EditorArea, which activates the builtin
@@ -171,4 +179,36 @@ describe("MonacoTab — bottom status row LSP element", () => {
     // The language is still shown in the same row.
     expect(screen.getByText(/语言/)).toHaveTextContent("plaintext");
   });
+
+  it("shows an explicit off state when the LSP bridge extension is disabled", async () => {
+    setEditorExtensionEnabled("builtin.lsp-bridge", false);
+    tdSeedFiles({ "main.ts": "const x = 1;\n" });
+    injectIpcCommands(testDoubleCommands());
+    renderTab("main.ts");
+    const badge = await screen.findByTestId("status-lsp-off");
+    expect(badge).toHaveTextContent("LSP 关");
+    expect(screen.queryByTestId("status-lsp")).toBeNull();
+
+    // One click re-enables the bridge; the live editor re-binds via the
+    // extension-version effect (no tab switch needed).
+    fireEvent.click(badge);
+    await waitFor(() => expect(screen.getByTestId("status-lsp")).toBeDefined());
+  });
+
+  it("recognizes a plugin-contributed language and shows its LSP element", async () => {
+    applySdkLanguageEntries([{ language: "elixir", fileExtensions: [".ex"], lsp: {} }]);
+    tdSeedFiles({ "app.ex": "defmodule App do\nend\n" });
+    injectIpcCommands(testDoubleCommands());
+    renderTab("app.ex");
+    const badge = await screen.findByTestId("status-lsp");
+    expect(badge).toHaveTextContent("LSP");
+    expect(screen.getByText(/语言/)).toHaveTextContent("elixir");
+    resetLanguageRegistryForTest();
+  });
+});
+
+afterEach(() => {
+  resetLanguageRegistryForTest();
+  setEditorExtensionEnabled("builtin.lsp-bridge", true);
+  ensureEditorExtensionsActivated();
 });

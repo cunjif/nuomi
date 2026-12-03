@@ -2,6 +2,8 @@
  * Monaco language id resolution from a file path. Pure and monaco-free so it
  * is trivially unit-testable and safe to call during render (status bar).
  */
+import { languageForExtension } from "../../lib/languageRegistry";
+
 const PLAINTEXT = "plaintext";
 
 /** Extension → monaco language id. Lookups are case-insensitive; see languageForPath. */
@@ -18,6 +20,7 @@ const EXTENSION_LANGUAGES: Record<string, string> = {
   md: "markdown",
   markdown: "markdown",
   py: "python",
+  pyi: "python",
   rs: "rust",
   toml: "toml",
   sql: "sql",
@@ -46,5 +49,7 @@ export function languageForPath(path: string): string {
   const dot = fileName.lastIndexOf(".");
   // dot <= 0 covers no-extension names and dotfiles like .gitignore.
   if (dot <= 0) return PLAINTEXT;
-  return EXTENSION_LANGUAGES[fileName.slice(dot + 1).toLowerCase()] ?? PLAINTEXT;
+  const extension = fileName.slice(dot + 1).toLowerCase();
+  // Plugin-contributed extensions win over the built-in table (ADR-0037).
+  return languageForExtension(extension) ?? EXTENSION_LANGUAGES[extension] ?? PLAINTEXT;
 }

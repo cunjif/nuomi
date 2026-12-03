@@ -17,6 +17,8 @@ import { FileTree } from "./FileTree";
 import { MonacoTab } from "./MonacoTab";
 import { TempFileTab } from "./TempFileTab";
 import { EditableTempFileTab } from "./temp-workspace/EditableTempFileTab";
+import { languageForPath } from "./editorLanguage";
+import { isLspLanguage, useLanguageRegistryVersion } from "../../lib/lsp-languages";
 import { WorkspaceBottomBar } from "./WorkspaceBottomBar";
 import { WorkspaceListDialog } from "./WorkspaceListDialog";
 import { RunEntryButtons } from "./run/RunEntryButtons";
@@ -110,6 +112,8 @@ export function EditorArea({ workspaceId }: { workspaceId: string }): ReactNode 
     activeTempFile !== null ? tempFileTabs.find((t) => t.absPath === activeTempFile) ?? null : null;
   // Re-render when feature toggles change (workbench.runPanel etc.).
   useEditorExtVersion();
+  // Re-render when the SDK language snapshot changes the extension map / LSP set.
+  useLanguageRegistryVersion();
   // Explorer sidebar layout (width / collapsed dock / fully hidden), shared
   // via uiStore.rightPanel and persisted to localStorage.
   const rightPanel = useUiStore((s) => s.rightPanel);
@@ -119,18 +123,25 @@ export function EditorArea({ workspaceId }: { workspaceId: string }): ReactNode 
     <section aria-label={t("files.treeLabel")} className="flex h-full min-h-0 flex-1 flex-col bg-surface-raised">
       {/* Open-file tab strip: directly below the 对话|文件编辑 nav row
       (用户布局), spanning the editor panel. */}
-      {openFiles.length > 0 && <FileTabs workspaceId={workspaceId} />}
+      {(openFiles.length > 0 || tempFileTabs.length > 0) && <FileTabs workspaceId={workspaceId} />}
       <div className="flex min-h-0 flex-1">
         {/* Editor column: Monaco header/body/status live inside MonacoTab;
         the column itself never scrolls (Monaco owns its own viewport).
         Overlays (extension floating panels) anchor here. */}
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           {activeTempEntry !== null ? (
-            <EditableTempFileTab entry={activeTempEntry} />
+            <EditableTempFileTab
+              key={`${activeTempEntry.absPath}:${activeTempEntry.language ?? languageForPath(activeTempEntry.name)}:${isLspLanguage(activeTempEntry.language ?? languageForPath(activeTempEntry.name)) ? "lsp" : "plain"}`}
+              entry={activeTempEntry}
+            />
           ) : tempFileTab !== null ? (
             <TempFileTab />
           ) : activeFile !== null && openFiles.includes(activeFile) ? (
-            <MonacoTab key={`${workspaceId}:${activeFile}`} path={activeFile} workspaceId={workspaceId} />
+            <MonacoTab
+              key={`${workspaceId}:${activeFile}:${languageForPath(activeFile)}:${isLspLanguage(languageForPath(activeFile)) ? "lsp" : "plain"}`}
+              path={activeFile}
+              workspaceId={workspaceId}
+            />
           ) : (
             <div className="flex min-h-0 flex-1 items-center justify-center p-6 text-sm text-ink-muted">
               {t("editor.openFileHint")}

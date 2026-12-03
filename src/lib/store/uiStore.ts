@@ -163,6 +163,16 @@ export interface TempFileEntry {
   content: string;
   draft: string;
   dirty: boolean;
+  /** Read-only viewer (external files opened via source navigation). */
+  readOnly?: boolean;
+  /** True when the tab was opened as an SDK / dependency source target. */
+  library?: boolean;
+  /**
+   * Monaco language id for the viewer. Set explicitly for virtual library
+   * documents (jdt:// class sources) whose URI/name carries no usable
+   * extension; otherwise derived from the tab name.
+   */
+  language?: string;
 }
 
 /**
@@ -175,6 +185,8 @@ export interface JumpEntry {
   path: string;
   line: number;
   col: number;
+  /** True when `path` is an absolute external-library path (temp tab). */
+  external?: boolean;
 }
 
 /** Navigation-history stack depth cap (VSCode keeps ~100; 50 is plenty). */
@@ -400,7 +412,29 @@ interface UiState {
   /** Closes the temp file tab (no-op when absent). */
   closeTempFile: () => void;
   /** Opens or focuses a temp file tab (de-dup by absPath). workbench_enhance 5.2. */
-  openTempFileTab: (absPath: string, name: string, content: string) => void;
+  openTempFileTab: (
+    absPath: string,
+    name: string,
+    content: string,
+    opts?: { readOnly?: boolean; library?: boolean; language?: string },
+  ) => void;
+  /**
+   * Nested library navigation: renames/recontents a read-only library tab in
+   * place (same tab slot; title and content follow the jump target).
+   */
+  replaceTempFileTab: (
+    fromAbsPath: string,
+    toAbsPath: string,
+    name: string,
+    content: string,
+    opts?: { language?: string },
+  ) => void;
+  /** Pending line reveal for an external library tab (0-based line). */
+  pendingTempJump: { absPath: string; line: number } | null;
+  /** Requests a reveal in an external tab; the tab consumes it on mount/focus. */
+  requestTempJump: (absPath: string, line: number) => void;
+  /** Consumes the pending jump when it targets `absPath` (null otherwise). */
+  consumeTempJump: (absPath: string) => number | null;
   /** Closes a temp file tab by absPath (caller confirms dirty before calling). */
   closeTempFileTab: (absPath: string) => void;
   /** Focuses a temp file tab by absPath. */
@@ -659,19 +693,44 @@ export const useUiStore = create<UiState>((set, get) => ({
   openTempFile: (absPath, name) =>
     set({
       tempFileTab: { absPath, name },
-      tempFileTabs: [{ absPath, name, content: "", draft: "", dirty: false }],
+      tempFileTabs: [{ absPath, name, content: "", draft: "", dirty: false, readOnly: true }],
       activeTempFile: absPath,
       activeArea: "workbench",
     }),
   closeTempFile: () =>
-    set({ tempFileTab: null, tempFileTabs: [], activeTempFile: null }),
-  openTempFileTab: (absPath, name, content) =>
+    set({ tempFileTab: null, tempFileTabs: [], activeTempFile: null, pendingTempJump: null }),
+  openTempFileTab: (absPath, name, content, opts) =>
     set((s) => {
+      const readOnly = opts?.readOnly === true;
+      const library = opts?.library === true;
+      const language = opts?.language;
       const existing = s.tempFileTabs.find((t) => t.absPath === absPath);
       if (existing !== undefined) {
-        return { ...s, activeTempFile: absPath, tempFileTab: { absPath, name }, activeArea: "workbench" };
+        const patch = {
+          ...(readOnly && existing.readOnly !== true ? { readOnly: true } : {}),
+          ...(library && existing.library !== true ? { library: true } : {}),
+          ...(language !== undefined && existing.language !== language ? { language } : {}),
+        };
+        return {
+          ...s,
+          tempFileTabs: Object.keys(patch).length > 0
+            ? s.tempFileTabs.map((t) => (t.absPath === absPath ? { ...t, ...patch } : t))
+            : s.tempFileTabs,
+          activeTempFile: absPath,
+          tempFileTab: { absPath, name },
+          activeArea: "workbench",
+        };
       }
-      const entry: TempFileEntry = { absPath, name, content, draft: content, dirty: false };
+      const entry: TempFileEntry = {
+        absPath,
+        name,
+        content,
+        draft: content,
+        dirty: false,
+        ...(readOnly ? { readOnly: true } : {}),
+        ...(library ? { library: true } : {}),
+        ...(language !== undefined ? { language } : {}),
+      };
       return {
         tempFileTabs: [...s.tempFileTabs, entry],
         activeTempFile: absPath,
@@ -679,6 +738,38 @@ export const useUiStore = create<UiState>((set, get) => ({
         activeArea: "workbench",
       };
     }),
+  replaceTempFileTab: (fromAbsPath, toAbsPath, name, content, opts) =>
+    set((s) => {
+      const index = s.tempFileTabs.findIndex((t) => t.absPath === fromAbsPath);
+      if (index === -1) return s;
+      const previous = s.tempFileTabs[index];
+      if (previous === undefined) return s;
+      const entry: TempFileEntry = {
+        ...previous,
+        absPath: toAbsPath,
+        name,
+        content,
+        draft: content,
+        dirty: false,
+        ...(opts?.language !== undefined ? { language: opts.language } : {}),
+      };
+      const tempFileTabs = [...s.tempFileTabs];
+      tempFileTabs[index] = entry;
+      return {
+        tempFileTabs,
+        activeTempFile: toAbsPath,
+        tempFileTab: { absPath: toAbsPath, name },
+        activeArea: "workbench",
+      };
+    }),
+  pendingTempJump: null,
+  requestTempJump: (absPath, line) => set({ pendingTempJump: { absPath, line } }),
+  consumeTempJump: (absPath) => {
+    const pending = get().pendingTempJump;
+    if (pending === null || pending.absPath !== absPath) return null;
+    set({ pendingTempJump: null });
+    return pending.line;
+  },
   closeTempFileTab: (absPath) =>
     set((s) => {
       const remaining = s.tempFileTabs.filter((t) => t.absPath !== absPath);
@@ -686,7 +777,11 @@ export const useUiStore = create<UiState>((set, get) => ({
         s.activeTempFile === absPath ? (remaining[remaining.length - 1]?.absPath ?? null) : s.activeTempFile;
       const tempFileTab = activeTempFile !== null ? (remaining.find((t) => t.absPath === activeTempFile) ?? null) : null;
       const compat = tempFileTab !== null ? { absPath: tempFileTab.absPath, name: tempFileTab.name } : null;
-      return { tempFileTabs: remaining, activeTempFile, tempFileTab: compat };
+      const pendingTempJump =
+        s.pendingTempJump !== null && s.pendingTempJump.absPath === absPath
+          ? null
+          : s.pendingTempJump;
+      return { tempFileTabs: remaining, activeTempFile, tempFileTab: compat, pendingTempJump };
     }),
   focusTempFileTab: (absPath) =>
     set((s) => {
@@ -726,6 +821,10 @@ export const useUiStore = create<UiState>((set, get) => ({
           ...s.editorByWorkspace,
           [workspaceId]: { ...bucket, openFiles, activeFile: path },
         },
+        // A workspace file becomes the visible editor; keep external temp
+        // tabs in memory but drop their active slot (jump history can restore).
+        activeTempFile: null,
+        tempFileTab: null,
         activeArea: "workbench",
       };
     }),
@@ -741,6 +840,8 @@ export const useUiStore = create<UiState>((set, get) => ({
           ...s.editorByWorkspace,
           [workspaceId]: { ...bucket, openFiles, activeFile: path },
         },
+        activeTempFile: null,
+        tempFileTab: null,
         activeArea: "workbench",
       };
     }),
@@ -768,6 +869,10 @@ export const useUiStore = create<UiState>((set, get) => ({
           ...s.editorByWorkspace,
           [workspaceId]: { ...bucket, activeFile: path },
         },
+        // A workspace tab click makes the file editor visible; library temp
+        // tabs stay in memory and are reachable from the tab strip.
+        activeTempFile: null,
+        tempFileTab: null,
       };
     }),
   setSelectedPaths: (paths, workspaceId) =>
@@ -907,7 +1012,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     return bucket?.crossRefs[path] ?? null;
   },
   setActiveWorkspaceId: (id) => set({ activeWorkspaceId: id, tempFileTab: null, tempFileTabs: [], activeTempFile: null }),
-  switchWorkspace: (workspaceId) => set({ activeWorkspaceId: workspaceId, tempFileTab: null, tempFileTabs: [], activeTempFile: null }),
+  switchWorkspace: (workspaceId) => set({ activeWorkspaceId: workspaceId, tempFileTab: null, tempFileTabs: [], activeTempFile: null, pendingTempJump: null }),
   openDirectory: async (path) => {
     try {
       const entry = await measureAsync(
@@ -915,7 +1020,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         () => ipc.workspaceAddDirectory(path),
         { path },
       );
-      set({ activeWorkspaceId: entry.id, tempFileTab: null, tempFileTabs: [], activeTempFile: null });
+      set({ activeWorkspaceId: entry.id, tempFileTab: null, tempFileTabs: [], activeTempFile: null, pendingTempJump: null });
     } catch (e: unknown) {
       // ADR-0024 Part A-d: no open workspace → park the path so the Shell
       // shows a "create workspace" dialog with this directory pre-filled.

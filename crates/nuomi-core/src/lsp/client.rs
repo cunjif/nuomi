@@ -335,10 +335,17 @@ impl LspClient {
         initialization_options: &Value,
         workspace_folders: &[(String, String)],
     ) -> Result<Value, LspError> {
-        let folders_json: Vec<Value> = workspace_folders
-            .iter()
-            .map(|(uri, name)| json!({ "uri": uri, "name": name }))
-            .collect();
+        // Single-root callers pass an empty list: keep the pre-ADR-0033
+        // behaviour by declaring the root itself, so servers never see an
+        // empty workspaceFolders array.
+        let folders_json: Vec<Value> = if workspace_folders.is_empty() {
+            vec![json!({ "uri": root_uri, "name": "workspace" })]
+        } else {
+            workspace_folders
+                .iter()
+                .map(|(uri, name)| json!({ "uri": uri, "name": name }))
+                .collect()
+        };
         let params = json!({
             "processId": std::process::id(),
             "rootUri": root_uri,
@@ -365,10 +372,6 @@ impl LspClient {
                     "workDoneProgress": true,
                 },
             },
-            "workspaceFolders": [{
-                "uri": root_uri,
-                "name": "workspace",
-            }],
         });
 
         let result = self.request("initialize", params).await?;
@@ -910,16 +913,58 @@ fn spawn_candidates(command: &str) -> Vec<String> {
     }
     #[cfg(windows)]
     {
+        // Prefer real executables and cmd shims over the extensionless
+        // Unix-shell copies shipped alongside them (npm ships both). A bare
+        // name can be a POSIX script that CreateProcess rejects with
+        // ERROR_BAD_EXE_FORMAT (os error 193).
         vec![
-            command.to_string(),
-            format!("{command}.cmd"),
             format!("{command}.exe"),
+            format!("{command}.cmd"),
+            format!("{command}.bat"),
+            format!("{command}.com"),
+            command.to_string(),
         ]
     }
     #[cfg(not(windows))]
     {
         vec![command.to_string()]
     }
+}
+
+/// PATH used for command probes: GUI-launched macOS apps need the same
+/// /etc/paths augmentation the spawn path applies.
+fn effective_path() -> Option<std::ffi::OsString> {
+    #[cfg(target_os = "macos")]
+    {
+        augment_macos_path(std::env::var_os("PATH"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::var_os("PATH")
+    }
+}
+
+/// True when `command` resolves to an existing file. Absolute / relative paths
+/// are checked directly; bare names scan PATH with the same Windows extension
+/// variants the spawn path tries. No process is started — this is the cheap
+/// "is the server installed?" probe behind the settings panel.
+pub(crate) fn command_available(command: &str) -> bool {
+    let command = command.trim().trim_matches('"');
+    if command.is_empty() {
+        return false;
+    }
+    let path = std::path::Path::new(command);
+    if path.is_absolute() || command.contains('/') || command.contains('\\') {
+        return path.is_file();
+    }
+    let Some(paths) = effective_path() else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        spawn_candidates(command)
+            .iter()
+            .any(|candidate| dir.join(candidate).is_file())
+    })
 }
 
 /// Platform-specific spawn adjustments:
@@ -1193,16 +1238,33 @@ mod tests {
     }
 
     #[test]
+    fn command_available_probes_paths_without_spawning() {
+        let exe = std::env::current_exe().expect("current test executable");
+        assert!(command_available(&exe.to_string_lossy()));
+        assert!(!command_available("/definitely/not/here/nuomi-missing-ls"));
+        assert!(!command_available("nuomi-definitely-missing-ls"));
+        assert!(!command_available(""));
+        assert!(!command_available("   "));
+    }
+
+    #[test]
     fn spawn_candidates_variants() {
-        assert_eq!(spawn_candidates("rust-analyzer"), {
-            let mut v = vec!["rust-analyzer".to_string()];
-            #[cfg(windows)]
-            {
-                v.push("rust-analyzer.cmd".to_string());
-                v.push("rust-analyzer.exe".to_string());
-            }
-            v
-        });
+        #[cfg(windows)]
+        assert_eq!(
+            spawn_candidates("rust-analyzer"),
+            vec![
+                "rust-analyzer.exe".to_string(),
+                "rust-analyzer.cmd".to_string(),
+                "rust-analyzer.bat".to_string(),
+                "rust-analyzer.com".to_string(),
+                "rust-analyzer".to_string(),
+            ]
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            spawn_candidates("rust-analyzer"),
+            vec!["rust-analyzer".to_string()]
+        );
         assert_eq!(
             spawn_candidates("python.exe"),
             vec!["python.exe".to_string()]
@@ -1329,6 +1391,41 @@ mod tests {
         let notif = server.recv().await;
         assert_eq!(notif["method"], "initialized");
         assert!(client.is_initialized());
+    }
+
+    #[tokio::test]
+    async fn duplex_initialize_keeps_multi_root_workspace_folders() {
+        let (client, mut server) = make_pair(4096).await;
+        let client = Arc::new(client);
+        let c2 = Arc::clone(&client);
+        let folders = vec![
+            ("file:///proj/a".to_string(), "a".to_string()),
+            ("file:///proj/b".to_string(), "b".to_string()),
+        ];
+        let init_fut = tokio::spawn(async move {
+            c2.initialize("file:///proj/a", &serde_json::json!({}), &folders)
+                .await
+        });
+
+        let req = server.recv().await;
+        assert_eq!(req["method"], "initialize");
+        // Regression: a second hardcoded `workspaceFolders` key used to
+        // overwrite the multi-root list with a single root.
+        let wf = req["params"]["workspaceFolders"].as_array().unwrap();
+        assert_eq!(wf.len(), 2);
+        assert_eq!(wf[0]["uri"], "file:///proj/a");
+        assert_eq!(wf[1]["name"], "b");
+
+        let req_id = req["id"].as_u64().unwrap();
+        server
+            .send(
+                &json!({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {}}})
+                    .to_string(),
+            )
+            .await;
+        init_fut.await.unwrap().unwrap();
+        let notif = server.recv().await;
+        assert_eq!(notif["method"], "initialized");
     }
 
     #[tokio::test]

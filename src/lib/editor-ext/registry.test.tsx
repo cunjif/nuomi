@@ -224,6 +224,32 @@ describe("editor extension registry — editor-ready binding", () => {
     attachMonacoProviders(monaco, editorA); // same instance again: no rebind
     expect(bound).toEqual([editorA, editorB]);
   });
+
+  it("re-binds live editors after a disable/enable toggle", () => {
+    const bound: Monaco.editor.IStandaloneCodeEditor[] = [];
+    registerEditorExtension({
+      id: "builtin.ready-toggle",
+      titleI18nKey: "editor.ext.ready-toggle",
+      contribute: (ctx) =>
+        ctx.registerEditorReady((_monaco, editor) => {
+          bound.push(editor);
+        }),
+    });
+    ensureEditorExtensionsActivated();
+
+    const editor = {} as Monaco.editor.IStandaloneCodeEditor;
+    const monaco = {} as typeof Monaco;
+    attachMonacoProviders(monaco, editor);
+    attachMonacoProviders(monaco, editor);
+    expect(bound).toHaveLength(1);
+
+    // Disabling clears the per-editor binding; enabling must re-bind the live
+    // editor immediately (the status-bar toggle promises no tab switch).
+    setEditorExtensionEnabled("builtin.ready-toggle", false);
+    setEditorExtensionEnabled("builtin.ready-toggle", true);
+    attachMonacoProviders(monaco, editor);
+    expect(bound).toEqual([editor, editor]);
+  });
 });
 
 describe("editor extension registry — completion & signatureHelp providers", () => {

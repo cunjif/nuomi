@@ -2358,6 +2358,17 @@ pub async fn lsp_definition(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn lsp_class_file_contents(
+    state: tauri::State<'_, AppState>,
+    language: String,
+    root_uri: String,
+    uri: String,
+) -> Result<String, IpcError> {
+    lsp_commands::impl_lsp_class_file_contents(&state, language, root_uri, uri).await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn lsp_references(
     state: tauri::State<'_, AppState>,
     language: String,

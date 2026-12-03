@@ -10,6 +10,9 @@ import {
   activateBuiltinEditorExtensions,
   attachMonacoProviders,
   findPreviewForPath,
+  ensureEditorExtensionsActivated,
+  isEditorExtensionEnabled,
+  setEditorExtensionEnabled,
   findWysiwygEditorForPath,
   getOutlineProviders,
   useEditorExtVersion,
@@ -17,7 +20,7 @@ import {
 import type { DocumentSymbol, EditorWysiwygApi } from "../../lib/editor-ext";
 import { WysiwygMarkdownEditor } from "../../lib/editor-ext/builtin/wysiwyg-markdown";
 import { extractSymbols, lspDocSymbolsToOutline } from "../../lib/editor-ext/builtin/outline-symbols";
-import { LSP_LANGUAGES, lspBlocked, nextReqId, seqOfDoc, notifyDocSaved } from "../../lib/editor-ext/builtin/lsp-bridge";
+import { clearLspMarkers, isLspLanguage, lspBlocked, nextReqId, seqOfDoc, notifyDocSaved } from "../../lib/editor-ext/builtin/lsp-bridge";
 import { LSP_STATUS_DOT_BG, useLspStatusBadge } from "../../lib/lsp-status-badge";
 import { absoluteDocUri, lspFileUri } from "../../lib/editor-ext/builtin/lsp-uri";
 import { ipc } from "../../lib/ipc/client";
@@ -25,7 +28,13 @@ import { monoFontStack } from "../../lib/theme/monoFont";
 import { useTheme } from "../../lib/store/useTheme";
 import { toast } from "../../lib/store/toastStore";
 import { useUiStore } from "../../lib/store/uiStore";
-import { consumePendingJump, registerActiveEditor, updateFileIndex } from "../../lib/editor-ext/indexer/workspace-index";
+import {
+  bindJumpHistoryNavigation,
+  consumePendingJump,
+  registerActiveEditor,
+  unregisterActiveEditor,
+  updateFileIndex,
+} from "../../lib/editor-ext/indexer/workspace-index";
 import { defineNuomiThemes, monacoThemeFor } from "./monacoThemes";
 import { languageForPath } from "./editorLanguage";
 
@@ -129,7 +138,7 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
         lspFileUri(virtualRoot),
         lspFileUri(`${virtualRoot}/${effectivePath.replaceAll("\\", "/")}`),
       ),
-    enabled: fileQuery.isError && productId === null && LSP_LANGUAGES.includes(virtualLanguage),
+    enabled: fileQuery.isError && productId === null && isLspLanguage(virtualLanguage),
     staleTime: Infinity,
   });
   const vdata = virtualQuery.data;
@@ -139,6 +148,7 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
   const [draft, setDraft] = useState<string | null>(null);
   const value = draft ?? fileQuery.data ?? virtualContent ?? "";
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
+  const monacoRef = useRef<typeof Monaco | null>(null);
   // WYSIWYG imperative surface (outline reveal) for markdown files. State
   // (not a ref) so pending-jump/active-editor effects re-run once the
   // surface is really mounted (the file query resolves asynchronously).
@@ -154,6 +164,7 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
   // branches (mutually exclusive, so a single ref is enough). Used by
   // useClickOutside to dismiss the outline panel on outside mousedown.
   const outlineControlsRef = useRef<HTMLDivElement>(null);
+
   useClickOutside([outlineControlsRef], {
     enabled: outlineOpen,
     onOutside: () => setOutlineOpen(false),
@@ -184,10 +195,38 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
   const language = languageForPath(path);
   // LSP status element for the bottom status row (per-tab: this file's
   // language server status + $/progress percentage).
-  const lspBadge = useLspStatusBadge(language);
   // Plugin symbol providers fill their cache asynchronously (ADR 0010); the
   // version bump on cache fill re-runs this memo so the outline populates.
   const extVersion = useEditorExtVersion();
+  // The LSP bridge is a toggleable editor extension, not an always-on
+  // service. Surface its disabled state instead of a misleading "not_started"
+  // dot, and re-bind the live editor when it is re-enabled.
+  const lspBridgeEnabled = isEditorExtensionEnabled("builtin.lsp-bridge");
+  const lspBadge = useLspStatusBadge(lspBridgeEnabled ? language : null);
+  const enableLspBridge = (): void => {
+    setEditorExtensionEnabled("builtin.lsp-bridge", true);
+    ensureEditorExtensionsActivated();
+  };
+
+  // Re-attach extension contributions when a toggle flips. Attach is
+  // idempotent per editor (ready callbacks track their bound editors), so a
+  // re-enabled LSP bridge binds didOpen/providers without a tab remount.
+  useEffect(() => {
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    if (editor !== null && monaco !== null) attachMonacoProviders(monaco, editor);
+  }, [extVersion]);
+
+  // Disabling the bridge retires its diagnostics too: a stale red squiggle
+  // from a server that no longer runs would be unresolvable for the user.
+  useEffect(() => {
+    if (lspBridgeEnabled) return;
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    const model = editor?.getModel() ?? null;
+    if (monaco !== null && model !== null) clearLspMarkers(monaco, model);
+  }, [lspBridgeEnabled, extVersion]);
+
   const regexSymbols = useMemo<DocumentSymbol[]>(() => {
     if (fileQuery.isLoading || (fileQuery.isError && !isVirtualDocument)) return [];
     const providers = getOutlineProviders().filter(
@@ -209,7 +248,7 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
     const t = setTimeout(() => setDebouncedOutlineValue(value), 300);
     return () => clearTimeout(t);
   }, [value]);
-  const useLspOutline = LSP_LANGUAGES.includes(language) && !lspBlocked(language);
+  const useLspOutline = isLspLanguage(language) && !lspBlocked(language);
   const lspOutlineQuery = useQuery({
     queryKey: ["lsp-outline", language, path, debouncedOutlineValue],
     queryFn: async (): Promise<DocumentSymbol[] | null> => {
@@ -377,12 +416,17 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
         beforeMount={defineNuomiThemes}
         onMount={(editor, monaco) => {
           editorRef.current = editor;
+          monacoRef.current = monaco;
           const model = editor.getModel();
           if (model !== null && model.getLanguageId() !== language) {
             console.warn(`[MonacoTab] Language mismatch: model="${model.getLanguageId()}" expected="${language}" for path="${path}" — forcing correct language`);
             monaco.editor.setModelLanguage(model, language);
           }
           attachMonacoProviders(monaco, editor);
+          // ADR-0031: Alt+←/→ and the mouse back/forward side buttons over
+          // the cross-tab jump history. Always bound — not owned by an
+          // optional extension.
+          bindJumpHistoryNavigation(monaco, editor);
           // Landing flash: briefly highlight the target line of a workspace
           // index jump so the eye catches it (VSCode-like).
           const flash = (line1based: number): void => {
@@ -426,7 +470,8 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
           editor.onDidDispose(() => {
             if (editorRef.current === editor) {
               editorRef.current = null;
-              registerActiveEditor(null, () => {});
+              monacoRef.current = null;
+              unregisterActiveEditor(path);
             }
             if (flashTimerRef.current !== null) {
               clearTimeout(flashTimerRef.current);
@@ -578,18 +623,31 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
             <span>
               {t("editor.languageLabel")}: <span className="font-mono">{language}</span>
             </span>
-            {LSP_LANGUAGES.includes(language) && (
-              <span
-                className="flex items-center gap-1"
-                title={`LSP: ${lspBadge.raw}`}
-                data-testid="status-lsp"
-              >
-                <span className={`inline-block h-1.5 w-1.5 rounded-full ${LSP_STATUS_DOT_BG[lspBadge.kind]}`} />
-                {lspBadge.kind === "initializing" ? "LSP…" : lspBadge.kind === "failed" ? "LSP!" : "LSP"}
-                {lspBadge.progressPct !== null && (
-                  <span className="font-mono">…{lspBadge.progressPct}%</span>
-                )}
-              </span>
+            {isLspLanguage(language) && (
+              lspBridgeEnabled ? (
+                <span
+                  className="flex items-center gap-1"
+                  title={`LSP: ${lspBadge.raw}`}
+                  data-testid="status-lsp"
+                >
+                  <span className={`inline-block h-1.5 w-1.5 rounded-full ${LSP_STATUS_DOT_BG[lspBadge.kind]}`} />
+                  {lspBadge.kind === "initializing" ? "LSP…" : lspBadge.kind === "failed" ? "LSP!" : "LSP"}
+                  {lspBadge.progressPct !== null && (
+                    <span className="font-mono">…{lspBadge.progressPct}%</span>
+                  )}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={enableLspBridge}
+                  className="flex items-center gap-1 rounded px-1 text-ink-muted hover:bg-surface-overlay hover:text-ink focus-visible:ring-1 focus-visible:ring-ink-accent"
+                  title={t("editor.lspExtensionOff")}
+                  data-testid="status-lsp-off"
+                >
+                  <span className="inline-block h-1.5 w-1.5 rounded-full bg-ink-muted/20" />
+                  {t("editor.lspOff")} · {t("editor.lspEnable")}
+                </button>
+              )
             )}
           </span>
         </div>

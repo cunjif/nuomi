@@ -54,24 +54,29 @@ pub enum AdapterError {
 /// PATH search, so `Command::new("codebuddy").spawn()` fails with "program
 /// not found" / "not a valid Win32 application".
 ///
-/// Returns `[program]` plus, on Windows when `program` is a bare name (no
-/// extension, no path separator), the PATHEXT variants `.cmd`, `.bat`, `.exe`,
-/// `.com` — letting the caller retry spawn on failure without duplicating the
-/// PATH search itself. Non-Windows returns `[program]`. Names that already
-/// carry an extension or a path separator are returned as-is on every platform.
+/// Returns, on Windows when `program` is a bare name (no extension, no path
+/// separator), the PATHEXT variants `.exe`, `.cmd`, `.bat`, `.com` **before**
+/// the bare name, then the bare name last. A bare name is often a POSIX shell
+/// script shipped next to its Windows launcher (npm ships both); preferring it
+/// makes CreateProcess fail with ERROR_BAD_EXE_FORMAT (os error 193). The
+/// caller still retries the whole list on failure. Non-Windows returns
+/// `[program]`. Names that already carry an extension or a path separator are
+/// returned as-is on every platform.
 pub fn spawn_candidates(program: &str) -> Vec<String> {
-    let mut out = vec![program.to_string()];
     if cfg!(windows) {
         let bare = std::path::Path::new(program).extension().is_none()
             && !program.contains('/')
             && !program.contains('\\');
         if bare {
-            for ext in [".cmd", ".bat", ".exe", ".com"] {
-                out.push(format!("{program}{ext}"));
-            }
+            let mut out: Vec<String> = [".exe", ".cmd", ".bat", ".com"]
+                .into_iter()
+                .map(|ext| format!("{program}{ext}"))
+                .collect();
+            out.push(program.to_string());
+            return out;
         }
     }
-    out
+    vec![program.to_string()]
 }
 
 #[cfg(test)]
@@ -79,8 +84,11 @@ mod tests {
     use super::spawn_candidates;
 
     #[test]
-    fn bare_name_returns_self_first() {
+    fn bare_name_prefers_executable_variants_on_windows() {
         let c = spawn_candidates("codebuddy");
+        #[cfg(windows)]
+        assert_eq!(c.first().map(String::as_str), Some("codebuddy.exe"));
+        #[cfg(not(windows))]
         assert_eq!(c.first().map(String::as_str), Some("codebuddy"));
     }
 
@@ -105,11 +113,11 @@ mod tests {
         assert_eq!(
             c,
             vec![
-                "codebuddy".to_string(),
+                "codebuddy.exe".to_string(),
                 "codebuddy.cmd".to_string(),
                 "codebuddy.bat".to_string(),
-                "codebuddy.exe".to_string(),
                 "codebuddy.com".to_string(),
+                "codebuddy".to_string(),
             ]
         );
     }

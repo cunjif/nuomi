@@ -8,7 +8,7 @@
 import { useEffect, useState } from "react";
 import { ipc } from "./ipc/client";
 import { updateLspStatusCache } from "./lsp-status-cache";
-import { LSP_LANGUAGES } from "./lsp-languages";
+import { useLspLanguages } from "./lsp-languages";
 
 export type LspStatusKind = "not_started" | "initializing" | "ready" | "failed" | "disabled";
 
@@ -48,7 +48,9 @@ export interface LspStatusBadge {
  * the language is LSP-wired; the `$`/progress filter keys on the event's
  * language field so a tab shows its own server's indexing progress. */
 export function useLspStatusBadge(language: string | null): LspStatusBadge {
-  const wired = language !== null && LSP_LANGUAGES.includes(language);
+  // Re-render when the SDK registry snapshot changes the LSP language set.
+  const lspLanguages = useLspLanguages();
+  const wired = language !== null && lspLanguages.includes(language);
   const [raw, setRaw] = useState<string>("not_started");
   const [progressPct, setProgressPct] = useState<number | null>(null);
 

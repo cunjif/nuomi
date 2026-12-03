@@ -41,13 +41,30 @@ import {
   updateLspStatusCache,
 } from "../../../lib/lsp-status-cache";
 import type { JsonValue } from "../../ipc/bindings.gen";
-import { requestOpenSymbol, updateFileIndex } from "../indexer/workspace-index";
+import {
+  getWorkspaceIndex,
+  requestOpenExternalFile,
+  requestOpenSymbol,
+  requestOpenVirtualFile,
+  updateFileIndex,
+} from "../indexer/workspace-index";
 import { useToastStore } from "../../../lib/store/toastStore";
 import { useUiStore } from "../../../lib/store/uiStore";
 import { toast } from "../../../lib/store/toastStore";
 import { i18n } from "../../../i18n";import { useClickOutside } from "../../../components/ui/useClickOutside";
 import { extractSymbols } from "./outline-symbols";
-import { absoluteDocUri, lspFileUri } from "./lsp-uri";
+import {
+  absoluteDocUri,
+  isExternalModelPath,
+  lspFileUri,
+  modelUriFsPath,
+  modelUriRelativePath,
+} from "./lsp-uri";
+import {
+  originalVirtualUri,
+  preloadExternalModels,
+  preloadVirtualModels,
+} from "./external-models";
 
 export const EXT_ID = "builtin.lsp-bridge";
 
@@ -55,8 +72,8 @@ export const EXT_ID = "builtin.lsp-bridge";
  * panel and the MonacoTab outline LSP preference, ADR-0032 R3). Definition
  * lives at lib level so shell chrome can branch on it without importing this
  * module (and its monaco dependency). */
-export { LSP_LANGUAGES } from "../../../lib/lsp-languages";
-import { LSP_LANGUAGES } from "../../../lib/lsp-languages";
+export { LSP_LANGUAGES, isLspLanguage } from "../../../lib/lsp-languages";
+import { LSP_LANGUAGES, isLspLanguage } from "../../../lib/lsp-languages";
 
 // Timeout tiers (ADR-0031): completion stays tight (typing latency), hover /
 // signature / formatting get a mid budget, cross-file navigation gets the
@@ -81,17 +98,148 @@ interface LspLocation {
   range: LspRange;
 }
 
+interface WorkspaceRootInfo {
+  workspaceId: string;
+  directoryId: string;
+  absPath: string;
+  isActive: boolean;
+}
+
+interface WorkspaceRootsSnapshot {
+  active: string;
+  roots: WorkspaceRootInfo[];
+}
+
+export interface DocLocation {
+  root: string;
+  rootUri: string;
+  docUri: string;
+}
+
+/** Work directories change only on focus/add; a short TTL avoids an IPC per request. */
+const ROOTS_TTL_MS = 3000;
+let rootsCache: { at: number; promise: Promise<WorkspaceRootsSnapshot> } | null = null;
+
 /**
- * Per-request LSP context: the absolute workspace root URI plus the absolute
- * document URI. Model URIs are workspace-relative (`file:///src/foo.ts`), so
- * they must be rebased onto the root before reaching the server.
+ * All mounted work directories of the open workspace (ADR-0021 multi-root).
+ * LSP document URIs must be resolved against the file's real root — a file
+ * opened from Jimi while nuomi is focused otherwise gets a URI under nuomi,
+ * which servers treat as a different/phantom document.
  */
-async function resolveDocContext(
+async function getWorkspaceRoots(): Promise<WorkspaceRootsSnapshot> {
+  if (rootsCache !== null && Date.now() - rootsCache.at < ROOTS_TTL_MS) {
+    return rootsCache.promise;
+  }
+  const promise = (async (): Promise<WorkspaceRootsSnapshot> => {
+    try {
+      const view = await ipc.workspaceGetOpen();
+      const dirs: WorkspaceRootInfo[] = (view?.directories ?? [])
+        .filter((d) => d.mounted && d.available && d.absPath !== "")
+        .map((d) => ({
+          workspaceId: view?.id ?? "",
+          directoryId: d.id,
+          absPath: d.absPath,
+          isActive: d.isActive,
+        }));
+      const activeDir = dirs.find((d) => d.isActive);
+      const active = activeDir?.absPath ?? (await getWorkspaceRoot());
+      const ordered = active === ""
+        ? dirs
+        : [
+            ...dirs.filter((d) => d.absPath === active),
+            ...dirs.filter((d) => d.absPath !== active),
+          ];
+      return { active, roots: ordered };
+    } catch {
+      const active = await getWorkspaceRoot();
+      return {
+        active,
+        roots: active === ""
+          ? []
+          : [{ workspaceId: "", directoryId: "", absPath: active, isActive: true }],
+      };
+    }
+  })();
+  rootsCache = { at: Date.now(), promise };
+  return promise;
+}
+
+const DOC_LOCATION_TTL_MS = 5000;
+const docLocationCache = new Map<string, { at: number; value: DocLocation }>();
+
+function cacheDocLocation(modelUri: string, value: DocLocation): DocLocation {
+  docLocationCache.set(modelUri, { at: Date.now(), value });
+  if (docLocationCache.size > 200) {
+    const oldest = [...docLocationCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    if (oldest !== undefined) docLocationCache.delete(oldest[0]);
+  }
+  return value;
+}
+
+/**
+ * Resolves a Monaco model URI to its real root + absolute doc URI. Tries the
+ * active root first, then every other mounted work directory; the file's
+ * existence decides (probeSourcePath). External library docs pass through.
+ */
+export async function resolveDocUri(modelUri: string): Promise<DocLocation | null> {
+  const { active, roots } = await getWorkspaceRoots();
+  if (active === "") return null;
+  const fsPath = modelUriFsPath(modelUri);
+  if (fsPath !== null && isExternalModelPath(fsPath)) {
+    return { root: active, rootUri: lspFileUri(active), docUri: modelUri };
+  }
+  const relative = modelUriRelativePath(modelUri);
+  if (relative === null || relative === "") {
+    return { root: active, rootUri: lspFileUri(active), docUri: modelUri };
+  }
+  if (/^[A-Za-z]:[\\/]/.test(relative)) {
+    return { root: active, rootUri: lspFileUri(active), docUri: modelUri };
+  }
+  const cached = docLocationCache.get(modelUri);
+  if (cached !== undefined && Date.now() - cached.at < DOC_LOCATION_TTL_MS) return cached.value;
+
+  const candidates = [active, ...roots.map((r) => r.absPath).filter((p) => p !== active)];
+  for (const root of candidates) {
+    const abs = root.replace(/[\\/]+$/, "") + "/" + relative;
+    try {
+      const probe = await ipc.probeSourcePath(abs);
+      if (probe.kind === "workspace_file" && probe.available) {
+        return cacheDocLocation(modelUri, {
+          root,
+          rootUri: lspFileUri(root),
+          docUri: lspFileUri(abs),
+        });
+      }
+    } catch {
+      // Probe failure: try the next work directory.
+    }
+  }
+  return cacheDocLocation(modelUri, {
+    root: active,
+    rootUri: lspFileUri(active),
+    docUri: absoluteDocUri(active, modelUri),
+  });
+}
+
+/** All mounted work-directory roots, active first (multi-root consumers). */
+export async function getWorkspaceRootPaths(): Promise<string[]> {
+  const { active, roots } = await getWorkspaceRoots();
+  return [active, ...roots.map((r) => r.absPath).filter((p) => p !== active)].filter(
+    (p) => p !== "",
+  );
+}
+
+/** Test-only: drop the workspace-root / doc-location caches. */
+export function resetLspDocResolutionForTest(): void {
+  rootsCache = null;
+  docLocationCache.clear();
+}
+
+/** Per-request LSP context: the file's real root + absolute document URI. */
+export async function resolveDocContext(
   model: Monaco.editor.ITextModel,
-): Promise<{ root: string; rootUri: string; docUri: string } | null> {
-  const root = await getWorkspaceRoot();
-  if (root === "") return null;
-  return { root, rootUri: lspFileUri(root), docUri: absoluteDocUri(root, model.uri.toString()) };
+): Promise<DocLocation | null> {
+  return resolveDocUri(model.uri.toString());
 }
 
 export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -110,6 +258,24 @@ function lspRangeToMonaco(monaco: typeof Monaco, range: LspRange): Monaco.IRange
   );
 }
 
+/**
+ * Canonical Monaco URI for a nav target: file URIs are rebuilt through the
+ * shared encoder so the opener, the peek model cache and the read-only tab
+ * all key the same model (servers vary in drive-case / escaping).
+ */
+function monacoUriFor(monaco: typeof Monaco, uri: string): Monaco.Uri {
+  if (!/^file:/i.test(uri)) return monaco.Uri.parse(uri);
+  try {
+    const fsPath = monaco.Uri.parse(uri).fsPath;
+    if (/^[A-Za-z]:[\\/]/.test(fsPath) || fsPath.startsWith("/")) {
+      return monaco.Uri.parse(lspFileUri(fsPath));
+    }
+  } catch {
+    // Malformed model URI — fall through to the wire form.
+  }
+  return monaco.Uri.parse(uri);
+}
+
 /** NavResult items → Monaco locations (LocationLink shape keeps
  * originSelectionRange so the Ctrl/Cmd hover underline still works). */
 function navLocationsToMonaco(
@@ -117,12 +283,48 @@ function navLocationsToMonaco(
   items: Array<{ uri: string; range: LspRange; originSelectionRange?: LspRange | null }>,
 ): Monaco.languages.LocationLink[] {
   return items.map((loc) => ({
-    uri: monaco.Uri.parse(loc.uri),
+    uri: monacoUriFor(monaco, loc.uri),
     range: lspRangeToMonaco(monaco, loc.range),
     ...(loc.originSelectionRange !== undefined && loc.originSelectionRange !== null
       ? { originSelectionRange: lspRangeToMonaco(monaco, loc.originSelectionRange) }
       : {}),
   }));
+}
+
+/** Preload peek models for targets outside the workspace (best-effort). */
+async function preloadExternalNavModels(
+  monaco: typeof Monaco,
+  items: ReadonlyArray<{ uri: string }>,
+  language: string,
+  rootUri: string,
+): Promise<void> {
+  const { active, roots } = await getWorkspaceRoots();
+  if (active === "") return;
+  const external: string[] = [];
+  const virtual: string[] = [];
+  for (const item of items.slice(0, 5)) {
+    // jdtls answers with jdt:// virtual documents for JDK / jar classes; the
+    // content only exists through the server, not on disk.
+    if (/^jdt:/i.test(item.uri)) {
+      virtual.push(item.uri);
+      continue;
+    }
+    if (!/^file:/i.test(item.uri)) continue;
+    try {
+      const fsPath = monaco.Uri.parse(item.uri).fsPath;
+      // A target under ANY mounted work directory is a workspace file, not an
+      // external library — only truly out-of-workspace paths get the read-only
+      // external model preload.
+      const inWorkspace = roots.some(
+        (root) => lspUriToRelativePath(fsPath, root.absPath) !== null,
+      );
+      if (!inWorkspace) external.push(item.uri);
+    } catch {
+      // Skip malformed URIs.
+    }
+  }
+  if (external.length > 0) await preloadExternalModels(monaco, external);
+  if (virtual.length > 0) await preloadVirtualModels(monaco, virtual, language, rootUri);
 }
 
 function safeRange(raw: unknown): LspRange | null {
@@ -343,6 +545,7 @@ export function makeDefinitionProvider(monaco: typeof Monaco, language: string):
         return undefined;
       }
       if (result.items.length > 0) {
+        await preloadExternalNavModels(monaco, result.items, language, ctx.rootUri);
         return navLocationsToMonaco(monaco, result.items);
       }
       // Ctrl+Click smart fallback: when definition returns empty (e.g. on an
@@ -365,6 +568,7 @@ export function makeDefinitionProvider(monaco: typeof Monaco, language: string):
         return undefined;
       }
       if (implResult.items.length === 0) return undefined;
+      await preloadExternalNavModels(monaco, implResult.items, language, ctx.rootUri);
       return navLocationsToMonaco(monaco, implResult.items);
     },
   };
@@ -580,28 +784,107 @@ export function lspUriToRelativePath(fsPath: string, root: string): string | nul
  * in another (not-yet-open) file silently does nothing. Returns false for
  * anything outside the current workspace root so other openers still run.
  */
-async function openLspLocation(resource: { scheme: string; fsPath: string }, selection: unknown): Promise<boolean> {
-  if (resource.scheme !== "file") return false;
-  const root = await getWorkspaceRoot();
-  const relative = lspUriToRelativePath(resource.fsPath, root);
-  if (relative === null) return false;
+/**
+ * Opens an absolute path as a workspace file, locating the real work directory
+ * first (ADR-0021 multi-root). Returns false when the path is outside every
+ * mounted directory (caller decides whether to open it externally).
+ */
+export async function openWorkspaceLocation(fsPath: string, line0: number): Promise<boolean> {
+  const { active, roots } = await getWorkspaceRoots();
+  const candidates = roots.length > 0
+    ? roots
+    : active === ""
+      ? []
+      : [{ workspaceId: "", directoryId: "", absPath: active, isActive: true }];
+  for (const root of candidates) {
+    const relative = lspUriToRelativePath(fsPath, root.absPath);
+    if (relative === null) continue;
+    if (!root.isActive && root.workspaceId !== "" && root.directoryId !== "") {
+      await ipc.workspaceFocusDirectory(root.workspaceId, root.directoryId).catch(() => {});
+    }
+    requestOpenSymbol(relative, line0);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Tab title for a server-defined virtual document:
+ * - source attachment: `…/List.java?=…` → List.java
+ * - class file: `…%3Cjava.util%28List.class` → List.java (decompiled/source
+ *   view, so the .java extension is both accurate and what drives the
+ *   Monaco language/tokenizer choice)
+ */
+function virtualDocName(uri: string): string {
+  const pathPart = uri.split("?")[0] ?? uri;
+  const last = pathPart.split("/").pop() ?? "source";
+  let decoded = last;
+  try {
+    decoded = decodeURIComponent(last);
+  } catch {
+    // Keep the raw segment — a malformed escape is still better than nothing.
+  }
+  const classMatch = /([^<>(/]+)\.class$/.exec(decoded);
+  if (classMatch !== null) return `${classMatch[1]}.java`;
+  return decoded;
+}
+
+async function openLspLocation(
+  source: Monaco.editor.ICodeEditor | null,
+  resource: { scheme: string; fsPath: string; toString(): string },
+  selection: unknown,
+): Promise<boolean> {
   const sel = selection as { startLineNumber?: number; lineNumber?: number } | undefined;
   const line = (typeof sel?.startLineNumber === "number" ? sel.startLineNumber : undefined)
     ?? (typeof sel?.lineNumber === "number" ? sel.lineNumber : undefined)
     ?? 1;
-  requestOpenSymbol(relative, line - 1);
+  if (resource.scheme !== "file") {
+    // Server-defined virtual document (jdtls class-file contents). Fetch the
+    // source text over the LSP bridge, then open it in the read-only tab.
+    const sourceModel = source?.getModel() ?? null;
+    const language = sourceModel?.getLanguageId() ?? "";
+    if (sourceModel === null || !isLspLanguage(language)) return false;
+    const ctx = await resolveDocContext(sourceModel);
+    if (ctx === null) return false;
+    // Monaco normalizes the URI (e.g. encodes the query's `=`); the server
+    // must receive the exact form it produced.
+    const uri = originalVirtualUri(resource.toString());
+    try {
+      const content = await ipc.lspClassFileContents(language, ctx.rootUri, uri);
+      await requestOpenVirtualFile(uri, virtualDocName(uri), content, line - 1, language);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (await openWorkspaceLocation(resource.fsPath, line - 1)) return true;
+  // Outside every workspace: SDK standard library / third-party dependency
+  // source. Open it in a read-only library tab (nested jumps reuse the tab)
+  // and keep the jump history. The source language also drives highlighting
+  // for extension-less library files.
+  const sourceLanguage = source?.getModel()?.getLanguageId() ?? "";
+  await requestOpenExternalFile(
+    resource.fsPath,
+    line - 1,
+    sourceLanguage === "" ? undefined : sourceLanguage,
+  );
   return true;
 }
 
 let openerRegistered = false;
+
+/** Test-only: forget the one-shot opener registration. */
+export function resetLspEditorOpenerForTest(): void {
+  openerRegistered = false;
+}
 
 /** Registers the global editor opener once per Monaco kernel (idempotent). */
 export function ensureLspEditorOpener(monaco: typeof Monaco): void {
   if (openerRegistered) return;
   openerRegistered = true;
   monaco.editor.registerEditorOpener({
-    openCodeEditor: (_source, resource, selectionOrPosition) =>
-      openLspLocation(resource, selectionOrPosition),
+    openCodeEditor: (source, resource, selectionOrPosition) =>
+      openLspLocation(source, resource, selectionOrPosition),
   });
 }
 
@@ -760,10 +1043,18 @@ function cancelRequest(id: number): void {
 
 /**
  * VS-3 (对标 VSCode 的"打开文件时提示安装语言服务器"): when a file of an
- * LSP-backed language is opened while its server is not running and not
- * user-disabled, offer a one-click install reusing the registry installer
- * (R4-c). One offer per language per app session; installing refreshes the
- * detect state so the lazy-start picks the server up on the next open.
+ * LSP-backed language is opened and its server cannot be spawned, offer a
+ * one-click install reusing the registry installer (R4-c). One offer per
+ * language per app session; installing refreshes the detect state so the
+ * lazy-start picks the server up on the next open.
+ *
+ * The offer is driven by an explicit spawn failure, never by a status value:
+ * "not_started" is the normal state before the lazy server is asked to start
+ * (the status poll may not even have covered the language yet), so treating
+ * it as "not installed" prompted install dialogs for servers already in
+ * place. Only lsp.process_spawn — the command was not found / could not be
+ * executed — qualifies, and plugin languages additionally need a declared
+ * install source.
  */
 /** Test-only: clears the per-session offer memory (same pattern as
  * resetIpcCommands). */
@@ -771,37 +1062,44 @@ export function resetInstallOffers(): void {
   sessionOffered.clear();
 }
 
-export async function maybeOfferLspInstall(language: string): Promise<void> {
-  if (!LSP_LANGUAGES.includes(language) || sessionOffered.has(language)) return;
-  if (lspBlocked(language)) return; // disabled by user config — never nag
-  try {
-    // Status cache only (the status poll feeds it before any editor opens a
-    // file). A cache miss means the poll has not covered this language —
-    // treat it as "not started" (offer install) rather than doing a live
-    // fetch here, which could hang on test doubles / flaky plumbing.
-    const status = lspCachedStatus(language) ?? "not_started";
-    // Offer only when the server is not started or failed (with reason
-    // suffix "failed: ..." — hence startsWith). ready/initializing/disabled
-    // never nag.
-    const offerable = status === "not_started" || status.startsWith("failed");
-    if (!offerable) {
-      sessionOffered.add(language);
-      return;
-    }
-
-    sessionOffered.add(language);
-    const { t } = i18n;
-    useToastStore.getState().push("info", t("editor.nav.lspOffer", { language }), {
-      action: {
-        label: t("editor.nav.lspOfferInstall"),
-        onClick: () => {
-          void installFromOffer(language);
-        },
+export async function maybeOfferLspInstall(language: string, failure?: unknown): Promise<void> {
+  if (!isLspLanguage(language) || sessionOffered.has(language)) return;
+  // No failure = nothing tried yet (lazy start) — never read "not started" as
+  // "not installed". Only the caller that just saw a failed didOpen may ask.
+  if (failure === undefined) return;
+  if (lspCachedStatus(language) === "disabled") return; // user disabled — never nag
+  // A spawn failure is the only failure an install can fix (missing binary /
+  // unusable command). Initialize / transport / crash failures are not.
+  const code = (failure as { code?: unknown }).code;
+  if (code !== "lsp.process_spawn") return;
+  sessionOffered.add(language);
+  if (!(await lspServerInstallable(language))) return;
+  const { t } = i18n;
+  useToastStore.getState().push("info", t("editor.nav.lspOffer", { language }), {
+    action: {
+      label: t("editor.nav.lspOfferInstall"),
+      onClick: () => {
+        void installFromOffer(language);
       },
-      durationMs: 12000,
-    });
+    },
+    durationMs: 12000,
+  });
+}
+
+/**
+ * True when the language has an installer: built-in registry servers all carry
+ * an install spec, plugin languages only when their contribution declares one.
+ * Without this guard a spawn failure in a hand-configured language would offer
+ * an install that the backend can only refuse.
+ */
+async function lspServerInstallable(language: string): Promise<boolean> {
+  if ((LSP_LANGUAGES as readonly string[]).includes(language)) return true;
+  try {
+    const entries = await ipc.sdkListConfigs();
+    const entry = entries.find((e) => e.language === language);
+    return entry?.lsp != null && entry.lsp.installSource != null;
   } catch {
-    // Status probe failure: silently skip — never nag on flaky plumbing.
+    return false;
   }
 }
 
@@ -819,81 +1117,266 @@ async function installFromOffer(language: string): Promise<void> {
   }
 }
 
-function bindFileSync(editor: Monaco.editor.IStandaloneCodeEditor): void {
+/**
+ * Token types that never denote a navigable symbol: comments, string
+ * contents, keywords, numbers and punctuation must keep the text cursor even
+ * while Ctrl/Cmd is held.
+ */
+const NON_NAVIGATION_TOKEN = /^(comment|string|regexp|keyword|number|delimiter|operator|whitespace|metatag|tag|attribute)\b/;
+
+/** True when a Monaco token type may denote a symbol a definition can target. */
+export function isNavigationTokenType(type: string): boolean {
+  return !NON_NAVIGATION_TOKEN.test(type);
+}
+
+/** Monaco token type at the position (null outside any token). */
+function tokenTypeAt(
+  monaco: typeof Monaco,
+  model: Monaco.editor.ITextModel,
+  position: Monaco.Position,
+): string | null {
+  // The standalone API has no model.getLineTokens; tokenize the line instead
+  // (only while Ctrl/Cmd is held, so the per-line cost stays negligible).
+  let tokens: ReturnType<typeof monaco.editor.tokenize>[number] = [];
+  try {
+    tokens =
+      monaco.editor.tokenize(
+        model.getLineContent(position.lineNumber),
+        model.getLanguageId(),
+      )[0] ?? [];
+  } catch {
+    // No tokenizer for this language (plugin-contributed language without a
+    // Monarch grammar): treat the word as a symbol rather than blocking.
+    return null;
+  }
+  const offset = position.column - 1;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === undefined) break;
+    const next = tokens[i + 1]?.offset ?? Number.MAX_SAFE_INTEGER;
+    if (offset >= token.offset && offset < next) return token.type;
+  }
+  return null;
+}
+
+/**
+ * Ctrl/Cmd-hover hand cursor, applied optimistically. Monaco's own
+ * goto-definition decoration only appears after the whole definition
+ * round-trip (IPC + language server) resolves; with an out-of-process server
+ * that delay is long enough that users click while the pointer is still an
+ * I-beam. This marks plausible targets as clickable as soon as the modifier
+ * is held: the server is ready, or the offline index already knows the word.
+ * Comments / strings / keywords stay text cursors, and a non-candidate word
+ * clears the decoration immediately.
+ */
+function bindNavigationCursor(
+  monaco: typeof Monaco,
+  editor: Monaco.editor.IStandaloneCodeEditor,
+): void {
   const model = editor.getModel();
   if (model === null) return;
-  const language = model.getLanguageId();
-  if (!LSP_LANGUAGES.includes(language)) return;
+  if (!isLspLanguage(model.getLanguageId())) return;
 
-  let root = "";
+  const decorations = editor.createDecorationsCollection();
+  let lastPosition: Monaco.Position | null = null;
+  let currentKey: string | null = null;
+
+  const clear = (): void => {
+    if (currentKey === null) return;
+    decorations.clear();
+    currentKey = null;
+  };
+
+  const update = (withModifier: boolean): void => {
+    const activeModel = editor.getModel();
+    if (activeModel === null || lastPosition === null || !withModifier) {
+      clear();
+      return;
+    }
+    const position = lastPosition;
+    const languageId = activeModel.getLanguageId();
+    if (!isLspLanguage(languageId) || lspBlocked(languageId)) {
+      clear();
+      return;
+    }
+    const word = activeModel.getWordAtPosition(position);
+    if (
+      word === null ||
+      !isNavigationTokenType(tokenTypeAt(monaco, activeModel, position) ?? "")
+    ) {
+      clear();
+      return;
+    }
+    const plausible =
+      lspReady(languageId) ||
+      (getWorkspaceIndex().data?.definitions.get(word.word)?.length ?? 0) > 0;
+    if (!plausible) {
+      clear();
+      return;
+    }
+    const key = position.lineNumber + ":" + word.startColumn + ":" + word.endColumn;
+    if (key === currentKey) return;
+    currentKey = key;
+    decorations.set([
+      {
+        range: new monaco.Range(
+          position.lineNumber,
+          word.startColumn,
+          position.lineNumber,
+          word.endColumn,
+        ),
+        options: {
+          inlineClassName: "nuomi-ctrl-nav-cursor",
+        },
+      },
+    ]);
+  };
+
+  editor.onMouseMove((e) => {
+    lastPosition = e.target.position;
+    update(e.event.ctrlKey || e.event.metaKey);
+  });
+  editor.onKeyDown((e) => {
+    if (e.keyCode === monaco.KeyCode.Ctrl || e.keyCode === monaco.KeyCode.Meta) {
+      update(true);
+    }
+  });
+  editor.onKeyUp((e) => {
+    if (e.keyCode === monaco.KeyCode.Ctrl || e.keyCode === monaco.KeyCode.Meta) {
+      clear();
+    }
+  });
+  editor.onDidScrollChange(clear);
+  editor.onDidChangeModel(clear);
+  editor.onDidDispose(clear);
+}
+
+/**
+ * Per-editor file-sync binding. Re-binding (LSP bridge re-enabled, editor
+ * extension version bump) must dispose the previous listeners first —
+ * otherwise every edit would send duplicate didChange batches and the old
+ * document would never be closed.
+ */
+const fileSyncDisposers = new WeakMap<Monaco.editor.IStandaloneCodeEditor, () => void>();
+
+/** Navigation-cursor listeners are input-level; bind once per editor. */
+const navCursorBound = new WeakSet<Monaco.editor.IStandaloneCodeEditor>();
+
+function bindFileSync(monaco: typeof Monaco, editor: Monaco.editor.IStandaloneCodeEditor): void {
+  const model = editor.getModel();
+  if (model === null) return;
+  // Server-defined virtual documents (jdt://) are read-only snapshots fetched
+  // on demand; they are not documents the server opened, so didOpen/didChange
+  // would only confuse it.
+  if (model.uri.scheme !== "file") return;
+  const language = model.getLanguageId();
+  if (!isLspLanguage(language)) return;
+  // Dynamic (plugin-contributed) languages are wired the first time an
+  // editor of that language mounts; static fallback languages are seeded the
+  // same way, so provider availability never depends on activation order.
+  ensureLspLanguageWired(monaco, language);
+  if (!navCursorBound.has(editor)) {
+    navCursorBound.add(editor);
+    bindNavigationCursor(monaco, editor);
+  }
+  // Drop the previous binding (if any) before wiring a new one.
+  fileSyncDisposers.get(editor)?.();
+
+  let rootUri = "";
+  let docUri = "";
   let disposed = false;
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingChanges: Array<{ range?: [number, number, number, number] | null; text: string }> = [];
 
-  void getWorkspaceRoot().then((r) => {
-    if (disposed || r === "") return;
-    root = r;
+  const closeDoc = (): void => {
+    if (disposed) return;
+    disposed = true;
+    if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+    if (docUri === "") return;
     const modelUri = model.uri.toString();
-    const docUri = absoluteDocUri(root, modelUri);
+    docModelUriByAbs.delete(docUri);
+    releaseDocSeq(modelUri);
+    void ipc.lspDidClose(language, rootUri, docUri).catch(() => {});
+  };
+
+  void resolveDocContext(model).then((ctx) => {
+    if (disposed || ctx === null) return;
+    rootUri = ctx.rootUri;
+    docUri = ctx.docUri;
+    const modelUri = model.uri.toString();
     docModelUriByAbs.set(docUri, modelUri);
     resetDocSeq(modelUri);
+    // A freshly opened/rebound document invalidates markers left behind by a
+    // previous server session (install swap, restart, failed spawn). The
+    // current server republishes the authoritative list.
+    monaco.editor.setModelMarkers(model, "lsp", []);
     void ipc
       .lspDidOpen(
         language,
-        lspFileUri(root),
+        rootUri,
         docUri,
         language,
         seqOfDoc(modelUri),
         model.getValue(),
       )
-      .catch(() => {});
-    // VS-3: opening a file of an LSP language is the natural trigger point
-    // for the "install language server?" offer (VSCode parity).
-    void maybeOfferLspInstall(language);
+      .then(() => {
+        // The server started; remember it so no later tab can nag about it.
+        sessionOffered.add(language);
+      })
+      .catch((error: unknown) => {
+        // Silent failures here used to look like a permanently "not_started"
+        // badge; surface the reason to the console for diagnosis.
+        console.warn(`[lsp] didOpen failed for ${language} (${docUri}):`, error);
+        // VS-3: a spawn failure is the only case an install offer can fix.
+        void maybeOfferLspInstall(language, error);
+      });
   });
 
-  editor.onDidChangeModelContent((e) => {
-    if (root === "") return;
-    // Same-tick edits share one doc version: append in event order (Monaco
-    // lists changes within one event backwards; LSP applies sequentially,
-    // which is exactly the wire semantics for an ordered array).
-    pendingChanges.push(...monacoChangesToLsp(e.changes));
-    if (debounceTimer !== undefined) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => {
-      debounceTimer = undefined;
-      if (disposed || root === "" || pendingChanges.length === 0) return;
-      const modelUri = model.uri.toString();
-      const docUri = absoluteDocUri(root, modelUri);
-      const seq = bumpDocSeq(modelUri);
-      const batch = pendingChanges;
-      pendingChanges = [];
-      void ipc.lspDidChange(language, lspFileUri(root), docUri, seq, batch).catch(() => {});
-    }, DID_CHANGE_DEBOUNCE_MS);
+  const disposables: Monaco.IDisposable[] = [
+    editor.onDidChangeModelContent((e) => {
+      if (docUri === "") return;
+      // Same-tick edits share one doc version: append in event order (Monaco
+      // lists changes within one event backwards; LSP applies sequentially,
+      // which is exactly the wire semantics for an ordered array).
+      pendingChanges.push(...monacoChangesToLsp(e.changes));
+      if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = undefined;
+        if (disposed || docUri === "" || pendingChanges.length === 0) return;
+        const modelUri = model.uri.toString();
+        const seq = bumpDocSeq(modelUri);
+        const batch = pendingChanges;
+        pendingChanges = [];
+        void ipc.lspDidChange(language, rootUri, docUri, seq, batch).catch(() => {});
+      }, DID_CHANGE_DEBOUNCE_MS);
+    }),
+    editor.onDidDispose(closeDoc),
+  ];
+  fileSyncDisposers.set(editor, () => {
+    for (const disposable of disposables) disposable.dispose();
+    fileSyncDisposers.delete(editor);
+    closeDoc();
   });
+}
 
-  editor.onDidDispose(() => {
-    disposed = true;
-    if (debounceTimer !== undefined) clearTimeout(debounceTimer);
-    if (root === "") return;
-    const modelUri = model.uri.toString();
-    const docUri = absoluteDocUri(root, modelUri);
-    docModelUriByAbs.delete(docUri);
-    releaseDocSeq(modelUri);
-    void ipc.lspDidClose(language, lspFileUri(root), docUri).catch(() => {});
-  });
+/**
+ * Drops LSP-owned markers from a model. The bridge is the only authority for
+ * editor diagnostics (ADR-0041); once it is switched off, its red squiggles
+ * must not linger on the model as if the file were still being checked.
+ */
+export function clearLspMarkers(monaco: typeof Monaco, model: Monaco.editor.ITextModel): void {
+  monaco.editor.setModelMarkers(model, "lsp", []);
 }
 
 /**
  * Forwarded by the save pipeline (MonacoTab Ctrl+S) after a successful write:
  * LSP servers key things like formatting/diagnostics off didSave.
  */
-export function notifyDocSaved(language: string, docUri: string, text: string): void {
-  if (!LSP_LANGUAGES.includes(language)) return;
-  void getWorkspaceRoot().then((root) => {
-    if (root === "") return;
-    void ipc
-      .lspDidSave(language, lspFileUri(root), absoluteDocUri(root, docUri), text)
-      .catch(() => {});
+export function notifyDocSaved(language: string, modelUri: string, text: string): void {
+  if (!isLspLanguage(language)) return;
+  void resolveDocUri(modelUri).then((ctx) => {
+    if (ctx === null) return;
+    void ipc.lspDidSave(language, ctx.rootUri, ctx.docUri, text).catch(() => {});
   });
 }
 
@@ -937,15 +1420,15 @@ export async function startRename(editor: Monaco.editor.IStandaloneCodeEditor): 
   const language = model.getLanguageId();
   const position = editor.getPosition();
   if (position === null) return;
-  const root = await getWorkspaceRoot();
-  if (!LSP_LANGUAGES.includes(language) || root === "" || lspBlocked(language)) {
+  const ctx = await resolveDocContext(model);
+  if (!isLspLanguage(language) || ctx === null || lspBlocked(language)) {
     toast.error(i18n.t("editor.rename.unavailable"));
     return;
   }
   const prepareId = nextReqId();
   const modelUri = model.uri.toString();
   const prepare = await withTimeout(
-    ipc.lspPrepareRename(language, lspFileUri(root), absoluteDocUri(root, modelUri), {
+    ipc.lspPrepareRename(language, ctx.rootUri, ctx.docUri, {
       id: prepareId,
       seq: seqOfDoc(modelUri),
       line: position.lineNumber - 1,
@@ -976,9 +1459,9 @@ export async function startRename(editor: Monaco.editor.IStandaloneCodeEditor): 
   useRenamePanelStore.getState().begin({
     oldName,
     modelUri,
-    docUri: absoluteDocUri(root, modelUri),
+    docUri: ctx.docUri,
     language,
-    root,
+    root: ctx.root,
     line: position.lineNumber - 1,
     character: position.column - 1,
   });
@@ -1131,8 +1614,9 @@ export function makeTypeDefinitionProvider(monaco: typeof Monaco, language: stri
       }
       const locations = safeLocations(result);
       if (locations.length === 0) return undefined;
+      await preloadExternalNavModels(monaco, locations, language, ctx.rootUri);
       return locations.map((loc) => ({
-        uri: monaco.Uri.parse(loc.uri),
+        uri: monacoUriFor(monaco, loc.uri),
         range: lspRangeToMonaco(monaco, loc.range),
       }));
     },
@@ -1162,8 +1646,9 @@ export function makeImplementationProvider(monaco: typeof Monaco, language: stri
       }
       const locations = safeLocations(result);
       if (locations.length === 0) return undefined;
+      await preloadExternalNavModels(monaco, locations, language, ctx.rootUri);
       return locations.map((loc) => ({
-        uri: monaco.Uri.parse(loc.uri),
+        uri: monacoUriFor(monaco, loc.uri),
         range: lspRangeToMonaco(monaco, loc.range),
       }));
     },
@@ -1193,8 +1678,9 @@ export function makeDeclarationProvider(monaco: typeof Monaco, language: string)
       }
       const locations = safeLocations(result.items);
       if (locations.length === 0) return undefined;
+      await preloadExternalNavModels(monaco, locations, language, ctx.rootUri);
       return locations.map((loc) => ({
-        uri: monaco.Uri.parse(loc.uri),
+        uri: monacoUriFor(monaco, loc.uri),
         range: lspRangeToMonaco(monaco, loc.range),
       }));
     },
@@ -1381,28 +1867,50 @@ function LspDiagnosticsListener(): ReactNode {
   return null;
 }
 
+/**
+ * Languages whose Monaco providers are already registered. Providers are
+ * wired lazily on the first editor mount of a language, because the
+ * authoritative language set arrives from the SDK registry after activation
+ * (ADR-0037) — a one-shot loop over a static list would miss plugin languages.
+ */
+const wiredLanguages = new Set<string>();
+
+/** Test-only: forget provider wiring so a fresh language set can re-register. */
+export function resetLspWiringForTest(): void {
+  wiredLanguages.clear();
+}
+
+/** Registers every LSP provider for a language once (idempotent). */
+export function ensureLspLanguageWired(monaco: typeof Monaco, language: string): void {
+  if (!isLspLanguage(language) || wiredLanguages.has(language)) return;
+  wiredLanguages.add(language);
+  monaco.languages.registerCompletionItemProvider(language, makeCompletionProvider(monaco, language));
+  monaco.languages.registerSignatureHelpProvider(language, makeSignatureHelpProvider(language));
+  monaco.languages.registerHoverProvider(language, makeHoverProvider(language));
+  monaco.languages.registerDefinitionProvider(language, makeDefinitionProvider(monaco, language));
+  monaco.languages.registerDeclarationProvider(language, makeDeclarationProvider(monaco, language));
+  monaco.languages.registerReferenceProvider(language, makeReferenceProvider(monaco, language));
+  monaco.languages.registerDocumentSymbolProvider(language, makeDocumentSymbolProvider(language));
+  monaco.languages.registerTypeDefinitionProvider(language, makeTypeDefinitionProvider(monaco, language));
+  monaco.languages.registerImplementationProvider(language, makeImplementationProvider(monaco, language));
+  monaco.languages.registerCodeActionProvider(language, makeCodeActionProvider(monaco, language));
+  monaco.languages.registerDocumentFormattingEditProvider(
+    language,
+    makeFormattingProvider(monaco, language),
+  );
+}
+
 export const lspBridgeExtension = {
   id: EXT_ID,
   titleI18nKey: "editor.ext.lspBridge",
   contribute(ctx: EditorExtContext): void {
-    for (const language of LSP_LANGUAGES) {
-      ctx.registerCompletionItemProvider(language, makeCompletionProvider(ctx.monaco ?? ({} as typeof Monaco), language));
-      ctx.registerSignatureHelpProvider(language, makeSignatureHelpProvider(language));
-      ctx.registerHoverProvider(language, makeHoverProvider(language));
-      ctx.registerDefinitionProvider(language, makeDefinitionProvider(ctx.monaco ?? ({} as typeof Monaco), language));
-      ctx.registerDeclarationProvider(language, makeDeclarationProvider(ctx.monaco ?? ({} as typeof Monaco), language));
-      ctx.registerReferenceProvider(language, makeReferenceProvider(ctx.monaco ?? ({} as typeof Monaco), language));
-      ctx.registerDocumentSymbolProvider(language, makeDocumentSymbolProvider(language));
-      ctx.registerTypeDefinitionProvider(language, makeTypeDefinitionProvider(ctx.monaco ?? ({} as typeof Monaco), language));
-      ctx.registerImplementationProvider(language, makeImplementationProvider(ctx.monaco ?? ({} as typeof Monaco), language));
-      ctx.registerCodeActionProvider(language, makeCodeActionProvider(ctx.monaco ?? ({} as typeof Monaco), language));
-      ctx.registerDocumentFormattingEditProvider(language, makeFormattingProvider(ctx.monaco ?? ({} as typeof Monaco), language));
-    }
     ctx.registerEditorReady((monaco, editor) => {
       ensureLspEditorOpener(monaco);
-      bindFileSync(editor);
+      bindFileSync(monaco, editor);
       const model = editor.getModel();
-      if (model !== null && LSP_LANGUAGES.includes(model.getLanguageId())) {
+      const language = model?.getLanguageId() ?? null;
+      if (model !== null && language !== null && isLspLanguage(language)) {
+        ensureLspLanguageWired(monaco, language);
         // F2 overrides Monaco's built-in rename: the standalone bulk edit
         // service throws on edits targeting not-yet-open models, so the
         // WorkspaceEdit application must go through our own pipeline.

@@ -51,7 +51,10 @@ export async function navigateSource(source: SourceEntryDto): Promise<void> {
           return;
         }
         const name = probe.normalizedTarget.split(/[\\/]/).at(-1) ?? probe.normalizedTarget;
-        useUiStore.getState().openTempFile(probe.normalizedTarget, name);
+        const content = await ipc.readExternalFile(probe.normalizedTarget);
+        useUiStore.getState().openTempFileTab(probe.normalizedTarget, name, content, {
+          readOnly: true,
+        });
         return;
       }
       case "web_url": {

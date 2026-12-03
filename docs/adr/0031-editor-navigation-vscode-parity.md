@@ -60,6 +60,8 @@ Monaco 内置 `navigationHistory` 是 per-editor 实例，跨 tab（`openFile` �
 - 2026-11-14：M1 收官（opener/documentSymbol/导航历史/gotoLocation/超时三档，13 新用例，纯前端零契约）
 - 2026-11-14：M2 收官（rename 自绘管线——Monaco standalone bulkEditService 对未打开 model 抛错故弃内置流程；workspaceSymbol 接 QuickOpen symbols 模式 + Ctrl+T；契约三命令 +39 行；11 新用例）
 - 2026-11-14：M3 收官（typeDefinition/implementation 走内置 action + M1 opener 复用，codeAction 走 Monaco 内置灯泡 + LSP→Monaco 转换纯函数；契约三命令累计 +63 行；6 新用例）。M2 实施修正一处设计：rename 未注册 Monaco RenameProvider 而是自绘（standalone bulkEditService 限制）。
+- 2026-11-30：外部库导航 P0——工作区外 definition（site-packages / GOROOT / cargo registry）不再静默失败：只读 Monaco 外部 tab（绝对 file URI + LSP didOpen，库源码内 hover/跳转继续可用）、外部 model LRU 供 peek、跳转历史 external 条目（Alt+← 可回）；顺带修复 initialize 的 workspaceFolders 重复键（硬编码单根覆盖 folders_for_root 多根列表，ADR-0033 回归）。
+- 2026-12-01：跳转历史补全输入面——鼠标前进/后退侧键（window capture 监听、preventDefault 压掉 WebView 自身历史、mouseup+auxclick 去重）触发 jumpBack/jumpForward；Alt+←/→ 从可选 codebase-index 扩展移到每个 Monaco 编辑器挂载时绑定，扩展关闭仍可用；上下文菜单 action 同步去重。
 
 ### 6. 超时策略
 

@@ -187,13 +187,16 @@ export function LspLanguagePanel({ language }: { language: string }): ReactNode 
       setConfig(updated);
       try {
         await ipc.lspSetConfig(updated);
+        // Disabling also stops the server backend-side; refresh the status so
+        // the dot/start-stop button reflect the stopped process immediately.
+        if (patch.enabled !== undefined) void loadStatus();
       } catch {
         void loadConfig();
       } finally {
         setSaving(false);
       }
     },
-    [config, loadConfig],
+    [config, loadConfig, loadStatus],
   );
 
   const startServer = useCallback(async (): Promise<void> => {
@@ -268,12 +271,21 @@ export function LspLanguagePanel({ language }: { language: string }): ReactNode 
     return null;
   }
 
-  const kind = classifyStatus(status);
-  // Server already in place: probe-confirmed autodetect or a registered user
-  // config (github-release installs register the extracted binary as user
-  // config — outside PATH, so redetect never sees it).
-  const installed = source === "autodetected" || source === "user";
+  // Derived server facts from the backend, not the config source: a user
+  // config can point at a missing command (the classic "failed" state), and a
+  // github-release install registers an absolute path as user config. Only a
+  // real command-resolution probe can tell "installed" from "configured".
+  const installed = config.server_available === true;
+  const installable = config.server_installable === true;
   const enabled = config.enabled ?? false;
+  // Disabled config means "do not run": the backend stops the server, so show
+  // the disabled state immediately instead of a stale ready/failed poll. The
+  // start/stop control then collapses to a grayed-out Start button.
+  const kind: StatusKind = enabled ? classifyStatus(status) : "disabled";
+  const enabledFailed = enabled && kind === "failed";
+  const failureReason = status.startsWith("failed:")
+    ? status.slice("failed:".length).trim()
+    : "";
 
   return (
     <section className="rounded-[12px_255px_15px_225px/225px_15px_255px_12px] border border-ink-muted/25 bg-surface-overlay p-4">
@@ -299,15 +311,32 @@ export function LspLanguagePanel({ language }: { language: string }): ReactNode 
           onClick={() => void updateConfig({ enabled: !enabled })}
           aria-pressed={enabled}
           aria-label={t("settings.lsp.heading")}
+          title={t("settings.lsp.enabledHint")}
           className={`ml-auto shrink-0 rounded-full border px-2.5 py-0.5 text-xs focus-visible:ring-2 focus-visible:ring-ink-accent ${
-            enabled
-              ? "border-state-ok/50 text-state-ok"
-              : "border-ink-muted/40 text-ink-muted"
+            enabledFailed
+              ? "border-state-danger/50 text-state-danger"
+              : enabled
+                ? "border-state-ok/50 text-state-ok"
+                : "border-ink-muted/40 text-ink-muted"
           }`}
+          data-testid="lsp-enabled-toggle"
         >
-          {enabled ? t("common.enabled") : t("common.disabled")}
+          {enabledFailed
+            ? t("settings.lsp.enabledFailed")
+            : enabled
+              ? t("common.enabled")
+              : t("common.disabled")}
         </button>
       </div>
+      {failureReason !== "" && (
+        <p
+          className="mb-2 line-clamp-2 text-xs text-state-danger"
+          title={failureReason}
+          data-testid="lsp-failure-reason"
+        >
+          {failureReason}
+        </p>
+      )}
 
       <div className="grid grid-cols-[1fr_1fr] gap-x-3 gap-y-2">
         <label className="flex min-w-0 flex-col gap-1">
@@ -317,6 +346,9 @@ export function LspLanguagePanel({ language }: { language: string }): ReactNode 
           <Field
             value={config.command}
             onChange={(e) => void updateConfig({ command: e.target.value })}
+            // Re-probe availability once the user finishes editing; doing it
+            // per keystroke would spam lspGetConfigs.
+            onBlur={() => void loadConfig()}
             placeholder="command"
             aria-label={`${t("settings.lsp.heading")}-${t("plugins.languageConfig.commandLabel")}`}
           />
@@ -360,15 +392,23 @@ export function LspLanguagePanel({ language }: { language: string }): ReactNode 
         <button
           type="button"
           onClick={() => void installServer()}
-          disabled={installing || installed}
+          disabled={installing || installed || !installable}
           className="rounded-full border border-ink-muted/40 px-2.5 py-0.5 text-xs text-ink-muted hover:bg-ink-muted/10 disabled:cursor-not-allowed disabled:opacity-40"
-          title={t("settings.lsp.installHint")}
+          title={
+            installed
+              ? t("settings.lsp.installedHint")
+              : installable
+                ? t("settings.lsp.installHint")
+                : t("settings.lsp.cannotInstallHint")
+          }
         >
           {installing
             ? t("settings.lsp.installing")
             : installed
               ? t("settings.lsp.installed")
-              : t("settings.lsp.install")}
+              : installable
+                ? t("settings.lsp.install")
+                : t("settings.lsp.cannotInstall")}
         </button>
         <button
           type="button"

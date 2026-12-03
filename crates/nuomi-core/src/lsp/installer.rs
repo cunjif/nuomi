@@ -120,8 +120,8 @@ pub async fn install(
 /// keeps the registry's bare command.
 ///
 /// The spawned path is the one `find_in_path` resolved, not the bare name:
-/// on Windows `npm` only exists as `npm.cmd` and `CreateProcess` (used by
-/// `std::process::Command`) does not apply PATHEXT to a text-less name.
+/// on Windows npm ships an extensionless POSIX shell script next to
+/// `npm.cmd`, and CreateProcess rejects the former (os error 193).
 async fn install_via_package_manager(
     server: &RegistryServer,
     install: &RegistryInstall,

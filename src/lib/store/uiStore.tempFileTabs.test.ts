@@ -53,6 +53,54 @@ describe("uiStore tempFileTabs multi-tab", () => {
     expect(state.activeTempFile).toBe("C:\\a.txt");
   });
 
+  it("stores an explicit language for virtual library documents", () => {
+    reset();
+    useUiStore
+      .getState()
+      .openTempFileTab("jdt://contents/List.class", "List.java", "class List {}", {
+        readOnly: true,
+        library: true,
+        language: "java",
+      });
+    expect(useUiStore.getState().tempFileTabs[0]?.language).toBe("java");
+  });
+
+  it("replaces a library tab in place for nested navigation", () => {
+    reset();
+    const s = useUiStore.getState();
+    s.openTempFileTab("jdt://a", "A.java", "class A {}", { readOnly: true, library: true, language: "java" });
+    s.openTempFileTab("C:\\b.txt", "b.txt", "b");
+    s.replaceTempFileTab("jdt://a", "jdt://b", "B.java", "class B {}", { language: "java" });
+    const state = useUiStore.getState();
+    // Same slot/order, new identity + content; the unrelated tab is untouched.
+    expect(state.tempFileTabs.map((t) => t.absPath)).toEqual(["jdt://b", "C:\\b.txt"]);
+    expect(state.tempFileTabs[0]).toMatchObject({
+      name: "B.java",
+      content: "class B {}",
+      draft: "class B {}",
+      dirty: false,
+      readOnly: true,
+      library: true,
+      language: "java",
+    });
+    expect(state.activeTempFile).toBe("jdt://b");
+  });
+
+  it("switching to a workspace tab deactivates (but keeps) library tabs", () => {
+    reset();
+    useUiStore.setState({ activeWorkspaceId: "ws-a" });
+    useUiStore.getState().openTempFileTab("jdt://a", "A.java", "class A {}", {
+      readOnly: true,
+      library: true,
+      language: "java",
+    });
+    useUiStore.getState().setActiveFile("src/Main.java", "ws-a");
+    const state = useUiStore.getState();
+    expect(state.activeTempFile).toBeNull();
+    expect(state.tempFileTab).toBeNull();
+    expect(state.tempFileTabs).toHaveLength(1);
+  });
+
   it("workspace switch destroys all temp tabs", () => {
     reset();
     useUiStore.getState().openTempFileTab("C:\\a.txt", "a.txt", "a");

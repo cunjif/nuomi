@@ -389,6 +389,15 @@
   background: color-mix(in srgb, var(--nuomi-accent) 28%, transparent);
 }
 
+/* Ctrl/Cmd-hover affordance for code navigation: a hand cursor over plausible
+   definition targets, applied before Monaco's async goto-definition result
+   lands (the built-in .goto-definition-link only appears after that round-trip).
+   The decoration is added by lsp-bridge; only the cursor is ours — the
+   underline/colour still come from Monaco once a target is confirmed. */
+.monaco-editor .nuomi-ctrl-nav-cursor {
+  cursor: pointer;
+}
+
 @layer components {
   /* Explicit sketch-styled button (used by editor toolbar / tab header). */
   .sketch-btn {

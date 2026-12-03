@@ -24,6 +24,8 @@ import { BackgroundTray } from "./BackgroundTray";
 import { WorkbenchArea } from "./WorkbenchArea";
 import { TerminalArea } from "../terminal/TerminalArea";
 import { hydratePluginEditorExtensions } from "../../lib/editor-ext/pluginBridge";
+import { bindJumpHistoryMouseNavigation } from "../../lib/jump-history-mouse";
+import { useSdkLanguageSync } from "../../lib/sdkLanguageSync";
 import { LeftRail } from "./LeftRail";
 import { QuickOpen, useGlobalPaletteShortcuts } from "./QuickOpen";
 import { WorkspaceSetup } from "./WorkspaceSetup";
@@ -157,6 +159,11 @@ function useGlobalNavShortcuts(): void {
   }, []);
 }
 
+/** Mouse back/forward side buttons drive the ADR-0031 jump history. */
+function useJumpHistoryMouseButtons(): void {
+  useEffect(() => bindJumpHistoryMouseNavigation(), []);
+}
+
 /** U8 shell: top status bar, left rail, area nav, mutually exclusive main area. */
 export function Shell(): ReactNode {
   const view = useUiStore((s) => s.view);
@@ -166,6 +173,7 @@ export function Shell(): ReactNode {
   const pendingCreateWorkspaceDir = useUiStore((s) => s.pendingCreateWorkspaceDir);
   useGlobalNavShortcuts();
   useGlobalPaletteShortcuts();
+  useJumpHistoryMouseButtons();
   // Idle team-proposal liveness probe (ADR 0023): no-op outside Tauri.
   useIdleProposalTimer();
   const queryClient = useQueryClient();
@@ -255,6 +263,11 @@ export function Shell(): ReactNode {
     staleTime: 30_000,
     placeholderData: readCachedWorkspace() ?? undefined,
   });
+
+  // ADR-0037 completion: the editor language / LSP set follows the SDK plugin
+  // registry. `sdkListConfigs` is available once the kernel is ready; the
+  // static fallback covers the first paint.
+  useSdkLanguageSync(kernelReady || workspaceQuery.isSuccess);
 
   // First launch: no persisted workspace root and no env pin — force setup
   // before any view that depends on the sandbox root.

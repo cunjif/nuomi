@@ -416,6 +416,26 @@ mod tests {
         assert!(find_in_path("definitely_not_a_real_command_xyz").is_none());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn find_in_path_never_returns_extensionless_shell_shims() {
+        // npm ships both `npm` (POSIX shell script) and `npm.cmd` in the same
+        // directory. Returning the extensionless file makes CreateProcess fail
+        // with ERROR_BAD_EXE_FORMAT (os error 193) — the installer regression.
+        if let Some(path) = find_in_path("npm") {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            assert!(
+                matches!(ext.as_str(), "exe" | "cmd" | "bat" | "com"),
+                "resolved npm to a non-launcher: {}",
+                path.display()
+            );
+        }
+    }
+
     #[test]
     fn detect_java_falls_back_to_none_when_nothing_found() {
         // When neither jdtls, jdt-language-server, nor vscode-java is present,

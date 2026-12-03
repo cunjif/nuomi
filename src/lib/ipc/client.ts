@@ -507,6 +507,8 @@ export const ipc = {
     unwrap(current.lspHover(language, rootUri, uri, req)),
   lspDefinition: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
     unwrap(current.lspDefinition(language, rootUri, uri, req)),
+  lspClassFileContents: (language: string, rootUri: string, uri: string) =>
+    unwrap(current.lspClassFileContents(language, rootUri, uri)),
   lspDeclaration: (language: string, rootUri: string, uri: string, req: LspPosReq) =>
     unwrap(current.lspDeclaration(language, rootUri, uri, req)),
   lspReferences: (language: string, rootUri: string, uri: string, req: LspPosReq) =>

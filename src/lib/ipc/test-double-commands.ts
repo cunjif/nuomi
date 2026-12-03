@@ -2221,6 +2221,10 @@ export function testDoubleCommands(): CommandSet {
     async lspHover(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
       return ok([] as LspHoverDto[]);
     },
+    async lspClassFileContents(_language: string, _rootUri: string, _uri: string) {
+      // Virtual class-file documents (jdt://) resolve to their source text.
+      return ok("public class VirtualSource {\n}\n");
+    },
     async lspDefinition(_language: string, _rootUri: string, _uri: string, _req: { id: number; seq: number; line: number; character: number }) {
       return ok(null as LspNavLocationsDto | null);
     },

@@ -218,6 +218,14 @@ export function setEditorExtensionEnabled(id: string, enabled: boolean): void {
   const next: EnabledMap = { ...enabledMap, [id]: enabled };
   enabledMap = next;
   persistEnabled(next);
+  if (!enabled) {
+    // Ready callbacks bind once per editor instance. Disabling an extension
+    // must retire those bindings so switching it back on re-binds the live
+    // editors immediately instead of waiting for the next tab mount.
+    for (const r of readyQueue) {
+      if (r.extId === id) r.bound = new WeakSet();
+    }
+  }
   notify();
 }
 

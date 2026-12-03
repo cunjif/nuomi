@@ -215,11 +215,18 @@ impl LspManager {
     /// Persists to `app_settings` when a db_path is configured.
     pub async fn set_user_config(&self, config: LspServerConfig) {
         let lang = config.language.clone();
+        let enabled = config.enabled;
         {
             let mut configs = self.user_configs.lock().await;
             configs.insert(lang.clone(), config.clone());
         }
         self.persist(KEY_USER_CONFIG, &lang, &config).await;
+        // Disabling is an explicit "do not run" intent: stop a live server
+        // now instead of leaving it running until the next start attempt.
+        // Locks are already released, so this cannot deadlock.
+        if !enabled {
+            let _ = self.stop(&lang).await;
+        }
     }
 
     /// Remove a user-provided LSP config (revert to auto-detect or default).
@@ -264,6 +271,11 @@ impl LspManager {
                 return ConfigSource::AutoDetected;
             }
         }
+        if let Some(sdk) = &self.sdk_registry {
+            if sdk.default_lsp_config(language).await.is_some() {
+                return ConfigSource::Default;
+            }
+        }
         if registry::Registry::get().default_config(language).is_some() {
             ConfigSource::Default
         } else {
@@ -286,6 +298,13 @@ impl LspManager {
             let autodetected = self.autodetected_configs.lock().await;
             if let Some(cfg) = autodetected.get(language) {
                 return Some(cfg.clone());
+            }
+        }
+        // ADR-0037: the per-language SDK plugin owns the default tier too;
+        // a plugin that only declares [sdk.lsp] must still be startable.
+        if let Some(sdk) = &self.sdk_registry {
+            if let Some(cfg) = sdk.default_lsp_config(language).await {
+                return Some(cfg);
             }
         }
         registry::Registry::get().default_config(language)
@@ -322,6 +341,13 @@ impl LspManager {
         }
         if let Some(cfg) = stack::override_config(language, root_path).await {
             return Some(cfg);
+        }
+        // ADR-0037: plugin-declared LSP server (no detector required) is the
+        // default tier before the built-in TOML registry.
+        if let Some(sdk) = &self.sdk_registry {
+            if let Some(cfg) = sdk.default_lsp_config(language).await {
+                return Some(cfg);
+            }
         }
         registry::Registry::get().default_config(language)
     }
@@ -616,12 +642,47 @@ impl LspManager {
             .await;
         self.end_install(language).await;
         if result.is_ok() {
+            // Stale spawn failures must not block the fresh binary: clear the
+            // backoff and turn a prior `failed` status back into `not_started`
+            // (the panel would otherwise keep showing "start failed" even
+            // though the install succeeded).
+            self.backoff.lock().await.remove(language);
+            {
+                let mut registry = self.registry.lock().await;
+                if let Some(entry) = registry.get_mut(language) {
+                    if entry.status.is_failed() {
+                        entry.status = LspServerStatus::NotStarted;
+                    }
+                }
+            }
             // Post-install wiring lives in the backend (not the caller's
             // promise): a page switch that drops the frontend invoke still
             // leaves the install detected and registered.
             self.redetect(language).await;
         }
         result
+    }
+
+    /// True when an installer knows how to obtain a server for this language:
+    /// a registry default server or an SDK contribution with an install
+    /// source. Drives whether the settings panel offers "Install".
+    pub async fn installable(&self, language: &LspLanguageId) -> bool {
+        let reg = registry::Registry::get();
+        if reg
+            .default_server_id(language)
+            .and_then(|id| reg.server(id))
+            .is_some()
+        {
+            return true;
+        }
+        let Some(sdk) = &self.sdk_registry else {
+            return false;
+        };
+        sdk.entry(language.as_str())
+            .await
+            .and_then(|entry| entry.lsp)
+            .and_then(|lsp| lsp.install_source)
+            .is_some()
     }
 
     async fn install_server_inner(
@@ -804,40 +865,74 @@ impl LspManager {
 
     /// Get statuses for all known languages.
     pub async fn all_statuses(&self) -> Vec<(LspLanguageId, LspServerStatus)> {
-        let registry = self.registry.lock().await;
-        let user_configs = self.user_configs.lock().await;
-        let autodetected = self.autodetected_configs.lock().await;
+        let mut result = {
+            let registry = self.registry.lock().await;
+            let user_configs = self.user_configs.lock().await;
+            let autodetected = self.autodetected_configs.lock().await;
 
-        let mut result = Vec::new();
+            let mut result = Vec::new();
 
-        for lang in registry.keys() {
-            let status = registry
-                .get(lang)
-                .map(|e| e.status.clone())
-                .unwrap_or(LspServerStatus::NotStarted);
-            result.push((lang.clone(), status));
-        }
-
-        for lang in user_configs.keys() {
-            if !result.iter().any(|(l, _)| l == lang) {
-                let cfg = user_configs.get(lang);
-                if cfg.map(|c| c.enabled).unwrap_or(true) {
-                    result.push((lang.clone(), LspServerStatus::NotStarted));
+            for lang in registry.keys() {
+                // A disabled user config wins over a stale registry entry:
+                // the editor status cache must see `disabled` (so providers
+                // stand down) even if the entry was created by a prior start.
+                let disabled = user_configs
+                    .get(lang)
+                    .map(|cfg| !cfg.enabled)
+                    .unwrap_or(false);
+                let status = if disabled {
+                    LspServerStatus::Disabled
                 } else {
-                    result.push((lang.clone(), LspServerStatus::Disabled));
+                    registry
+                        .get(lang)
+                        .map(|e| e.status.clone())
+                        .unwrap_or(LspServerStatus::NotStarted)
+                };
+                result.push((lang.clone(), status));
+            }
+
+            for lang in user_configs.keys() {
+                if !result.iter().any(|(l, _)| l == lang) {
+                    let cfg = user_configs.get(lang);
+                    if cfg.map(|c| c.enabled).unwrap_or(true) {
+                        result.push((lang.clone(), LspServerStatus::NotStarted));
+                    } else {
+                        result.push((lang.clone(), LspServerStatus::Disabled));
+                    }
                 }
             }
-        }
 
-        for lang in autodetected.keys() {
-            if !result.iter().any(|(l, _)| l == lang) {
-                result.push((lang.clone(), LspServerStatus::NotStarted));
+            for lang in autodetected.keys() {
+                if !result.iter().any(|(l, _)| l == lang) {
+                    result.push((lang.clone(), LspServerStatus::NotStarted));
+                }
             }
-        }
 
-        for cfg in registry::Registry::get().all_default_configs() {
-            if !result.iter().any(|(l, _)| l == &cfg.language) {
-                result.push((cfg.language, LspServerStatus::NotStarted));
+            for cfg in registry::Registry::get().all_default_configs() {
+                if !result.iter().any(|(l, _)| l == &cfg.language) {
+                    result.push((cfg.language, LspServerStatus::NotStarted));
+                }
+            }
+
+            result
+        };
+
+        // ADR-0037: plugin-contributed languages are part of the status surface
+        // even before their first didOpen (the editor status badge needs them).
+        if let Some(sdk) = &self.sdk_registry {
+            for lang in sdk.languages().await {
+                let has_lsp = sdk
+                    .entry(&lang)
+                    .await
+                    .map(|entry| entry.lsp.is_some())
+                    .unwrap_or(false);
+                if !has_lsp {
+                    continue;
+                }
+                let id = LspLanguageId::new(lang);
+                if !result.iter().any(|(l, _)| l == &id) {
+                    result.push((id, LspServerStatus::NotStarted));
+                }
             }
         }
 
@@ -1291,17 +1386,41 @@ impl LspManager {
 
     /// Integration point B (ADR-0032 R4-6): merge initialization-options
     /// plugin outputs into one JSON object (later plugins override keys).
+    ///
+    /// Built-in defaults make library navigation work out of the box:
+    /// - java: jdtls only returns `jdt://` locations for classes outside the
+    ///   workspace (JDK / Maven jars) when the client advertises
+    ///   `extendedClientCapabilities.classFileContentsSupport`; Maven/Gradle
+    ///   import is switched to automatic so the project classpath (and with
+    ///   `downloadSources` the source attachments) is resolved without user
+    ///   prompts.
     async fn initialization_options(&self, language: &LspLanguageId) -> serde_json::Value {
-        let empty = serde_json::json!({});
+        let mut base = builtin_initialization_options(language.as_str());
         let out = self
             .plugins
-            .run_hook("initialization-options", language.as_str(), &empty)
+            .run_hook("initialization-options", language.as_str(), &base)
             .await;
         if out.is_object() {
-            out
-        } else {
-            serde_json::json!({})
+            merge_json(&mut base, &out);
         }
+        base
+    }
+
+    /// Fetch the source text behind a server-defined virtual document
+    /// (jdtls `jdt://` class file contents). Returns the document text.
+    pub async fn class_file_contents(
+        &self,
+        language: &LspLanguageId,
+        root_uri: &str,
+        uri: &str,
+    ) -> Result<String, LspError> {
+        let client = self.ensure_started(language, root_uri).await?;
+        let result = client
+            .request("java/classFileContents", serde_json::json!({ "uri": uri }))
+            .await?;
+        result.as_str().map(str::to_string).ok_or_else(|| {
+            LspError::Protocol("java/classFileContents returned a non-string result".into())
+        })
     }
 
     /// First non-empty location result in priority order.
@@ -1566,9 +1685,87 @@ fn registry_server_from_sdk(entry: &SdkEntry) -> Option<RegistryServer> {
     })
 }
 
+/// Built-in initialization options per language (plugin hooks overlay them).
+///
+/// Java ships the jdtls flags that make third-party library navigation work:
+/// - `extendedClientCapabilities.classFileContentsSupport` — without it jdtls
+///   suppresses `jdt://` definition results for classes outside the workspace
+///   (JDK, Maven jars), so Ctrl+Click on `java.util.List` or a Spring type
+///   returns nothing.
+/// - automatic Maven/Gradle import plus `maven.downloadSources` — resolves the
+///   dependency classpath and attaches sources without interactive prompts.
+pub fn builtin_initialization_options(language: &str) -> serde_json::Value {
+    if language != "java" {
+        return serde_json::json!({});
+    }
+    serde_json::json!({
+        "extendedClientCapabilities": { "classFileContentsSupport": true },
+        "settings": {
+            "java": {
+                "configuration": { "updateBuildConfiguration": "automatic" },
+                "import": {
+                    "maven": { "enabled": true },
+                    "gradle": { "enabled": true }
+                },
+                "maven": { "downloadSources": true },
+                "references": { "includeDecompiledSources": true }
+            }
+        }
+    })
+}
+
+/// Recursive JSON merge: objects merge key-by-key (plugin overrides keep the
+/// built-in siblings), everything else — including arrays — is replaced.
+fn merge_json(base: &mut serde_json::Value, overlay: &serde_json::Value) {
+    match (base, overlay) {
+        (serde_json::Value::Object(b), serde_json::Value::Object(o)) => {
+            for (key, value) in o {
+                match b.get_mut(key) {
+                    Some(slot) => merge_json(slot, value),
+                    None => {
+                        b.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (slot, value) => *slot = value.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn java_builtin_init_options_enable_class_file_contents() {
+        let opts = builtin_initialization_options("java");
+        assert_eq!(
+            opts["extendedClientCapabilities"]["classFileContentsSupport"],
+            true
+        );
+        assert_eq!(opts["settings"]["java"]["maven"]["downloadSources"], true);
+        assert_eq!(
+            opts["settings"]["java"]["configuration"]["updateBuildConfiguration"],
+            "automatic"
+        );
+        assert_eq!(
+            builtin_initialization_options("python"),
+            serde_json::json!({})
+        );
+    }
+
+    #[test]
+    fn merge_json_keeps_builtin_siblings() {
+        let mut base = serde_json::json!({
+            "settings": { "java": { "maven": { "downloadSources": true }, "import": { "maven": { "enabled": true } } } }
+        });
+        let overlay = serde_json::json!({
+            "settings": { "java": { "maven": { "downloadSources": false } } }
+        });
+        merge_json(&mut base, &overlay);
+        assert_eq!(base["settings"]["java"]["maven"]["downloadSources"], false);
+        assert_eq!(base["settings"]["java"]["import"]["maven"]["enabled"], true);
+    }
 
     #[tokio::test]
     async fn new_manager_has_no_running_servers() {
@@ -1628,6 +1825,103 @@ mod tests {
         }));
         assert!(registry_server_from_sdk(&entry).is_none());
         assert!(registry_server_from_sdk(&sdk_entry(None)).is_none());
+    }
+
+    #[tokio::test]
+    async fn sdk_lsp_contribution_is_the_default_config_tier() {
+        let registry = Arc::new(SdkRegistry::new());
+        registry
+            .register_entry(sdk_entry(Some(crate::sdk::LspContribution {
+                server_command: "elixir-ls".into(),
+                server_args: vec!["--stdio".into()],
+                install_source: None,
+                install_repo: None,
+                install_package: None,
+                asset_glob: None,
+                requires_runtime: None,
+            })))
+            .await;
+        let mgr = LspManager::new().with_sdk_registry(registry);
+        let lang = LspLanguageId::new("elixir");
+
+        let cfg = mgr.effective_config(&lang).await.expect("SDK default");
+        assert_eq!(cfg.command, "elixir-ls");
+        assert_eq!(cfg.args, vec!["--stdio"]);
+        assert_eq!(mgr.config_source(&lang).await, ConfigSource::Default);
+    }
+
+    #[tokio::test]
+    async fn all_statuses_includes_sdk_lsp_languages_only() {
+        let registry = Arc::new(SdkRegistry::new());
+        registry
+            .register_entry(sdk_entry(Some(crate::sdk::LspContribution {
+                server_command: "elixir-ls".into(),
+                server_args: vec![],
+                install_source: None,
+                install_repo: None,
+                install_package: None,
+                asset_glob: None,
+                requires_runtime: None,
+            })))
+            .await;
+        // Runtime-only language: listed by known_languages, never as an LSP
+        // status row.
+        let mut runtime_only = sdk_entry(None);
+        runtime_only.language = "shell".into();
+        registry.register_entry(runtime_only).await;
+
+        let mgr = LspManager::new().with_sdk_registry(registry);
+        let statuses = mgr.all_statuses().await;
+        assert!(statuses
+            .iter()
+            .any(|(l, s)| l.as_str() == "elixir" && *s == LspServerStatus::NotStarted));
+        assert!(!statuses.iter().any(|(l, _)| l.as_str() == "shell"));
+    }
+
+    #[tokio::test]
+    async fn disabled_user_config_stops_and_reports_disabled() {
+        let mgr = LspManager::new();
+        let lang = LspLanguageId::new("rust");
+        mgr.registry.lock().await.insert(
+            lang.clone(),
+            RegistryEntry {
+                client: None,
+                status: LspServerStatus::Ready,
+                config: LspServerConfig::new("rust", "rust-analyzer"),
+            },
+        );
+        mgr.set_user_config(LspServerConfig::new("rust", "rust-analyzer").with_enabled(false))
+            .await;
+
+        // Disabling resets the live entry (no process left to "keep ready")...
+        assert_eq!(
+            mgr.registry
+                .lock()
+                .await
+                .get(&lang)
+                .map(|entry| entry.status.clone()),
+            Some(LspServerStatus::NotStarted)
+        );
+        // ...and the status surface reports `disabled`, not `not_started`,
+        // so the editor status cache makes providers stand down.
+        assert_eq!(
+            mgr.all_statuses()
+                .await
+                .iter()
+                .find(|(l, _)| l == &lang)
+                .map(|(_, status)| status.clone()),
+            Some(LspServerStatus::Disabled)
+        );
+    }
+
+    #[tokio::test]
+    async fn installable_requires_a_registry_or_sdk_installer() {
+        let mgr = LspManager::new();
+        assert!(mgr.installable(&LspLanguageId::new("rust")).await);
+        assert!(
+            !mgr.installable(&LspLanguageId::new("no-such-language"))
+                .await
+        );
     }
 
     #[tokio::test]

@@ -127,7 +127,7 @@ describe("navigateSource — three-branch orchestration (spec 5.2.3)", () => {
     expect(tdState.activeDirectoryId).toBe("d1");
   });
 
-  it("external_file branch: opens the temp tab instead of a workspace file", async () => {
+  it("external_file branch: reads content into a read-only temp tab", async () => {
     tdState.sourceProbes.set("C:\\outside\\ref.txt", {
       kind: "external_file",
       workspaceId: null,
@@ -136,9 +136,15 @@ describe("navigateSource — three-branch orchestration (spec 5.2.3)", () => {
       normalizedTarget: "C:\\outside\\ref.txt",
       available: true,
     });
+    tdState.files.set("C:\\outside\\ref.txt", { isDir: false, size: 3, content: "ref" });
     await navigateSource(source("external_file", "C:\\outside\\ref.txt"));
     const s = useUiStore.getState();
     expect(s.tempFileTab).toEqual({ absPath: "C:\\outside\\ref.txt", name: "ref.txt" });
+    expect(s.tempFileTabs[0]).toMatchObject({
+      absPath: "C:\\outside\\ref.txt",
+      content: "ref",
+      readOnly: true,
+    });
     expect(s.activeArea).toBe("workbench");
     expect(Object.keys(s.editorByWorkspace)).toHaveLength(0);
   });

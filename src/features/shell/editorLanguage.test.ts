@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { languageForPath } from "./editorLanguage";
+import {
+  applySdkLanguageEntries,
+  resetLanguageRegistryForTest,
+} from "../../lib/languageRegistry";
 
 const CASES: ReadonlyArray<readonly [path: string, expected: string]> = [
   // Every mapped extension.
@@ -54,5 +58,30 @@ const CASES: ReadonlyArray<readonly [path: string, expected: string]> = [
 describe("languageForPath — table-driven extension map", () => {
   it.each(CASES)("%s → %s", (path, expected) => {
     expect(languageForPath(path)).toBe(expected);
+  });
+});
+
+describe("languageForPath — plugin-contributed extensions (ADR-0037)", () => {
+  afterEach(() => {
+    resetLanguageRegistryForTest();
+  });
+
+  it("resolves plugin extensions before the static table", () => {
+    applySdkLanguageEntries([
+      { language: "elixir", fileExtensions: [".ex", ".exs"], lsp: {} },
+      { language: "cpp", fileExtensions: [".h"], lsp: {} },
+    ]);
+    expect(languageForPath("lib/app.ex")).toBe("elixir");
+    expect(languageForPath("LIB/APP.EXS")).toBe("elixir");
+    // Plugin override wins over the built-in .h → cpp mapping.
+    expect(languageForPath("include/types.h")).toBe("cpp");
+  });
+
+  it("keeps plaintext for extensions nobody declared", () => {
+    applySdkLanguageEntries([
+      { language: "elixir", fileExtensions: [".ex"], lsp: {} },
+    ]);
+    expect(languageForPath("archive.tar.gz")).toBe("plaintext");
+    expect(languageForPath("Makefile")).toBe("plaintext");
   });
 });

@@ -15,6 +15,7 @@ import jsonWorker from "monaco-editor/esm/vs/language/json/json.worker?worker";
 import cssWorker from "monaco-editor/esm/vs/language/css/css.worker?worker";
 import htmlWorker from "monaco-editor/esm/vs/language/html/html.worker?worker";
 import tsWorker from "monaco-editor/esm/vs/language/typescript/ts.worker?worker";
+import { disableMonacoBuiltinDiagnostics } from "./monacoDiagnostics";
 
 const workerEnv: monaco.Environment = {
   getWorker(_workerId: string, label: string): Worker {
@@ -27,4 +28,9 @@ const workerEnv: monaco.Environment = {
 };
 
 self.MonacoEnvironment = workerEnv;
+
+// LSP servers own editor diagnostics; Monaco's project-blind validators would
+// only add false red squiggles (ADR-0041).
+disableMonacoBuiltinDiagnostics(monaco);
+
 loader.config({ monaco });

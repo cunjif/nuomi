@@ -281,6 +281,12 @@ pub struct LspServerConfigDto {
     pub working_dir: Option<String>,
     #[serde(default = "default_init_timeout")]
     pub init_timeout_secs: u64,
+    /// Derived, not persisted: the configured command resolves on disk/PATH.
+    #[serde(default)]
+    pub server_available: bool,
+    /// Derived, not persisted: an installer exists for this language.
+    #[serde(default)]
+    pub server_installable: bool,
 }
 
 fn default_true() -> bool {
@@ -301,6 +307,8 @@ impl From<LspServerConfig> for LspServerConfigDto {
             env: cfg.env,
             working_dir: cfg.working_dir,
             init_timeout_secs: cfg.init_timeout_secs,
+            server_available: false,
+            server_installable: false,
         }
     }
 }
@@ -382,7 +390,15 @@ pub async fn impl_lsp_get_configs(state: &AppState) -> Result<Vec<LspServerConfi
     let mut configs = Vec::new();
     for lang in languages {
         if let Some(cfg) = manager.effective_config(&lang).await {
-            configs.push(cfg.into());
+            // Derived flags: the settings panel must not equate "a config
+            // exists" with "the binary is installed" (a user config can point
+            // at a missing command — the exact state that shows as failed).
+            let server_available = nuomi_core::lsp::server_command_available(&cfg.command);
+            let server_installable = manager.installable(&lang).await;
+            let mut dto: LspServerConfigDto = cfg.into();
+            dto.server_available = server_available;
+            dto.server_installable = server_installable;
+            configs.push(dto);
         }
     }
     Ok(configs)
@@ -407,7 +423,15 @@ pub async fn impl_lsp_redetect(
     language: String,
 ) -> Result<Option<LspServerConfigDto>, IpcError> {
     let lang = LspLanguageId::new(language);
-    Ok(state.lsp_manager.redetect(&lang).await.map(Into::into))
+    let Some(cfg) = state.lsp_manager.redetect(&lang).await else {
+        return Ok(None);
+    };
+    let server_available = nuomi_core::lsp::server_command_available(&cfg.command);
+    let server_installable = state.lsp_manager.installable(&lang).await;
+    let mut dto: LspServerConfigDto = cfg.into();
+    dto.server_available = server_available;
+    dto.server_installable = server_installable;
+    Ok(Some(dto))
 }
 
 /// Get the config source for a language (user / autodetected / default / none).
@@ -1054,6 +1078,23 @@ pub async fn impl_lsp_definition(
     .await
 }
 
+/// Source text behind a server-defined virtual document (jdtls `jdt://`).
+/// Java definitions into JDK/Maven classes resolve to `jdt://` URIs; this is
+/// the read side the editor uses to open them like a normal source file.
+pub async fn impl_lsp_class_file_contents(
+    state: &AppState,
+    language: String,
+    root_uri: String,
+    uri: String,
+) -> Result<String, IpcError> {
+    let lang = LspLanguageId::new(&language);
+    state
+        .lsp_manager
+        .class_file_contents(&lang, &root_uri, &uri)
+        .await
+        .map_err(IpcError::from)
+}
+
 pub async fn impl_lsp_declaration(
     state: &AppState,
     language: String,
@@ -1382,12 +1423,31 @@ pub async fn impl_lsp_did_open(
     seq: u64,
     text: String,
 ) -> Result<(), IpcError> {
-    let lang = LspLanguageId::new(language);
-    state
+    // Visibility for the editor status badge: the exact root + document URI
+    // the server receives, and why a didOpen failed (not_started diagnosis).
+    tracing::info!(
+        target: "nuomi::lsp",
+        "didOpen language={} root={} uri={}",
+        language,
+        root_uri,
+        uri
+    );
+    let lang = LspLanguageId::new(language.clone());
+    let result = state
         .lsp_manager
         .doc_open(&lang, &root_uri, &uri, seq, &language_id, &text)
-        .await
-        .map_err(IpcError::from)
+        .await;
+    if let Err(error) = &result {
+        tracing::warn!(
+            target: "nuomi::lsp",
+            "didOpen failed language={} root={} uri={} error={}",
+            language,
+            root_uri,
+            uri,
+            error
+        );
+    }
+    result.map_err(IpcError::from)
 }
 
 pub async fn impl_lsp_did_change(

@@ -16,8 +16,9 @@ import type { ReactNode } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
-import { listWorkspaceFiles, requestOpenSymbol, triggerActiveEditorFind } from "../../lib/editor-ext/indexer/workspace-index";
-import { lspUriToRelativePath, nextReqId } from "../../lib/editor-ext/builtin/lsp-bridge";
+import { listWorkspaceFiles, triggerActiveEditorFind } from "../../lib/editor-ext/indexer/workspace-index";
+import { nextReqId, openWorkspaceLocation } from "../../lib/editor-ext/builtin/lsp-bridge";
+import { modelUriFsPath } from "../../lib/editor-ext/builtin/lsp-uri";
 import { lspFileUri } from "../../lib/editor-ext/builtin/lsp-uri";
 
 /** Fire-and-forget LSP request cancellation (ADR-0032 R1). */
@@ -278,11 +279,13 @@ export function QuickOpen(): ReactNode {
         if (typeof start !== "object" || start === null) continue;
         const line = (start as Record<string, unknown>).line;
         if (typeof line !== "number") continue;
+        const fsPath = modelUriFsPath(uri);
+        if (fsPath === null) continue; // jdt:// / virtual targets cannot open as files
         hits.push({
           name: typeof s.name === "string" ? s.name : "",
           kind: typeof s.kind === "number" ? s.kind : 0,
           container: typeof s.containerName === "string" && s.containerName !== "" ? s.containerName : null,
-          fsPath: uri.replace(/^file:\/\//, ""),
+          fsPath,
           line,
         });
       }
@@ -370,11 +373,7 @@ export function QuickOpen(): ReactNode {
       }
     } else if (item.kind === "command") item.cmd.run();
     else if (item.kind === "symbol") {
-      void (async () => {
-        const ws = await ipc.getWorkspace();
-        const relative = lspUriToRelativePath(item.hit.fsPath, ws.root ?? "");
-        if (relative !== null) requestOpenSymbol(relative, item.hit.line);
-      })();
+      void openWorkspaceLocation(item.hit.fsPath, item.hit.line);
     }
   };
 
@@ -506,7 +505,7 @@ export function QuickOpen(): ReactNode {
                   </span>
                   <span className="flex shrink-0 items-center gap-2 truncate font-mono text-[10px] opacity-70">
                     <span className="rounded bg-surface-overlay/60 px-1">{item.hit.line + 1}</span>
-                    {item.hit.fsPath.replace(/^file:\/+\//, "")}
+                    {item.hit.fsPath}
                   </span>
                 </button>
               </li>
