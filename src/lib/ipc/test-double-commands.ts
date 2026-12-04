@@ -1757,6 +1757,10 @@ export function testDoubleCommands(): CommandSet {
         totalTokens: 240,
         budgetTokens: 32768,
         pruneRecords: [],
+        cacheHitRatio: null,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        cacheSampledCalls: 0,
       };
       return ok(usage);
     },
@@ -1776,6 +1780,10 @@ export function testDoubleCommands(): CommandSet {
         totalTokens: 240,
         budgetTokens: 32768,
         pruneRecords: [],
+        cacheHitRatio: null,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        cacheSampledCalls: 0,
       };
       return ok(usage);
     },

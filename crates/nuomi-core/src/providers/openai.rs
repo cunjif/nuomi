@@ -8,7 +8,9 @@ use serde_json::{json, Value};
 
 use super::client::LlmProvider;
 use super::sse;
-use super::types::{ChatRequest, ChatResponse, MessageRole, StreamEvent, ToolCall, ToolDef, Usage};
+use super::types::{
+    CacheCapability, ChatRequest, ChatResponse, MessageRole, StreamEvent, ToolCall, ToolDef, Usage,
+};
 use super::{ensure_status, ProviderError};
 
 pub struct OpenAiCompatibleClient {
@@ -109,11 +111,13 @@ pub(crate) fn build_body(request: &ChatRequest, stream: bool) -> Value {
     if let Some(mt) = request.max_tokens {
         body["max_tokens"] = json!(mt);
     }
-    // OpenAI routes prompt caches by this key; the session lineage root
-    // (hermes cache-lineage) goes here.
-    if let Some(scope) = &request.cache_scope {
-        body["prompt_cache_key"] = json!(scope);
-    }
+    // `ChatRequest.cache_scope` is deliberately NOT put on the wire here.
+    // `prompt_cache_key` belongs to OpenAI's Responses API, not Chat
+    // Completions; sending it to /chat/completions is at best ignored and at
+    // worst rejected by strict validators. OpenAI-compatible endpoints cache
+    // the exact prompt prefix automatically, so a byte-stable prefix is the
+    // only requirement (ADR-0043). The lineage still travels in
+    // `ChatRequest.cache_scope` for audit and future compat-flagged endpoints.
     body
 }
 
@@ -262,6 +266,12 @@ impl LlmProvider for OpenAiCompatibleClient {
         "openai_compatible"
     }
 
+    /// Chat Completions caches the exact prompt prefix automatically; no
+    /// wire marker (and no retention hint) is needed or accepted.
+    fn cache_capability(&self) -> CacheCapability {
+        CacheCapability::AutomaticPrefix
+    }
+
     async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
         let response = self
             .http
@@ -334,15 +344,38 @@ mod tests {
     use crate::providers::types::ChatImagePart;
 
     #[test]
-    fn cache_scope_maps_to_prompt_cache_key_only_when_set() {
+    fn chat_completions_never_sends_prompt_cache_key() {
+        // ADR-0043: `prompt_cache_key` is a Responses API parameter. Sending
+        // it on /chat/completions is ignored or rejected, and automatic
+        // prefix caching needs no marker at all.
         let mut request = ChatRequest::simple("gpt", "sys", "hi");
         request.cache_scope = Some("lineage-root".into());
         let body = build_body(&request, false);
-        assert_eq!(body["prompt_cache_key"], "lineage-root");
+        assert!(body.get("prompt_cache_key").is_none());
 
         let request = ChatRequest::simple("gpt", "sys", "hi");
         let body = build_body(&request, false);
         assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn cache_capabilities_map_to_retention_hints() {
+        let openai = OpenAiCompatibleClient::new("http://localhost", "k");
+        assert_eq!(openai.cache_capability(), CacheCapability::AutomaticPrefix);
+        assert_eq!(
+            openai.cache_capability().retention(),
+            crate::providers::types::CacheRetention::None
+        );
+
+        let anthropic = crate::providers::AnthropicCompatibleClient::new("http://localhost", "k");
+        assert_eq!(
+            anthropic.cache_capability(),
+            CacheCapability::ExplicitBreakpoints(crate::providers::types::CacheRetention::Short)
+        );
+        assert_eq!(
+            anthropic.cache_capability().retention(),
+            crate::providers::types::CacheRetention::Short
+        );
     }
 
     #[test]

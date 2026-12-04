@@ -75,6 +75,12 @@ pub struct SessionContextUsage {
     pub total_tokens: i64,
     pub budget_tokens: i64,
     pub prune_records: Vec<steward_usage::PruneRecord>,
+    /// Provider-reported cache hit ratio (ADR-0043). `None` for ordinary
+    /// sessions, which do not persist `steward.llm_usage` events yet.
+    pub cache_hit_ratio: Option<f64>,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub cache_sampled_calls: i64,
 }
 
 impl From<steward_usage::StewardContextUsage> for SessionContextUsage {
@@ -91,6 +97,10 @@ impl From<steward_usage::StewardContextUsage> for SessionContextUsage {
             total_tokens: u.total_tokens,
             budget_tokens: u.budget_tokens,
             prune_records: u.prune_records,
+            cache_hit_ratio: u.cache_hit_ratio,
+            cache_read_tokens: u.cache_read_tokens,
+            cache_write_tokens: u.cache_write_tokens,
+            cache_sampled_calls: u.cache_sampled_calls,
         }
     }
 }
@@ -245,6 +255,10 @@ pub async fn get_session_context_usage(
                 total_tokens,
                 budget_tokens: CONTEXT_BUDGET_TOKENS as i64,
                 prune_records: Vec::new(),
+                cache_hit_ratio: None,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cache_sampled_calls: 0,
             })
         }
     }

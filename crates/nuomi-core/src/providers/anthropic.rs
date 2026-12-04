@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use super::client::LlmProvider;
 use super::sse;
 use super::types::{
-    CacheRetention, ChatRequest, ChatResponse, MessageRole, StreamEvent, ToolCall, Usage,
+    CacheCapability, CacheRetention, ChatRequest, ChatResponse, MessageRole, StreamEvent, ToolCall,
+    Usage,
 };
 use super::{ensure_status, ProviderError};
 
@@ -257,6 +258,12 @@ impl LlmProvider for AnthropicCompatibleClient {
         "anthropic_compatible"
     }
 
+    /// Anthropic needs explicit `cache_control` breakpoints; short TTL (5m)
+    /// matches interactive desktop cadence without paying the 1h write premium.
+    fn cache_capability(&self) -> CacheCapability {
+        CacheCapability::ExplicitBreakpoints(CacheRetention::Short)
+    }
+
     async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
         let response = self
             .http
@@ -443,5 +450,25 @@ mod tests {
         });
         assert_eq!(body, legacy);
         assert!(body["messages"][0]["content"].is_string());
+    }
+
+    #[test]
+    fn cache_marks_are_applied_only_when_retention_is_requested() {
+        // ADR-0043: a provider that reports `ExplicitBreakpoints(Short)`
+        // must actually see cache_control on the wire, while `None` keeps
+        // the legacy byte shape (verified above).
+        let mut request = ChatRequest::simple("claude", "sys", "hi");
+        request.cache_retention = CacheRetention::Short;
+        let body = build_body(&request, false);
+        assert!(body["system"].is_array());
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+
+        request.cache_retention = CacheRetention::Long;
+        let long = build_body(&request, false);
+        assert_eq!(long["system"][0]["cache_control"]["ttl"], "1h");
     }
 }

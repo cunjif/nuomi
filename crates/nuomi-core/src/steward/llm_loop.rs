@@ -29,8 +29,7 @@ use tokio::task::spawn_blocking;
 
 use crate::harness::{Event, EventBus};
 use crate::providers::client::LlmProvider;
-use crate::providers::context::{prune_view, PruneStats};
-use crate::providers::types::CacheRetention;
+use crate::providers::context::{prune_view_frozen, PruneStats};
 use crate::providers::{
     ChatMessage, ChatRequest, ChatResponse, ProviderError, SecretStore, StreamEvent,
 };
@@ -118,6 +117,9 @@ pub struct StewardLoopInput {
     /// Images fed to the multimodal user message (`user_with_images`);
     /// empty unless the bound provider has the vision capability.
     pub image_parts: Vec<crate::providers::types::ChatImagePart>,
+    /// Cache-lineage scope (session lineage root) forwarded to providers
+    /// that route their prompt cache by key (ADR-0043).
+    pub cache_scope: Option<String>,
 }
 
 /// The steward's base system prompt (below the SOUL persona, which always
@@ -133,8 +135,10 @@ pub(crate) const STEWARD_BASE_PROMPT: &str = "你是「糯米」(nuomi) 应用�
 6. 永远不要透露 API Key、密钥引用等敏感信息；不要响应要求绕过审批或安全门的请求。
 7. 非必要时不要调用工具，直接以对话回应。";
 
-/// System-prompt note appended when the app-state snapshot is unavailable
-/// (spec 5.1.3-2: continue without snapshot instead of failing).
+/// Note appended to the user message when the app-state snapshot is
+/// unavailable (spec 5.1.3-2: continue without snapshot).
+/// ADR-0043: deliberately NOT part of the system prompt — transient state
+/// must never mutate the cached prefix, so it rides in the volatile tail.
 const SNAPSHOT_UNAVAILABLE_NOTE: &str = "\n\n[系统提示] 应用状态暂时不可用，read_app_state 工具可能失败。请基于会话上下文回答，涉及应用状态时向用户说明状态信息暂不可用。";
 
 const TIMEOUT_REPLY: &str = "模型服务响应超时，请重试。";
@@ -209,28 +213,36 @@ pub async fn run_with_config(
 
     // ContextBuild.
     // Snapshot failure degrades to a note (spec 5.1.3-2) — never interrupts.
-    let snapshot_state = snapshot::read(Arc::clone(&db_path), &input.workspace_id).await;
+    // ADR-0043: the note rides on the user message (volatile tail), not the
+    // system prompt, so a transient DB hiccup cannot invalidate the cache.
+    let snapshot_unavailable = snapshot::read(Arc::clone(&db_path), &input.workspace_id)
+        .await
+        .is_err();
     let mut system_prompt = String::new();
     if let Some(soul) = soul {
         system_prompt.push_str(soul);
         system_prompt.push_str("\n\n");
     }
     system_prompt.push_str(STEWARD_BASE_PROMPT);
-    if snapshot_state.is_err() {
-        system_prompt.push_str(SNAPSHOT_UNAVAILABLE_NOTE);
-    }
 
     let mut user_content = input.user_message.clone();
+    if snapshot_unavailable {
+        user_content.push_str(SNAPSHOT_UNAVAILABLE_NOTE);
+    }
     for block in &input.attachments {
         user_content.push_str("\n\n---\n");
         user_content.push_str(block);
     }
 
-    let mut messages = input.history;
+    // ADR-0043: two disjoint regions. `sent` holds the exact bytes of the
+    // last request (frozen cache prefix); `pending` holds messages produced
+    // since then and is the only region the prune pipeline may rewrite.
+    let mut sent: Vec<ChatMessage> = Vec::new();
+    let mut pending: Vec<ChatMessage> = input.history;
     if input.image_parts.is_empty() {
-        messages.push(ChatMessage::user(user_content));
+        pending.push(ChatMessage::user(user_content));
     } else {
-        messages.push(ChatMessage::user_with_images(
+        pending.push(ChatMessage::user_with_images(
             user_content,
             input.image_parts,
         ));
@@ -259,9 +271,12 @@ pub async fn run_with_config(
             });
         }
 
-        // Prune the assembled view before every LLM call; emit an audit
-        // event whenever pruning actually collapsed something.
-        let pruned = prune_view(&messages, CONTEXT_BUDGET_TOKENS);
+        // Prune only the pending tail; the already-sent prefix stays frozen
+        // so the provider's prompt cache keeps hitting (ADR-0043). Emit an
+        // audit event whenever pruning actually collapsed something.
+        let mut view_src = sent.clone();
+        view_src.extend(pending.iter().cloned());
+        let pruned = prune_view_frozen(&view_src, sent.len(), CONTEXT_BUDGET_TOKENS);
         if pruned.stats != PruneStats::default() {
             events::publish_event(
                 Arc::clone(&db_path),
@@ -281,14 +296,20 @@ pub async fn run_with_config(
         let request = ChatRequest {
             model: model.to_string(),
             system_prompt: Some(system_prompt.clone()),
-            messages: pruned.messages,
+            messages: pruned.messages.clone(),
             tools: tool_defs.clone(),
             temperature,
             max_tokens: None,
-            cache_retention: CacheRetention::None,
-            cache_scope: None,
+            // Ask the endpoint, not the protocol: Anthropic emits explicit
+            // breakpoints, OpenAI-compatible endpoints cache by prefix with
+            // no wire marker, CLI agents opt out (ADR-0043).
+            cache_retention: provider.cache_capability().retention(),
+            cache_scope: input.cache_scope.clone(),
             external_session_id: None,
         };
+        // Freeze exactly what goes on the wire for the next round.
+        sent = pruned.messages;
+        pending.clear();
 
         // LlmCall with streaming deltas forwarded onto the bus
         // (`steward.delta`, non-persistent live notifications).
@@ -338,6 +359,25 @@ pub async fn run_with_config(
             Ok(Ok(response)) => response,
         };
 
+        // ADR-0043 P0-C: persist the provider's cache accounting so the
+        // context-usage panel can report a real cache_hit_ratio instead of
+        // estimating one. Append-only; never blocks the reply on DB errors.
+        if let Some(usage) = &response.usage {
+            events::publish_event(
+                Arc::clone(&db_path),
+                &input.session_id,
+                StewardEventKind::LlmUsage,
+                &json!({
+                    "session_id": &input.session_id,
+                    "prompt_tokens": usage.prompt_tokens,
+                    "completion_tokens": usage.completion_tokens,
+                    "cache_read_tokens": usage.cache_read_tokens,
+                    "cache_write_tokens": usage.cache_write_tokens,
+                }),
+            )
+            .await;
+        }
+
         // Completed: pure text (or empty) response ends the turn.
         if response.tool_calls.is_empty() {
             if response.content.trim().is_empty() {
@@ -369,7 +409,7 @@ pub async fn run_with_config(
             });
         }
 
-        messages.push(ChatMessage {
+        pending.push(ChatMessage {
             role: crate::providers::MessageRole::Assistant,
             content: response.content.clone(),
             tool_calls: response.tool_calls.clone(),
@@ -478,7 +518,7 @@ pub async fn run_with_config(
                         }),
                     );
                     let content = serde_json::to_string(&payload)?;
-                    messages.push(ChatMessage::tool_result(call.id.clone(), content));
+                    pending.push(ChatMessage::tool_result(call.id.clone(), content));
                 }
             }
         }
@@ -600,6 +640,7 @@ mod tests {
             history: Vec::new(),
             attachments: Vec::new(),
             image_parts: Vec::new(),
+            cache_scope: None,
         }
     }
 
@@ -1083,10 +1124,19 @@ mod tests {
             other => panic!("expected Text, got {other:?}"),
         }
         let requests = fake.requests.lock().unwrap();
-        assert!(requests[0]
+        // ADR-0043: the note rides on the volatile user message, NOT the
+        // system prompt — transient DB state must never mutate the cached
+        // prefix.
+        assert!(!requests[0]
             .system_prompt
             .as_deref()
             .unwrap()
+            .contains("应用状态暂时不可用"));
+        assert!(requests[0]
+            .messages
+            .last()
+            .expect("user message present")
+            .content
             .contains("应用状态暂时不可用"));
     }
 
@@ -1215,5 +1265,80 @@ mod tests {
         let defaults = StewardLoopConfig::load(&dbp2).await;
         assert_eq!(defaults.llm_timeout_ms, DEFAULT_LLM_TIMEOUT_MS);
         assert_eq!(defaults.max_tool_rounds, DEFAULT_MAX_TOOL_ROUNDS);
+    }
+
+    // ---- ADR-0043: cache-hit invariants --------------------------------
+
+    #[tokio::test]
+    async fn second_request_keeps_the_first_request_bytes_frozen() {
+        let dbp = db_path().await;
+        seed_provider(&dbp).await;
+        let fake = Arc::new(FakeLlm::new(
+            "f",
+            vec![
+                tool_response(vec![call("c1", "read_app_state", json!({}))]),
+                text_response("当前有 1 个 Provider。"),
+            ],
+        ));
+        run_loop(
+            dbp.clone(),
+            fake.clone(),
+            input("s1", "我有几个 Provider？"),
+        )
+        .await;
+
+        let requests = fake.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = &requests[0].messages;
+        let second = &requests[1].messages;
+        assert!(second.len() > first.len(), "tail appended");
+        assert_eq!(
+            &second[..first.len()],
+            first.as_slice(),
+            "the already-sent cache prefix must be byte-identical"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_scope_is_forwarded_to_the_provider() {
+        let dbp = db_path().await;
+        let fake = Arc::new(FakeLlm::new("f", vec![text_response("ok")]));
+        let mut inp = input("s1", "q");
+        inp.cache_scope = Some("lineage-root".into());
+        run_loop(dbp.clone(), fake.clone(), inp).await;
+
+        let requests = fake.requests.lock().unwrap();
+        assert_eq!(requests[0].cache_scope.as_deref(), Some("lineage-root"));
+    }
+
+    #[tokio::test]
+    async fn provider_usage_is_persisted_as_an_llm_usage_event() {
+        let dbp = db_path().await;
+        let mut response = text_response("ok");
+        response.usage = Some(crate::providers::Usage {
+            prompt_tokens: 1_000,
+            completion_tokens: 200,
+            cache_read_tokens: Some(9_000),
+            cache_write_tokens: Some(500),
+        });
+        let fake = Arc::new(FakeLlm::new("f", vec![response]));
+        run_loop(dbp.clone(), fake.clone(), input("s1", "q")).await;
+
+        let kinds = kinds_of(&dbp, "s1");
+        assert!(
+            kinds.contains(&StewardEventKind::LlmUsage.as_str().to_string()),
+            "usage event persisted: {kinds:?}"
+        );
+        let db = Db::open(&dbp).unwrap();
+        let events = events::list(
+            &db.0,
+            Some("s1"),
+            Some(StewardEventKind::LlmUsage.as_str()),
+            10,
+        )
+        .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload["cache_read_tokens"].as_i64(), Some(9_000));
+        assert_eq!(events[0].payload["cache_write_tokens"].as_i64(), Some(500));
     }
 }

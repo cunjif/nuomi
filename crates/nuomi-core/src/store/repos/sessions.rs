@@ -6,9 +6,12 @@ use crate::domain::{AgentRefKind, ConversationKind, Session};
 use crate::store::StoreError;
 
 pub fn insert(conn: &Connection, session: &Session) -> Result<(), StoreError> {
+    // ADR-0043: seed the cache-lineage root at creation. Provider prompt
+    // caches are scoped per session lineage; a generational compaction
+    // later rotates it to "{id}:gN" via `set_cache_scope`.
     conn.execute(
-        "INSERT INTO sessions (id, title, created_at, updated_at, kind, team_id, task_id, schedule_id, goal, main_agent_id, route_mode, whiteboard_route_mode)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO sessions (id, title, created_at, updated_at, kind, team_id, task_id, schedule_id, goal, main_agent_id, route_mode, whiteboard_route_mode, cache_scope)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             session.id,
             session.title,
@@ -22,6 +25,7 @@ pub fn insert(conn: &Connection, session: &Session) -> Result<(), StoreError> {
             session.main_agent_id,
             session.route_mode,
             session.whiteboard_route_mode,
+            session.id,
         ],
     )?;
     Ok(())
@@ -654,9 +658,8 @@ mod tests {
         conn
     }
 
-    /// Migration 0007 is pending registration in `store/migrations.rs`
-    /// (main session owns it), so make sure the column exists for tests.
-    /// Once registered this becomes a no-op.
+    /// Guard for test DBs created before migration 0007 was registered;
+    /// `migrations::run` normally supplies the column.
     fn ensure_cache_scope_column(conn: &Connection) {
         let has_column: i64 = conn
             .query_row(
@@ -731,10 +734,11 @@ mod tests {
     }
 
     #[test]
-    fn cache_scope_roundtrip_and_empty_means_unset() {
+    fn cache_scope_is_seeded_at_insert_and_rotates_via_set() {
         let conn = db();
         insert(&conn, &session("s1")).unwrap();
-        assert_eq!(cache_scope(&conn, "s1").unwrap(), None);
+        // ADR-0043: the session id is the lineage root from creation.
+        assert_eq!(cache_scope(&conn, "s1").unwrap(), Some("s1".into()));
         set_cache_scope(&conn, "s1", "lineage-root").unwrap();
         assert_eq!(
             cache_scope(&conn, "s1").unwrap(),

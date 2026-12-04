@@ -342,6 +342,9 @@
     "contextUsagePruneTitle": "压缩记录",
     "contextUsageNoPrune": "暂无压缩记录",
     "contextUsagePruneItem": "{{time}}：折叠 {{folded}} 条、去重 {{dedup}} 条、摘要 {{summarized}} 条结果 → {{tokens}} tokens",
+    "contextUsageCacheTitle": "Prompt 缓存命中",
+    "contextUsageCacheHit": "命中率 {{percent}}%（读取 {{read}} / 写入 {{write}} tokens，采样 {{calls}} 次调用）",
+    "contextUsageCacheNoData": "暂无缓存命中数据（服务端未回报用量）",
     "toolbar": {
       "voice": "语音输入",
       "functionMenu": "功能列表",

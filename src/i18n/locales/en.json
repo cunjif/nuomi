@@ -342,6 +342,9 @@
     "contextUsagePruneTitle": "Prune history",
     "contextUsageNoPrune": "No prune records yet",
     "contextUsagePruneItem": "{{time}}: folded {{folded}}, deduped {{dedup}}, summarized {{summarized}} results → {{tokens}} tokens",
+    "contextUsageCacheTitle": "Prompt cache hits",
+    "contextUsageCacheHit": "{{percent}}% hit rate ({{read}} read / {{write}} write tokens, {{calls}} calls sampled)",
+    "contextUsageCacheNoData": "No cache data yet (provider reported no usage)",
     "toolbar": {
       "voice": "Voice input",
       "functionMenu": "Function menu",

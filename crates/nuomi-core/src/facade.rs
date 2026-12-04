@@ -713,6 +713,19 @@ impl NuomiKernel {
         let effective_model = model.unwrap_or_else(|| self.model.clone());
         let overlay_role_id = overlay.as_ref().and_then(|ov| ov.role_id.clone());
         let overlay_memory_config = overlay.as_ref().and_then(|ov| ov.memory_config.clone());
+        // ADR-0043: scope the prompt cache to this session's lineage root
+        // (seeded in `sessions::insert`, rotated on generational compaction).
+        let cache_scope = {
+            let path = Arc::clone(&self.db_path);
+            let sid = session_id.to_string();
+            tokio::task::spawn_blocking(move || {
+                Db::open(&path)
+                    .ok()
+                    .and_then(|db| repos::sessions::cache_scope(&db.0, &sid).ok().flatten())
+            })
+            .await
+            .unwrap_or(None)
+        };
         let engine = LoopEngine::new(
             effective_provider,
             LoopConfig {
@@ -720,6 +733,7 @@ impl NuomiKernel {
                 external_session_id: external_session_id.clone(),
                 role_id: overlay_role_id.clone(),
                 session_id: Some(session_id.to_string()),
+                cache_scope,
                 ..LoopConfig::default()
             },
         )

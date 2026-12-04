@@ -376,6 +376,7 @@ impl LoopEngine {
                 .as_ref()
                 .map(|hook| hook(steps))
                 .unwrap_or_default();
+            let provider = turn_override.provider.as_ref().unwrap_or(&self.provider);
             let request = ChatRequest {
                 model: turn_override
                     .model
@@ -385,11 +386,12 @@ impl LoopEngine {
                 tools: defs.clone(),
                 temperature: turn_override.temperature,
                 max_tokens: turn_override.max_tokens,
-                cache_retention: Default::default(),
+                // ADR-0043: ask the effective endpoint (a turn hook may
+                // hot-swap it) instead of hardcoding None.
+                cache_retention: provider.cache_capability().retention(),
                 cache_scope: self.config.cache_scope.clone(),
                 external_session_id: self.config.external_session_id.clone(),
             };
-            let provider = turn_override.provider.as_ref().unwrap_or(&self.provider);
             // Mid-stream cancel: race the provider stream against the cancel
             // token. On cancel, `stream_once`'s future is dropped → the
             // provider stream is dropped → for CLI agents `kill_on_drop`

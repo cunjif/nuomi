@@ -7,6 +7,10 @@
 //! output collapse → tail cut under an approximate token budget (chars/4,
 //! an intentionally rough estimate) with tool_call/tool_result pairs kept
 //! atomic, folding the cut middle into one structured summary user message.
+//!
+//! ADR-0043: [`prune_view_frozen`] keeps an already-sent prefix byte-frozen
+//! so provider prompt caches stay valid. `prune_view` is the one-shot form
+//! with no frozen prefix.
 
 use std::collections::HashMap;
 
@@ -43,17 +47,52 @@ pub struct PrunedView {
 
 /// Prunes a message view to fit `budget_tokens` (approximate). See module
 /// docs for the pipeline stages and guarantees.
+///
+/// Equivalent to [`prune_view_frozen`] with no frozen prefix (a one-shot
+/// view): kept for callers that do not run a multi-turn cache-aware loop.
 pub fn prune_view(messages: &[ChatMessage], budget_tokens: usize) -> PrunedView {
+    prune_view_frozen(messages, 0, budget_tokens)
+}
+
+/// Prunes a send view while keeping an already-sent prefix **byte-frozen**
+/// (ADR-0043, cache-hit invariant 1).
+///
+/// `frozen_len` leading messages were sent in a previous request and are
+/// emitted verbatim, in order. Only the tail participates in
+/// `repair_message_sequence`, duplicate collapse, tail cut and folding —
+/// so no previously-cached message is ever rewritten when a new duplicate
+/// tool result arrives. Any fold summary is emitted *after* the frozen
+/// prefix, which keeps the cached prefix stable even when the summary is
+/// recomputed each turn (invariant 2).
+///
+/// When the frozen prefix alone no longer fits the budget, the whole view is
+/// rebuilt once via [`prune_view`]. That is an explicit cache rebuild — P1
+/// replaces it with a generational summary plus lineage rotation.
+pub fn prune_view_frozen(
+    messages: &[ChatMessage],
+    frozen_len: usize,
+    budget_tokens: usize,
+) -> PrunedView {
+    let frozen_len = frozen_len.min(messages.len());
+    let frozen = &messages[..frozen_len];
+
+    let frozen_tokens = approx_tokens(frozen);
+    if frozen_len > 0 && frozen_tokens >= budget_tokens {
+        return prune_view(messages, budget_tokens);
+    }
+
     let mut stats = PruneStats::default();
-    let mut view = repair_message_sequence(messages.to_vec());
-    collapse_duplicates(&mut view, &mut stats);
+    // The tail is repaired on its own: the frozen prefix is never merged
+    // into a new same-role neighbour, which would mutate its cached bytes.
+    let mut tail = repair_message_sequence(messages[frozen_len..].to_vec());
+    collapse_duplicates(&mut tail, &mut stats, frozen);
 
-    let groups = group_messages(&view);
-    let tail_start = select_tail(&groups, budget_tokens);
+    let tail_budget = budget_tokens.saturating_sub(frozen_tokens);
+    let groups = group_messages(&tail);
+    let tail_start = select_tail(&groups, tail_budget);
 
-    let mut out: Vec<ChatMessage> = Vec::new();
+    let mut out: Vec<ChatMessage> = frozen.to_vec();
     let mut folded: Vec<Vec<ChatMessage>> = Vec::new();
-    // Hoist system messages out of the fold region; fold the rest in order.
     for group in &groups[..tail_start] {
         if group.kind == GroupKind::System {
             out.extend(group.messages.iter().cloned());
@@ -70,7 +109,7 @@ pub fn prune_view(messages: &[ChatMessage], budget_tokens: usize) -> PrunedView 
         .collect();
     stats.folded_messages = folded.iter().map(Vec::len).sum();
 
-    out.extend(keep_within_budget(kept, budget_tokens, &mut stats));
+    out.extend(keep_within_budget(kept, tail_budget, &mut stats));
 
     let approx_tokens = approx_tokens(&out);
     PrunedView {
@@ -130,22 +169,40 @@ fn merge_into(repaired: &mut Vec<ChatMessage>, m: ChatMessage) {
 
 /// Replaces older copies of byte-identical tool output with a placeholder
 /// pointing at the message number of the newest copy (1-based, within the
-/// view produced by this pass).
-fn collapse_duplicates(view: &mut [ChatMessage], stats: &mut PruneStats) {
+/// returned view).
+///
+/// `frozen` is an already-sent prefix that must not be rewritten
+/// (ADR-0043). A tail result duplicating one of those copies is collapsed
+/// to a placeholder pointing *forward into the frozen prefix*, so no
+/// cached message ever changes.
+fn collapse_duplicates(view: &mut [ChatMessage], stats: &mut PruneStats, frozen: &[ChatMessage]) {
+    let mut kept_in_frozen: HashMap<String, usize> = HashMap::new();
+    for (i, m) in frozen.iter().enumerate() {
+        if m.role == MessageRole::Tool {
+            kept_in_frozen.insert(content_hash(&m.content), i + 1);
+        }
+    }
+
     let mut last_kept: HashMap<String, usize> = HashMap::new();
     for (i, m) in view.iter().enumerate() {
         if m.role == MessageRole::Tool {
-            last_kept.insert(content_hash(&m.content), i);
+            last_kept.insert(content_hash(&m.content), frozen.len() + i + 1);
         }
     }
+
     for (i, m) in view.iter_mut().enumerate() {
         if m.role != MessageRole::Tool {
             continue;
         }
         let hash = content_hash(&m.content);
-        if let Some(&kept_at) = last_kept.get(&hash) {
-            if kept_at != i {
-                m.content = format!("{DUPLICATE_PLACEHOLDER}{}]", kept_at + 1);
+        let own_number = frozen.len() + i + 1;
+        let kept_at = kept_in_frozen
+            .get(&hash)
+            .copied()
+            .or_else(|| last_kept.get(&hash).copied());
+        if let Some(kept_at) = kept_at {
+            if kept_at != own_number {
+                m.content = format!("{DUPLICATE_PLACEHOLDER}{kept_at}]");
                 stats.duplicates_collapsed += 1;
             }
         }
@@ -723,5 +780,97 @@ mod tests {
         assert!(summarized.content.starts_with("[read_file] read huge.log"));
         assert!(summarized.content.contains("(40,000 chars)"));
         assert!(view.approx_tokens <= 100 + 64, "{}", view.approx_tokens);
+    }
+
+    fn tool_cycle(call_id: &str, output: &str) -> Vec<ChatMessage> {
+        let mut asst = ChatMessage::assistant("calling");
+        asst.tool_calls.push(ToolCall {
+            id: call_id.into(),
+            name: "terminal".into(),
+            arguments: json!({}),
+        });
+        vec![asst, ChatMessage::tool_result(call_id, output)]
+    }
+
+    #[test]
+    fn frozen_prefix_survives_a_new_duplicate_tool_output() {
+        // A second identical tool result arrives in the tail. The one-shot
+        // pipeline would rewrite the OLD (already-sent) copy into a
+        // placeholder — a cache-prefix mutation. The frozen form must keep
+        // it byte-identical and collapse the NEW copy instead.
+        let mut msgs = vec![ChatMessage::system("sys"), ChatMessage::user("q")];
+        msgs.extend(tool_cycle("c1", "same output"));
+        let frozen_len = msgs.len();
+        msgs.extend(tool_cycle("c2", "same output"));
+
+        let one_shot = prune_view(&msgs, 10_000);
+        assert!(
+            one_shot.messages[frozen_len - 1]
+                .content
+                .contains("Duplicate tool output"),
+            "baseline: the old copy gets rewritten"
+        );
+
+        let view = prune_view_frozen(&msgs, frozen_len, 10_000);
+        assert_eq!(
+            &view.messages[..frozen_len],
+            &msgs[..frozen_len],
+            "already-sent prefix must be byte-identical"
+        );
+        let tail_dup = &view.messages[frozen_len + 1];
+        assert!(tail_dup.content.contains("Duplicate tool output"));
+        assert!(
+            tail_dup
+                .content
+                .contains(&format!("message #{}]", frozen_len)),
+            "placeholder points into the frozen prefix: {}",
+            tail_dup.content
+        );
+    }
+
+    #[test]
+    fn fold_summary_is_placed_after_the_frozen_prefix() {
+        let mut msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("first task"),
+            ChatMessage::assistant("ok"),
+        ];
+        let frozen_len = msgs.len();
+        msgs.extend(tool_cycle("c1", &big_result(600)));
+        msgs.extend(tool_cycle("c2", &big_result(600)));
+        msgs.push(ChatMessage::user("latest task"));
+
+        // Frozen prefix fits (100 tokens); the tail does not, so it folds.
+        let view = prune_view_frozen(&msgs, frozen_len, 100);
+        assert_eq!(
+            &view.messages[..frozen_len],
+            &msgs[..frozen_len],
+            "frozen prefix leads the view unchanged"
+        );
+        let summary_pos = view
+            .messages
+            .iter()
+            .position(|m| m.content.contains("## Goal"))
+            .expect("fold summary present");
+        assert!(
+            summary_pos >= frozen_len,
+            "summary must never sit in front of the cached prefix"
+        );
+    }
+
+    #[test]
+    fn frozen_prefix_beyond_budget_triggers_one_rebuild() {
+        let mut msgs = vec![ChatMessage::user("q")];
+        msgs.extend(tool_cycle("c1", &big_result(4_000)));
+        let frozen_len = msgs.len();
+        msgs.push(ChatMessage::user("latest"));
+        let view = prune_view_frozen(&msgs, frozen_len, 100);
+        // Rebuild is allowed to fold the old middle away (one cache miss),
+        // but it must still return a view within a bounded size.
+        assert!(view.approx_tokens <= 100 + 64, "{}", view.approx_tokens);
+        assert!(view
+            .messages
+            .iter()
+            .any(|m| m.role == MessageRole::User && m.content == "latest"));
     }
 }

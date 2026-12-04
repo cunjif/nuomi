@@ -157,6 +157,10 @@ pub struct Usage {
 }
 
 /// How long the provider should retain the prompt cache for a request.
+///
+/// Only multi-turn loops should request caching. One-shot classification /
+/// routing / handoff calls have a changing prompt and never read the entry
+/// back, so they leave this `None` (an Anthropic cache write costs 1.25x).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheRetention {
@@ -167,6 +171,34 @@ pub enum CacheRetention {
     Short,
     /// Long-lived cache (e.g. Anthropic 1h).
     Long,
+}
+
+/// What an endpoint can actually do with a prompt cache (ADR-0043).
+///
+/// This lives on the provider so callers stay vendor-agnostic: they ask
+/// `provider.cache_capability().retention()` instead of inspecting the
+/// protocol. `AutomaticPrefix` endpoints need no wire marker at all —
+/// a byte-stable prefix is the whole requirement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CacheCapability {
+    /// No caching requested (CLI agents, unknown endpoints).
+    #[default]
+    None,
+    /// Caches the exact prompt prefix automatically; no wire field needed
+    /// (OpenAI-compatible Chat Completions).
+    AutomaticPrefix,
+    /// Requires explicit `cache_control` breakpoints (Anthropic-compatible).
+    ExplicitBreakpoints(CacheRetention),
+}
+
+impl CacheCapability {
+    /// The retention hint callers should put on `ChatRequest`.
+    pub fn retention(self) -> CacheRetention {
+        match self {
+            Self::ExplicitBreakpoints(r) => r,
+            Self::None | Self::AutomaticPrefix => CacheRetention::None,
+        }
+    }
 }
 
 /// A fully-buffered model response.

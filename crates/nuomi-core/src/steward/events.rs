@@ -3,8 +3,8 @@
 //! All steward events use `aggregate_type = "steward"` and are append-only
 //! via `store::repos::events::append`. The original 17 event kinds match
 //! design.md §2.3.2.4 exactly; the steward agent loop (steward_workbench_v2
-//! design §2.1.3.1) adds `ToolCall`, `ToolResult`, `ContextPruned`, `Message`,
-//! `ReplyCompleted` and `ConfigChangeCancelled`; the degrade paths (spec
+//! design §2.1.3.1) adds `ToolCall`, `ToolResult`, `ContextPruned`, `LlmUsage`,
+//! `Message`, `ReplyCompleted` and `ConfigChangeCancelled`; the degrade paths (spec
 //! 5.1.3-1b/3b) add `LlmFailed` and `SafetyRefused`.
 //!
 //! `steward.delta` is the one non-persistent steward topic: live streaming
@@ -53,6 +53,7 @@ pub enum StewardEventKind {
     ToolCall,
     ToolResult,
     ContextPruned,
+    LlmUsage,
     Message,
     ReplyCompleted,
     ConfigChangeCancelled,
@@ -84,6 +85,7 @@ impl StewardEventKind {
             Self::ToolCall => "steward.tool_call",
             Self::ToolResult => "steward.tool_result",
             Self::ContextPruned => "steward.context_pruned",
+            Self::LlmUsage => "steward.llm_usage",
             Self::Message => "steward.message",
             Self::ReplyCompleted => "steward.reply_completed",
             Self::ConfigChangeCancelled => "steward.config_change_cancelled",
@@ -115,6 +117,7 @@ impl StewardEventKind {
             Self::ToolCall,
             Self::ToolResult,
             Self::ContextPruned,
+            Self::LlmUsage,
             Self::Message,
             Self::ReplyCompleted,
             Self::ConfigChangeCancelled,
@@ -295,10 +298,10 @@ mod tests {
     #[test]
     fn all_kinds_have_distinct_strings() {
         let kinds = StewardEventKind::all();
-        assert_eq!(kinds.len(), 25);
+        assert_eq!(kinds.len(), 26);
         let strs: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
         let unique: std::collections::HashSet<&str> = strs.iter().copied().collect();
-        assert_eq!(unique.len(), 25, "all 25 kind strings must be distinct");
+        assert_eq!(unique.len(), 26, "all 26 kind strings must be distinct");
     }
 
     #[test]
@@ -441,7 +444,7 @@ mod tests {
             log(&conn, "test", *kind, &json!({"kind": kind.as_str()})).unwrap();
         }
         let evts = list(&conn, Some("test"), None, 100).unwrap();
-        assert_eq!(evts.len(), 25);
+        assert_eq!(evts.len(), 26);
     }
 
     // T8-13: zero-intrusion verification

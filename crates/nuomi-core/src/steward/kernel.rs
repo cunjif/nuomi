@@ -347,6 +347,20 @@ pub async fn handle_message(
         Turn::Guidance => binding_guidance_reply(db_path.clone(), user_message, workspace_id).await,
         Turn::Loop(binding, attachments) => {
             let history = steward_history(db_path.clone(), session_id).await?;
+            // ADR-0043: the session's cache-lineage root scopes provider
+            // prompt caches (rotated to "{id}:gN" on a generational
+            // compaction). Unset falls back to the provider's default routing.
+            let cache_scope = {
+                let path = Arc::clone(&db_path);
+                let sid = session_id.to_string();
+                spawn_blocking(move || {
+                    Db::open(&path)
+                        .ok()
+                        .and_then(|db| sessions::cache_scope(&db.0, &sid).ok().flatten())
+                })
+                .await
+                .unwrap_or(None)
+            };
             let input = StewardLoopInput {
                 session_id: session_id.to_string(),
                 user_message: user_message.to_string(),
@@ -354,6 +368,7 @@ pub async fn handle_message(
                 history,
                 attachments: attachments.text_blocks,
                 image_parts: attachments.image_parts,
+                cache_scope,
             };
             llm_loop::run(
                 db_path.clone(),

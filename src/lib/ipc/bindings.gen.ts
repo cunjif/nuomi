@@ -2247,7 +2247,12 @@ export type ConfigSourceDto = { language: string; source: string }
 export type ConfigTargetInput = { targetType: string; targetId: string }
 export type ContextInjectionDto = { id: string; sessionId: string; type: string; refId: string | null; text: string | null; status: string; createdAt: number }
 export type ContextInjectionInput = { type: string; refId: string | null; text: string | null }
-export type ContextUsageDto = { sections: ContextUsageSectionDto[]; totalTokens: number; budgetTokens: number; pruneRecords: PruneRecordDto[] }
+export type ContextUsageDto = { sections: ContextUsageSectionDto[]; totalTokens: number; budgetTokens: number; pruneRecords: PruneRecordDto[]; 
+/**
+ * Provider-reported prompt-cache hit ratio (ADR-0043); `null` for
+ * sessions without reported LLM usage yet.
+ */
+cacheHitRatio: number | null; cacheReadTokens: number; cacheWriteTokens: number; cacheSampledCalls: number }
 export type ContextUsageSectionDto = { name: string; tokens: number }
 export type ConversationDetailDirectoryDto = { id: string; displayName: string; absPath: string; 
 /**
@@ -2801,7 +2806,12 @@ export type SourceProbeResultDto = {
  */
 kind: string; workspaceId: string | null; directoryId: string | null; relativePath: string | null; normalizedTarget: string | null; available: boolean }
 export type StewardAttachmentDto = { id: string; sessionId: string; seq: number | null; kind: string; name: string; mime: string; relPath: string; sizeBytes: number; sha256: string; createdAt: number }
-export type StewardContextUsageDto = { sections: StewardContextUsageSectionDto[]; totalTokens: number; budgetTokens: number; pruneRecords: StewardPruneRecordDto[] }
+export type StewardContextUsageDto = { sections: StewardContextUsageSectionDto[]; totalTokens: number; budgetTokens: number; pruneRecords: StewardPruneRecordDto[]; 
+/**
+ * Provider-reported prompt-cache hit ratio (ADR-0043); `null` until the
+ * first LLM usage event for this session.
+ */
+cacheHitRatio: number | null; cacheReadTokens: number; cacheWriteTokens: number; cacheSampledCalls: number }
 export type StewardContextUsageSectionDto = { 
 /**
  * `SystemPrompt` | `History` | `ToolResults`.

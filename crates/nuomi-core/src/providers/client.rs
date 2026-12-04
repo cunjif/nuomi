@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 
-use super::types::{ChatRequest, ChatResponse, StreamEvent};
+use super::types::{CacheCapability, ChatRequest, ChatResponse, StreamEvent};
 use super::ProviderError;
 
 /// A configured, ready-to-call LLM endpoint (protocol already bound).
@@ -11,6 +11,13 @@ use super::ProviderError;
 pub trait LlmProvider: Send + Sync {
     /// Stable identifier (usually the ProviderConfig id).
     fn id(&self) -> &str;
+
+    /// Prompt-cache capability of this endpoint (ADR-0043). Overridden by
+    /// clients that support caching; the default keeps wire bytes unchanged
+    /// for CLI agents, fakes and unknown endpoints.
+    fn cache_capability(&self) -> CacheCapability {
+        CacheCapability::None
+    }
 
     /// One-shot completion.
     async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError>;

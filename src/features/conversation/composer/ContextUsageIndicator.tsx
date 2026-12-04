@@ -104,6 +104,24 @@ export function ContextUsageIndicator({
               percent: Math.round(ratio * 100),
             })}
           </p>
+          {/* ADR-0043: provider-reported cache accounting, not an estimate. */}
+          <div className="mb-2 border-t border-ink-muted/20 pt-2">
+            <p className="mb-1 text-xs font-medium">{t("composer.contextUsageCacheTitle")}</p>
+            {data.cacheHitRatio === null ? (
+              <p className="text-xs text-ink-muted">
+                {t("composer.contextUsageCacheNoData")}
+              </p>
+            ) : (
+              <p className="text-xs text-ink-muted">
+                {t("composer.contextUsageCacheHit", {
+                  percent: Math.round(data.cacheHitRatio * 100),
+                  read: data.cacheReadTokens,
+                  write: data.cacheWriteTokens,
+                  calls: data.cacheSampledCalls,
+                })}
+              </p>
+            )}
+          </div>
           <div className="border-t border-ink-muted/20 pt-2">
             <p className="mb-1 text-xs font-medium">{t("composer.contextUsagePruneTitle")}</p>
             {data.pruneRecords.length === 0 ? (

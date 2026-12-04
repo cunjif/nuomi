@@ -27,6 +27,10 @@ const usage = (overrides?: Partial<ContextUsageDto>): ContextUsageDto => ({
       foldedMessages: 5,
     },
   ],
+  cacheHitRatio: null,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  cacheSampledCalls: 0,
   ...overrides,
 });
 
@@ -120,6 +124,33 @@ describe("ContextUsageIndicator — prune popup", () => {
     fireEvent.mouseDown(dialog.firstElementChild ?? dialog);
     expect(
       screen.getByRole("dialog", { name: "Context 压缩工作浮窗" }),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("ContextUsageIndicator — cache hit ratio (ADR-0043)", () => {
+  it("shows the no-data note when the provider reported no usage", async () => {
+    setup(usage());
+
+    fireEvent.click(await screen.findByRole("button", { name: "上下文用量" }));
+    await screen.findByRole("dialog", { name: "Context 压缩工作浮窗" });
+    expect(screen.getByText("暂无缓存命中数据（服务端未回报用量）")).toBeInTheDocument();
+  });
+
+  it("renders the provider-reported hit ratio and token counts", async () => {
+    setup(
+      usage({
+        cacheHitRatio: 0.83,
+        cacheReadTokens: 24_000,
+        cacheWriteTokens: 3_000,
+        cacheSampledCalls: 12,
+      }),
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "上下文用量" }));
+    await screen.findByRole("dialog", { name: "Context 压缩工作浮窗" });
+    expect(
+      screen.getByText(/命中率 83%（读取 24000 \/ 写入 3000 tokens，采样 12 次调用）/),
     ).toBeInTheDocument();
   });
 });

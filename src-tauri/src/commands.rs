@@ -10059,6 +10059,12 @@ pub struct StewardContextUsageDto {
     pub total_tokens: i64,
     pub budget_tokens: i64,
     pub prune_records: Vec<StewardPruneRecordDto>,
+    /// Provider-reported prompt-cache hit ratio (ADR-0043); `null` until the
+    /// first LLM usage event for this session.
+    pub cache_hit_ratio: Option<f64>,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub cache_sampled_calls: i64,
 }
 
 pub async fn impl_steward_get_context_usage(
@@ -10100,6 +10106,10 @@ pub async fn impl_steward_get_context_usage(
                 folded_messages: r.folded_messages,
             })
             .collect(),
+        cache_hit_ratio: usage.cache_hit_ratio,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        cache_sampled_calls: usage.cache_sampled_calls,
     })
 }
 
@@ -10169,6 +10179,12 @@ pub struct ContextUsageDto {
     pub total_tokens: i64,
     pub budget_tokens: i64,
     pub prune_records: Vec<PruneRecordDto>,
+    /// Provider-reported prompt-cache hit ratio (ADR-0043); `null` for
+    /// sessions without reported LLM usage yet.
+    pub cache_hit_ratio: Option<f64>,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub cache_sampled_calls: i64,
 }
 
 pub async fn impl_get_context_usage(
@@ -10208,6 +10224,10 @@ pub async fn impl_get_context_usage(
                 folded_messages: r.folded_messages,
             })
             .collect(),
+        cache_hit_ratio: usage.cache_hit_ratio,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        cache_sampled_calls: usage.cache_sampled_calls,
     })
 }
 

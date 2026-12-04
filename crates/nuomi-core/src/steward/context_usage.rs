@@ -17,6 +17,11 @@
 //!
 //! Prune records read `steward.context_pruned` events (when the prune
 //! happened and what it collapsed — PruneStats snapshot payload).
+//!
+//! Cache accounting (ADR-0043) reads `steward.llm_usage` events: the
+//! provider-reported `cache_read_tokens` / `cache_write_tokens` are the only
+//! trustworthy source for a cache_hit_ratio — `chars/4` estimation cannot
+//! see the provider's cache at all.
 
 use std::sync::Arc;
 
@@ -56,6 +61,31 @@ pub struct StewardContextUsage {
     pub budget_tokens: i64,
     /// Oldest first (append-only event order).
     pub prune_records: Vec<PruneRecord>,
+    /// Fraction of input tokens served from the provider's prompt cache,
+    /// aggregated over recent `steward.llm_usage` events. `None` when the
+    /// session has no reported usage yet (e.g. a CLI-agent-only session).
+    pub cache_hit_ratio: Option<f64>,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    /// Number of LLM calls that contributed to the cache figures.
+    pub cache_sampled_calls: i64,
+}
+
+/// Ratio of input tokens served from the provider cache.
+///
+/// `cache_write_tokens: Some(_)` marks Anthropic, whose `input_tokens`
+/// excludes both cache reads and cache writes; OpenAI-compatible
+/// `prompt_tokens` already includes the cached portion, so its denominator
+/// is just `prompt_tokens`.
+fn cache_hit_ratio(prompt: i64, read: i64, write: Option<i64>) -> f64 {
+    let total = match write {
+        Some(w) => prompt + read + w,
+        None => prompt.max(read),
+    };
+    if total <= 0 {
+        return 0.0;
+    }
+    (read as f64 / total as f64).clamp(0.0, 1.0)
 }
 
 /// Aggregates the context usage of one steward session.
@@ -84,13 +114,19 @@ pub async fn get_context_usage(
             Some(StewardEventKind::ContextPruned.as_str()),
             EVENT_SCAN_LIMIT,
         )?;
+        let usages = events::list(
+            conn,
+            Some(&session_id),
+            Some(StewardEventKind::LlmUsage.as_str()),
+            EVENT_SCAN_LIMIT,
+        )?;
         let soul = settings::read_soul_override(conn);
-        Ok((tools, prunes, soul))
+        Ok((tools, prunes, usages, soul))
     })
     .await
     .map_err(|e| StewardError::Store(format!("join error: {e}")))??;
 
-    let (tool_records, prune_records_raw, soul) = tool_records;
+    let (tool_records, prune_records_raw, usage_records, soul) = tool_records;
 
     let system_prompt_len = soul.map(|s| s.len()).unwrap_or(0) + STEWARD_BASE_PROMPT.len();
     let history_len: usize = history.iter().map(|m| m.text.len()).sum();
@@ -137,11 +173,47 @@ pub async fn get_context_usage(
         });
     }
 
+    // ADR-0043: aggregate provider-reported cache accounting. The write
+    // field distinguishes Anthropic (input_tokens excludes cache traffic)
+    // from OpenAI-compatible (prompt_tokens includes it).
+    let mut prompt_sum: i64 = 0;
+    let mut read_sum: i64 = 0;
+    let mut write_sum: i64 = 0;
+    let mut sampled_calls: i64 = 0;
+    let mut saw_write_field = false;
+    for e in &usage_records {
+        let p = &e.payload;
+        prompt_sum += p.get("prompt_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        read_sum += p
+            .get("cache_read_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        write_sum += p
+            .get("cache_write_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        saw_write_field |= p.get("cache_write_tokens").is_some_and(|v| !v.is_null());
+        sampled_calls += 1;
+    }
+    let cache_hit_ratio = if sampled_calls == 0 {
+        None
+    } else {
+        Some(cache_hit_ratio(
+            prompt_sum,
+            read_sum,
+            saw_write_field.then_some(write_sum),
+        ))
+    };
+
     Ok(StewardContextUsage {
         sections,
         total_tokens,
         budget_tokens: CONTEXT_BUDGET_TOKENS as i64,
         prune_records,
+        cache_hit_ratio,
+        cache_read_tokens: read_sum,
+        cache_write_tokens: write_sum,
+        cache_sampled_calls: sampled_calls,
     })
 }
 
@@ -299,5 +371,75 @@ mod tests {
         assert_eq!(rec.results_summarized, 3);
         assert_eq!(rec.folded_messages, 5);
         assert!(rec.occurred_at > 0);
+    }
+
+    #[test]
+    fn hit_ratio_uses_the_right_denominator_per_protocol() {
+        // Anthropic: input_tokens EXCLUDES cache reads/writes.
+        assert!((cache_hit_ratio(1000, 9000, Some(1000)) - 0.8181).abs() < 0.001);
+        // OpenAI-compatible: prompt_tokens ALREADY includes the cached part.
+        assert!((cache_hit_ratio(10_000, 9_000, None) - 0.9).abs() < 0.001);
+        // No input tokens reported → no ratio noise.
+        assert_eq!(cache_hit_ratio(0, 0, Some(0)), 0.0);
+    }
+
+    #[tokio::test]
+    async fn cache_accounting_reads_llm_usage_events() {
+        let dbp = db_path().await;
+        {
+            let db = Db::open(&dbp).unwrap();
+            seed_steward_session(&db.0, "s3");
+            log(
+                &db.0,
+                "s3",
+                StewardEventKind::LlmUsage,
+                &json!({
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 200,
+                    "cache_read_tokens": 9000,
+                    "cache_write_tokens": 1000,
+                }),
+            )
+            .unwrap();
+            log(
+                &db.0,
+                "s3",
+                StewardEventKind::LlmUsage,
+                &json!({
+                    "prompt_tokens": 500,
+                    "completion_tokens": 100,
+                    "cache_read_tokens": 4500,
+                    "cache_write_tokens": 500,
+                }),
+            )
+            .unwrap();
+            // Another session must not leak in.
+            log(
+                &db.0,
+                "s9",
+                StewardEventKind::LlmUsage,
+                &json!({"prompt_tokens": 1, "cache_read_tokens": 999999}),
+            )
+            .unwrap();
+        }
+
+        let usage = get_context_usage(dbp, "s3").await.unwrap();
+        assert_eq!(usage.cache_sampled_calls, 2);
+        assert_eq!(usage.cache_read_tokens, 13_500);
+        assert_eq!(usage.cache_write_tokens, 1_500);
+        let ratio = usage.cache_hit_ratio.expect("ratio present");
+        assert!((ratio - 0.8181).abs() < 0.001, "{ratio}");
+    }
+
+    #[tokio::test]
+    async fn cache_hit_ratio_is_none_without_usage_events() {
+        let dbp = db_path().await;
+        {
+            let db = Db::open(&dbp).unwrap();
+            seed_steward_session(&db.0, "s4");
+        }
+        let usage = get_context_usage(dbp, "s4").await.unwrap();
+        assert_eq!(usage.cache_hit_ratio, None);
+        assert_eq!(usage.cache_sampled_calls, 0);
     }
 }
