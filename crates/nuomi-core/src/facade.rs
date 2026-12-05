@@ -252,6 +252,24 @@ impl NuomiKernel {
             "kernel database boot complete (open + migrations)"
         );
 
+        // ADR-0043 P3: bounded artifact storage. Best-effort background GC of
+        // offloaded tool outputs older than 30 days; never blocks boot.
+        {
+            let artifact_db = db_path.clone();
+            tokio::spawn(async move {
+                let removed = tokio::task::spawn_blocking(move || {
+                    let store =
+                        crate::steward::artifact_store::ArtifactStore::beside_db(&artifact_db);
+                    store.gc(30 * 86_400_000).unwrap_or(0)
+                })
+                .await
+                .unwrap_or(0);
+                if removed > 0 {
+                    tracing::info!(removed, "artifact gc removed stale tool outputs");
+                }
+            });
+        }
+
         let model = match &config.provider {
             ProviderSource::Endpoint(ep) => ep.model.clone(),
             ProviderSource::Fake(_) => "fake-model".to_string(),

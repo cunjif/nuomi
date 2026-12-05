@@ -1,6 +1,6 @@
 # ADR 0043: 缓存优先的上下文管理（Cache-First Context Manager）
 
-- **状态**: Accepted；P0-A/B/C（2026-12-04）、P1（2026-12-05）、P2（2026-12-05）、P3（2026-12-05）均已交付
+- **状态**: Accepted；P0-A/B/C（2026-12-04）、P1/P2/P3/P4（2026-12-05）均已交付
 - **日期**: 2026-12-04
 - **决策者**: user + core-engineer / bridge-engineer
 - **依据**: `docs/research/agent-context-management-2025-2026.md`（§3.3 缓存纪律、§4.1 dsh surface replace、§4.2/4.3 Claude Code / Codex、§7 nuomi 映射）
@@ -99,6 +99,14 @@ OpenAI 兼容:      hit = cache_read / prompt_tokens                            
 
 **摘要精化**（`compact::refine_summary`）：默认关闭（`app_settings` 键 `steward.compaction.llm_refine`）。开启且 provider 为原生端点时，用本地摘要作草稿请求一次精化；失败或空回复保留本地摘要；精化结果必须**再过一遍四道质量门**才替换。CLI 端点不参与（`complete` 会起进程）。
 
+### 8. P4：容量治理（已实现）
+
+**Artifact 自动 GC**：`ArtifactStore::gc(max_age_ms)` 按文件 mtime 删除过期 `.txt` 并清理空 session 目录；`facade::boot` 后台跑一次 30 天 GC（不阻塞启动）。`clear_messages` 清空历史后调用 `clear_session`——artifact handle 指向的历史已不可解析，必须一并删除。
+
+**记忆保留改为软失效**：`remember` 的 retention 逻辑从 `DELETE` 改为 `retire_before`（写 `valid_to`），保留双时态历史；超过「retention 窗口 + 30 天宽限」的已失效行才由 `purge_invalidated_before` 硬清理（有界存储）。`enforce_retention` 返回 `(retired, purged)`。
+
+**精确去重整合**：`dedup_active` 对 `(content, role, kind)` 相同的有效行只保留最新（最大 rowid），其余 `invalidate`；`MemoryService::consolidate` 暴露。语义合并仍交给写路径的 LLM 决策，后台只做完全相同的保守去重。
+
 ## 落地路线
 
 | 优先级 | 内容 | 本次交付 |
@@ -109,6 +117,7 @@ OpenAI 兼容:      hit = cache_read / prompt_tokens                            
 | **P1** | `TokenMeter`（provider usage 优先 / chars/4 回退）+ `should_compact`（BodyAfterPrefix、输出预留、递归守卫、熔断、snip_freed）；`ToolDef.reproducible` 可遗忘白名单；结构化九段式/handoff 摘要 + 迭代 + 本地 PTL；`commit_compaction` 四道质量门；`compact_surface` 成本阶梯（L1 占位符 → L3 摘要 → L4 头尾保留）；代际提交 + lineage 轮换 + `steward.compaction` 事件 | ✅ |
 | **P2** | HandoffEnvelope + distill（≤1.5K）、子 Agent 独立 lineage `{run}:g0:{child}`、steward 跨轮重放 tool_call/tool_result、记忆分层（working/episodic/semantic）+ 双时态（migration 0051 + `invalidate`） | ✅ |
 | **P3** | 真实 ArtifactStore（落盘 + `read_artifact` JIT）+ 记忆写入 LLM 决策（候选存在才调用、失败降级 ADD）+ 可选摘要精化（开关默认关、精化后重过质量门） | ✅ |
+| **P4** | 容量治理：artifact 30 天 GC + 清空历史删 artifacts；记忆 retention 改软失效 + 宽限后 purge；精确内容去重整合 | ✅ |
 
 **P0-A 与 P0-B 必须同批**：只开缓存而不停止前缀重写，命中率会在超预算瞬间跌回 0。
 
@@ -125,7 +134,7 @@ OpenAI 兼容:      hit = cache_read / prompt_tokens                            
 - Anthropic 默认 5 分钟 TTL 与桌面交互节奏需实测，`Long`(1h, 2× 写入费) 不默认启用。
 - ~~steward 的 `steward_history` 只重放 user/assistant 文本~~ → P2 已由 `steward_timeline` 补齐工具轮重放。
 - P3 已把三项遗留落实：真实 artifact 落盘（`read_artifact` JIT）、记忆写入的 LLM 决策（候选存在才调用，失败一律降级 ADD）、可选的摘要精化（默认关闭，精化后再过四道门）。
-- 剩余可选增强（不阻塞）：记忆的向量检索、写决策的离线批量重写、artifact 的自动清理（当前按 session 目录保留，靠后续 GC 处理）。
+- 剩余可选增强（不阻塞）：记忆的**向量检索**需要新增 embedding 模型配置（domain + IPC + Settings UI）、`LlmProvider::embed` 能力与向量存储，属于独立功能，需单独 ADR 与用户确认（会引入外部 embedding API 成本）；写决策的离线批量语义合并同理。
 - 记忆写决策引入了一次 LLM 调用（仅当召回相似候选时）；若成本敏感，可在 `MemoryService` 调用点前置判断或改为后台批处理。
 - `HandoffEnvelope.cache_scope` 已随信封传递；真正把它注入 `ChatRequest` 的仍是 executor / session 层——team/dev_team 走独立 session，天然隔离。
 - 不以「压缩率」为 KPI；看 `cache_hit_ratio`、`success/token`、`compaction survival`。

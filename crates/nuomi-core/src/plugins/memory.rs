@@ -7,7 +7,6 @@ use crate::harness::{Context, HarnessError, Plugin};
 use crate::store::repos;
 use crate::store::StoreError;
 use async_trait::async_trait;
-use rusqlite::params;
 
 use super::super::domain;
 
@@ -101,18 +100,20 @@ impl MemoryService {
             let entry = entry.clone();
             move |c| -> Result<(), StoreError> {
                 repos::memory::insert(c, &entry)?;
-                // Enforce retention in the same connection: delete entries
-                // older than the policy's retention window. The policy is
-                // read live from app_settings so settings changes take
-                // effect without a restart (ADR 0019 decision 4).
+                // Retention: soft-retire entries older than the policy's
+                // window instead of deleting them (ADR-0043 P3 — bitemporal
+                // history must stay answerable). The policy is read live from
+                // app_settings so changes take effect without a restart
+                // (ADR 0019 decision 4).
                 let retention_days = policy_override
                     .map(|p| p.retention_days)
                     .unwrap_or_else(|| load_memory_policy(c).retention_days);
                 let cutoff = domain::now_ms() - (retention_days as i64) * 86_400_000;
-                let _ = c.execute(
-                    "DELETE FROM memory_entries WHERE created_at < ?1",
-                    params![cutoff],
-                );
+                let _ = repos::memory::retire_before(c, cutoff);
+                // Bound storage: purge rows invalid for a long time (the
+                // retention window plus a 30-day grace period).
+                let purge_cutoff = cutoff - 30 * 86_400_000;
+                let _ = repos::memory::purge_invalidated_before(c, purge_cutoff);
                 Ok(())
             }
         })
@@ -192,18 +193,25 @@ impl MemoryService {
             .await
     }
 
-    /// Deletes memory entries older than `retention_days`.
-    /// Returns the number of rows deleted.
-    pub async fn enforce_retention(&self, retention_days: u32) -> Result<u64, StoreError> {
+    /// Applies the retention policy: soft-retires entries older than
+    /// `retention_days`, then hard-purges rows that have been invalid for
+    /// longer than a 30-day grace period. Returns (retired, purged).
+    pub async fn enforce_retention(&self, retention_days: u32) -> Result<(u64, u64), StoreError> {
         let cutoff = domain::now_ms() - (retention_days as i64) * 86_400_000;
+        let purge_cutoff = cutoff - 30 * 86_400_000;
         self.with_db(move |c| {
-            let n = c.execute(
-                "DELETE FROM memory_entries WHERE created_at < ?1",
-                params![cutoff],
-            )?;
-            Ok(n as u64)
+            let retired = repos::memory::retire_before(c, cutoff)?;
+            let purged = repos::memory::purge_invalidated_before(c, purge_cutoff)?;
+            Ok((retired, purged))
         })
         .await
+    }
+
+    /// Consolidates exact duplicates: the newest active row per
+    /// (content, role, kind) survives, older copies are invalidated.
+    /// Returns the number of rows invalidated.
+    pub async fn consolidate(&self) -> Result<u64, StoreError> {
+        self.with_db(repos::memory::dedup_active).await
     }
 }
 

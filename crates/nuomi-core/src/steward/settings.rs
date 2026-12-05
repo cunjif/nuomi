@@ -621,6 +621,10 @@ pub async fn clear_messages(db_path: Arc<str>, session_id: &str) -> Result<(), S
         )?;
 
         tx.commit()?;
+        // ADR-0043 P3: artifacts point into the history we just cleared, so
+        // their handles are no longer resolvable — drop this session's files.
+        let _ =
+            super::artifact_store::ArtifactStore::beside_db(&db_path).clear_session(&session_id);
         Ok(())
     })
     .await

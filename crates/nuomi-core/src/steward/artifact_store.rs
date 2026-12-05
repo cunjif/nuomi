@@ -75,6 +75,63 @@ impl ArtifactStore {
             .unwrap_or(false)
     }
 
+    /// Removes every artifact of one session (called when the conversation
+    /// history they point into is cleared or the session is deleted).
+    /// Returns the number of files removed.
+    pub fn clear_session(&self, session_id: &str) -> Result<usize, String> {
+        let dir = self.session_dir(session_id);
+        if !dir.starts_with(&self.root) || !dir.is_dir() {
+            return Ok(0);
+        }
+        let files = count_txt_files(&dir);
+        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(files)
+    }
+
+    /// Bounded storage: deletes `.txt` artifacts whose mtime is older than
+    /// `max_age_ms` and removes session directories that end up empty.
+    /// Returns the number of files removed.
+    pub fn gc(&self, max_age_ms: i64) -> Result<usize, String> {
+        let cutoff = crate::domain::now_ms().saturating_sub(max_age_ms);
+        let sessions = match std::fs::read_dir(&self.root) {
+            Ok(rd) => rd,
+            Err(_) => return Ok(0), // nothing has been offloaded yet
+        };
+        let mut removed = 0usize;
+        for entry in sessions.flatten() {
+            let dir = entry.path();
+            if !dir.starts_with(&self.root) || !dir.is_dir() {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let path = f.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("txt") {
+                    continue;
+                }
+                let Ok(modified) = f.metadata().and_then(|m| m.modified()) else {
+                    continue;
+                };
+                let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH) else {
+                    continue;
+                };
+                if (since_epoch.as_millis() as i64) < cutoff && std::fs::remove_file(&path).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+            let empty = std::fs::read_dir(&dir)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+            if empty {
+                let _ = std::fs::remove_dir(&dir);
+            }
+        }
+        Ok(removed)
+    }
+
     /// Pages `limit` characters starting at `offset`. Returns the chunk and
     /// the total character count so the caller can report `has_more`.
     pub fn read(
@@ -91,6 +148,16 @@ impl ArtifactStore {
         let take = limit.max(1).min(total - start);
         Ok((full.chars().skip(start).take(take).collect(), total))
     }
+}
+
+fn count_txt_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|f| f.path().extension().and_then(|e| e.to_str()) == Some("txt"))
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 /// Keeps only `[A-Za-z0-9_-]`; everything else becomes `_`. This is the
@@ -151,6 +218,36 @@ mod tests {
         let (_d, s) = store();
         assert!(!s.exists("s1", "nope"));
         assert!(s.read("s1", "nope", 0, 10).is_err());
+    }
+
+    #[test]
+    fn gc_removes_expired_files_and_keeps_fresh_ones() {
+        let (_d, s) = store();
+        s.put("s1", "old", "x").unwrap();
+        s.put("s1", "fresh", "y").unwrap();
+        let old_path = s.root().join("s1").join("old.txt");
+        let backdated = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old_path)
+            .unwrap()
+            .set_modified(backdated)
+            .unwrap();
+
+        let removed = s.gc(86_400_000).unwrap(); // 1 day
+        assert_eq!(removed, 1);
+        assert!(!s.exists("s1", "old"));
+        assert!(s.exists("s1", "fresh"));
+    }
+
+    #[test]
+    fn clear_session_removes_only_that_session() {
+        let (_d, s) = store();
+        s.put("s1", "a", "x").unwrap();
+        s.put("s2", "b", "y").unwrap();
+        assert_eq!(s.clear_session("s1").unwrap(), 1);
+        assert!(!s.exists("s1", "a"));
+        assert!(s.exists("s2", "b"));
     }
 
     #[test]

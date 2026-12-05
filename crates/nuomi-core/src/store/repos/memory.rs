@@ -212,6 +212,46 @@ pub fn invalidate(conn: &Connection, id: &str, at: i64) -> Result<bool, StoreErr
     Ok(n > 0)
 }
 
+/// Retirement for the retention policy: soft-invalidates rows created before
+/// `cutoff` instead of deleting them (ADR-0043 P3 keeps bitemporal history).
+pub fn retire_before(conn: &Connection, cutoff: i64) -> Result<u64, StoreError> {
+    let now = crate::domain::now_ms();
+    let n = conn.execute(
+        "UPDATE memory_entries SET valid_to = ?2, updated_at = ?2
+         WHERE created_at < ?1 AND valid_to IS NULL",
+        params![cutoff, now],
+    )?;
+    Ok(n as u64)
+}
+
+/// Hard-deletes rows that have already been invalid for longer than
+/// `cutoff` — bounded storage without losing the still-queryable window.
+pub fn purge_invalidated_before(conn: &Connection, cutoff: i64) -> Result<u64, StoreError> {
+    let n = conn.execute(
+        "DELETE FROM memory_entries WHERE valid_to IS NOT NULL AND valid_to < ?1",
+        params![cutoff],
+    )?;
+    Ok(n as u64)
+}
+
+/// Keeps only the newest active row per (content, role, kind) and invalidates
+/// the older duplicates. Exact-content dedup is intentionally conservative:
+/// semantic merging belongs to the write decision, not to a background pass.
+pub fn dedup_active(conn: &Connection) -> Result<u64, StoreError> {
+    let now = crate::domain::now_ms();
+    let n = conn.execute(
+        "UPDATE memory_entries SET valid_to = ?1, updated_at = ?1
+         WHERE valid_to IS NULL
+           AND rowid NOT IN (
+             SELECT MAX(rowid) FROM memory_entries
+             WHERE valid_to IS NULL
+             GROUP BY content, COALESCE(role_id, ''), kind
+           )",
+        params![now],
+    )?;
+    Ok(n as u64)
+}
+
 fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
     let tags: String = row.get(3)?;
     Ok(MemoryEntry {
@@ -446,6 +486,51 @@ mod tests {
             )
             .unwrap();
         assert_eq!(raw, (5, 20));
+    }
+
+    #[test]
+    fn retire_before_soft_invalidates_without_deleting() {
+        let conn = db();
+        insert(&conn, &entry("old", "old fact", &[], false, 1)).unwrap();
+        insert(&conn, &entry("new", "new fact", &[], false, 100)).unwrap();
+        assert_eq!(retire_before(&conn, 50).unwrap(), 1);
+        assert!(search(&conn, Some("old"), None, None, 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(search(&conn, Some("new"), None, None, 10).unwrap().len(), 1);
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM memory_entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2, "history rows stay");
+    }
+
+    #[test]
+    fn purge_only_removes_long_invalid_rows() {
+        let conn = db();
+        insert(&conn, &entry("a", "a", &[], false, 1)).unwrap();
+        assert!(invalidate(&conn, "a", 10).unwrap());
+        assert_eq!(purge_invalidated_before(&conn, 20).unwrap(), 1);
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM memory_entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn dedup_active_keeps_the_newest_copy() {
+        let conn = db();
+        insert(&conn, &entry("d1", "same fact", &[], false, 1)).unwrap();
+        insert(&conn, &entry("d2", "same fact", &[], false, 2)).unwrap();
+        insert(&conn, &entry("d3", "other", &[], false, 3)).unwrap();
+        assert_eq!(dedup_active(&conn).unwrap(), 1);
+        let ids: Vec<String> = list(&conn, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(ids.contains(&"d2".to_string()));
+        assert!(ids.contains(&"d3".to_string()));
+        assert!(!ids.contains(&"d1".to_string()));
     }
 
     #[test]
