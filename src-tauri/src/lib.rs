@@ -189,6 +189,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         tauri_cmds::stop_conversation,
         tauri_cmds::remember_memory,
         tauri_cmds::recall_memory,
+        tauri_cmds::memory_embedding_coverage,
         tauri_cmds::list_memory,
         tauri_cmds::delete_memory,
         tauri_cmds::revoke_preference,
@@ -518,11 +519,17 @@ pub fn cleanup_old_logs(log_dir: &std::path::Path, keep_days: u64) -> usize {
 /// `$` which makes `app.emit` fail for every notification — the sanitized
 /// tail rides as the event name while the original method stays in the
 /// payload for consumers that need to filter on it.
+///
+/// A leading `/` is trimmed after filtering because the caller prefixes
+/// `lsp://`: keeping it would emit `lsp:///progress`, whose empty authority
+/// segment Tauri rejects. Inner slashes (`textDocument/publishDiagnostics`)
+/// stay, as the prefix needs exactly one separator.
 fn event_name_part(method: &str) -> String {
-    method
+    let filtered: String = method
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | ':' | '_'))
-        .collect()
+        .collect();
+    filtered.trim_start_matches('/').to_string()
 }
 
 fn install_panic_hook() {
