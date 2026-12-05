@@ -1,6 +1,6 @@
 # ADR 0043: 缓存优先的上下文管理（Cache-First Context Manager）
 
-- **状态**: Accepted；P0-A/B/C 已交付（2026-12-04），P1 已交付（2026-12-05）
+- **状态**: Accepted；P0-A/B/C 已交付（2026-12-04），P1 已交付（2026-12-05），P2 已交付（2026-12-05）
 - **日期**: 2026-12-04
 - **决策者**: user + core-engineer / bridge-engineer
 - **依据**: `docs/research/agent-context-management-2025-2026.md`（§3.3 缓存纪律、§4.1 dsh surface replace、§4.2/4.3 Claude Code / Codex、§7 nuomi 映射）
@@ -81,9 +81,15 @@ OpenAI 兼容:      hit = cache_read / prompt_tokens                            
 - `context_usage` 聚合最近 500 条，产出 `cache_hit_ratio`（无事件时为 `None`，UI 显示「暂无数据」而非伪造 0%）、`cache_read_tokens`、`cache_write_tokens`、`cache_sampled_calls`；
 - `ContextUsageDto` / `StewardContextUsageDto` 增字段，按契约先行规则同批重生成 bindings + 更新前端指示条与 test-double。
 
-### 6. 多 Agent（P2）
+### 6. 多 Agent 与记忆分层（P2 已实现）
 
-每个子 Agent 独立 lineage（`{run}:g0:{child_id}`），避免并行 bucket 互踩；handoff 信封带 objective/constraints/decisions/artifacts/open_questions/provenance，回传 ≤1.5K 蒸馏结果；压缩只发生在交接边界；WhiteBoard 只共享目标/计划/产物，不回传完整轨迹。
+**Handoff 信封**（`orchestrator/delegation.rs`）：`HandoffEnvelope` 带 objective / constraints / decisions / artifacts / open_questions / provenance / return_format / cache_scope；`render(budget)` 生成受预算约束的子任务前缀。`DistilledResult` 承载 findings / evidence / decisions / open_questions / artifacts，`distill(raw, format)` 优先结构化 JSON、否则按段落转 findings，`clamp` 强制 ≤ `max_tokens`（默认 1500）。父 Agent 只看到结论与指针，完整轨迹留给审计。
+
+**子 Agent 独立 lineage**：`HandoffEnvelope::child_lineage(run, child) = "{run}:g0:{child}"`；`DelegationBroker::start` 在信封未指定 scope 时自动填入 `{run}:g0:{task_id}`，fan-out 兄弟不会共享缓存 bucket。team/dev_team 的子任务另由独立 session 提供天然隔离。
+
+**跨轮工具重放**：`steward_timeline`（`steward/kernel.rs`）把 `steward.tool_call` / `steward.tool_result` 按 seq 重放成 `assistant(tool_calls)` + tool 消息，`steward_history` 改用它；UI 的 `list_session_messages` 保持纯文本。这消除了「上一轮有工具调用 → 跨轮前缀在工具结果处分叉」的缓存断点。同一 API 轮的多个 call 在落盘时与 result 交错，重放时聚合成一个 assistant 批 + 其全部 results。
+
+**记忆分层 + 双时态**（migration 0051）：`memory_entries` 增 `layer`（working / episodic / semantic，默认 episodic）、`valid_from`、`valid_to`；`MemoryEntry` 带 serde default 保持兼容。`remember` 把 user_profile 事实提升为 semantic，其余为 episodic；recall / list / search / user_profile 只返回 `valid_to IS NULL`，并按 semantic > episodic > working 排序；`invalidate(id, at)` 写 `valid_to` 不删行，`MemoryService::invalidate` 暴露软失效。**写路径的 LLM ADD/UPDATE/DELETE 决策留 P3**（研究 §6.4），本批只做「可解释的分层与失效」，不引入额外的写入模型调用。
 
 ## 落地路线
 
@@ -93,7 +99,7 @@ OpenAI 兼容:      hit = cache_read / prompt_tokens                            
 | **P0-B** | `prune_view_frozen(messages, frozen_len, budget)`：冻结段原样、裁剪只作用 tail、摘要置于冻结段之后；`llm_loop` 改维护 `sent`(上次实际发送字节) + `pending`(本轮新增)；快照 note 移出 system | ✅ |
 | **P0-C** | usage 事件 + `cache_hit_ratio` + DTO/bindings/前端 | ✅ |
 | **P1** | `TokenMeter`（provider usage 优先 / chars/4 回退）+ `should_compact`（BodyAfterPrefix、输出预留、递归守卫、熔断、snip_freed）；`ToolDef.reproducible` 可遗忘白名单；结构化九段式/handoff 摘要 + 迭代 + 本地 PTL；`commit_compaction` 四道质量门；`compact_surface` 成本阶梯（L1 占位符 → L3 摘要 → L4 头尾保留）；代际提交 + lineage 轮换 + `steward.compaction` 事件 | ✅ |
-| **P2** | HandoffEnvelope + distill、子 Agent 独立 lineage、记忆分层、steward 跨轮重放 tool_result 以补齐前缀 | 后续 |
+| **P2** | HandoffEnvelope + distill（≤1.5K）、子 Agent 独立 lineage `{run}:g0:{child}`、steward 跨轮重放 tool_call/tool_result、记忆分层（working/episodic/semantic）+ 双时态（migration 0051 + `invalidate`） | ✅ |
 
 **P0-A 与 P0-B 必须同批**：只开缓存而不停止前缀重写，命中率会在超预算瞬间跌回 0。
 
@@ -108,9 +114,11 @@ OpenAI 兼容:      hit = cache_read / prompt_tokens                            
 
 - 代际切换必然有一次全量缓存重建：接受一次、换后续稳定，不算缺陷。
 - Anthropic 默认 5 分钟 TTL 与桌面交互节奏需实测，`Long`(1h, 2× 写入费) 不默认启用。
-- steward 的 `steward_history` 只重放 user/assistant 文本（`steward/kernel.rs:254`），不含 tool_result；若上一轮有工具调用，跨轮前缀会在该点分叉，命中率只到分叉处。列为 P2。
+- ~~steward 的 `steward_history` 只重放 user/assistant 文本~~ → P2 已由 `steward_timeline` 补齐工具轮重放。
 - P1 摘要仍为零额外 LLM 调用：`render_llm_prompt` 只是预留接口。若实测摘要质量不足，再按端点能力开关接一次 LLM 精化（需同时处理压缩请求自身的 PTL）。
-- L0「大结果落盘」落地为「语义占位符 + 事件日志/`exchange_read` 回查指针」：steward 路径不持有 `ExchangeJournal` 实例，真正的 artifact store 落盘仍是 P2。
+- L0「大结果落盘」落地为「语义占位符 + 事件日志/`exchange_read` 回查指针」：steward 路径不持有 `ExchangeJournal` 实例，真正的 artifact store 落盘仍是 P3。
+- P2 的记忆分层只做「可解释的分层 + 双时态失效」，不做研究 §6.4 的 LLM 写决策（ADD/UPDATE/DELETE/NOOP）——那需要把一次 LLM 判断放进写入路径，属于 P3。
+- `HandoffEnvelope.cache_scope` 已随信封传递；真正把它注入 `ChatRequest` 的仍是 executor / session 层——team/dev_team 走独立 session，天然隔离。
 - 不以「压缩率」为 KPI；看 `cache_hit_ratio`、`success/token`、`compaction survival`。
 - 不删 `events` 表原文（可审计/回放）。
 

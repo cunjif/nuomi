@@ -89,6 +89,12 @@ impl MemoryService {
             created_at: now,
             updated_at: now,
             role_id,
+            // ADR-0043 P2: profile facts are durable semantics; everything
+            // else starts as an episodic event (`working` is session-scoped
+            // scratch and is never created through this path).
+            layer: if user_profile { "semantic" } else { "episodic" }.to_string(),
+            valid_from: now,
+            valid_to: None,
         };
         let policy_override = self.memory_policy.clone();
         self.with_db({
@@ -176,6 +182,14 @@ impl MemoryService {
     /// Deletes a memory entry by id.
     pub async fn delete(&self, id: String) -> Result<bool, StoreError> {
         self.with_db(move |c| repos::memory::delete(c, &id)).await
+    }
+
+    /// Soft-invalidates a memory entry without deleting it (ADR-0043 P2).
+    /// Recall stops returning it; the historical row stays queryable.
+    pub async fn invalidate(&self, id: String) -> Result<bool, StoreError> {
+        let now = domain::now_ms();
+        self.with_db(move |c| repos::memory::invalidate(c, &id, now))
+            .await
     }
 
     /// Deletes memory entries older than `retention_days`.

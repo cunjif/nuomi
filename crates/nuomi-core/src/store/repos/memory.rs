@@ -8,8 +8,8 @@ use crate::store::StoreError;
 pub fn insert(conn: &Connection, m: &MemoryEntry) -> Result<(), StoreError> {
     conn.execute(
         "INSERT INTO memory_entries
-         (id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         (id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id, layer, valid_from, valid_to)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             m.id,
             m.content,
@@ -19,7 +19,10 @@ pub fn insert(conn: &Connection, m: &MemoryEntry) -> Result<(), StoreError> {
             m.user_profile as i64,
             m.created_at,
             m.updated_at,
-            m.role_id
+            m.role_id,
+            m.layer,
+            m.valid_from,
+            m.valid_to
         ],
     )?;
     Ok(())
@@ -36,8 +39,8 @@ pub fn search(
     limit: u32,
 ) -> Result<Vec<MemoryEntry>, StoreError> {
     let mut sql = String::from(
-        "SELECT id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id
-         FROM memory_entries WHERE 1=1",
+        "SELECT id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id, layer, valid_from, valid_to
+         FROM memory_entries WHERE valid_to IS NULL",
     );
     let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     if let Some(rid) = role_id {
@@ -52,7 +55,10 @@ pub fn search(
         sql.push_str(" AND tags LIKE '%' || ? || '%'");
         binds.push(Box::new(tg.to_string()));
     }
-    sql.push_str(" ORDER BY created_at DESC LIMIT ?");
+    // Semantic facts outrank episodic events; recency breaks ties.
+    sql.push_str(
+        " ORDER BY CASE layer WHEN 'semantic' THEN 0 WHEN 'episodic' THEN 1 ELSE 2 END, created_at DESC LIMIT ?",
+    );
     binds.push(Box::new(limit));
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), row_to_memory)?;
@@ -84,31 +90,35 @@ pub fn search_fts(
     if let Some(rid) = role_id {
         let mut stmt = conn.prepare(
             "SELECT m.id, m.content, m.source_session_id, m.tags, m.kind, m.user_profile,
-                    m.created_at, m.updated_at, m.role_id, memory_fts.rank
+                    m.created_at, m.updated_at, m.role_id, m.layer, m.valid_from, m.valid_to,
+                    memory_fts.rank
              FROM memory_fts JOIN memory_entries m ON m.rowid = memory_fts.rowid
              WHERE memory_fts MATCH ?1 AND (m.role_id = ?2 OR m.role_id IS NULL)
+               AND m.valid_to IS NULL
              ORDER BY memory_fts.rank LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![fts_query, rid, limit], |row| {
             let entry = row_to_memory(row)?;
             Ok(MemorySearchHit {
                 entry,
-                rank: row.get(9)?,
+                rank: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     } else {
         let mut stmt = conn.prepare(
             "SELECT m.id, m.content, m.source_session_id, m.tags, m.kind, m.user_profile,
-                    m.created_at, m.updated_at, m.role_id, memory_fts.rank
+                    m.created_at, m.updated_at, m.role_id, m.layer, m.valid_from, m.valid_to,
+                    memory_fts.rank
              FROM memory_fts JOIN memory_entries m ON m.rowid = memory_fts.rowid
-             WHERE memory_fts MATCH ?1 ORDER BY memory_fts.rank LIMIT ?2",
+             WHERE memory_fts MATCH ?1 AND m.valid_to IS NULL
+             ORDER BY memory_fts.rank LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![fts_query, limit], |row| {
             let entry = row_to_memory(row)?;
             Ok(MemorySearchHit {
                 entry,
-                rank: row.get(9)?,
+                rank: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -149,8 +159,8 @@ fn build_fts_query(query: &str) -> Option<String> {
 /// All user-profile facts (always injected by evolution).
 pub fn list_user_profile(conn: &Connection) -> Result<Vec<MemoryEntry>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id
-         FROM memory_entries WHERE user_profile = 1 ORDER BY created_at ASC",
+        "SELECT id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id, layer, valid_from, valid_to
+         FROM memory_entries WHERE user_profile = 1 AND valid_to IS NULL ORDER BY created_at ASC",
     )?;
     let rows = stmt.query_map([], row_to_memory)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -165,16 +175,19 @@ pub fn list(
 ) -> Result<Vec<MemoryEntry>, StoreError> {
     if let Some(rid) = role_id {
         let mut stmt = conn.prepare(
-            "SELECT id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id
-             FROM memory_entries WHERE role_id = ?1 OR role_id IS NULL
-             ORDER BY created_at DESC LIMIT ?2",
+            "SELECT id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id, layer, valid_from, valid_to
+             FROM memory_entries WHERE (role_id = ?1 OR role_id IS NULL) AND valid_to IS NULL
+             ORDER BY CASE layer WHEN 'semantic' THEN 0 WHEN 'episodic' THEN 1 ELSE 2 END,
+                      created_at DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![rid, limit], row_to_memory)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     } else {
         let mut stmt = conn.prepare(
-            "SELECT id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id
-             FROM memory_entries ORDER BY created_at DESC LIMIT ?1",
+            "SELECT id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id, layer, valid_from, valid_to
+             FROM memory_entries WHERE valid_to IS NULL
+             ORDER BY CASE layer WHEN 'semantic' THEN 0 WHEN 'episodic' THEN 1 ELSE 2 END,
+                      created_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], row_to_memory)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -184,6 +197,18 @@ pub fn list(
 /// Deletes a memory entry by id. Returns true if a row was deleted.
 pub fn delete(conn: &Connection, id: &str) -> Result<bool, StoreError> {
     let n = conn.execute("DELETE FROM memory_entries WHERE id = ?1", params![id])?;
+    Ok(n > 0)
+}
+
+/// Soft-invalidates a memory entry (ADR-0043 P2): writes `valid_to` and
+/// leaves the row in place, so the earlier state stays answerable. Returns
+/// true when a currently-valid row was invalidated.
+pub fn invalidate(conn: &Connection, id: &str, at: i64) -> Result<bool, StoreError> {
+    let n = conn.execute(
+        "UPDATE memory_entries SET valid_to = ?2, updated_at = ?2
+         WHERE id = ?1 AND valid_to IS NULL",
+        params![id, at],
+    )?;
     Ok(n > 0)
 }
 
@@ -199,6 +224,9 @@ fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
         role_id: row.get(8)?,
+        layer: row.get(9)?,
+        valid_from: row.get(10)?,
+        valid_to: row.get(11)?,
     })
 }
 
@@ -224,6 +252,9 @@ mod tests {
             created_at: at,
             updated_at: at,
             role_id: None,
+            layer: if profile { "semantic" } else { "episodic" }.into(),
+            valid_from: at,
+            valid_to: None,
         }
     }
 
@@ -375,5 +406,53 @@ mod tests {
         // no filter sees all 3
         let all = search(&conn, None, None, None, 10).unwrap();
         assert_eq!(all.len(), 3);
+    }
+
+    // ---- ADR-0043 P2: layers + bitemporal validity --------------------
+
+    #[test]
+    fn semantic_entries_outrank_episodic_in_listing() {
+        let conn = db();
+        insert(&conn, &entry("e1", "newer episodic", &[], false, 10)).unwrap();
+        let mut semantic = entry("s1", "older semantic", &[], false, 1);
+        semantic.layer = "semantic".into();
+        insert(&conn, &semantic).unwrap();
+
+        let ids: Vec<String> = list(&conn, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec!["s1", "e1"], "semantic before episodic");
+    }
+
+    #[test]
+    fn invalidated_entries_leave_recall_but_stay_in_the_table() {
+        let conn = db();
+        insert(&conn, &entry("m1", "old fact", &[], false, 5)).unwrap();
+        assert_eq!(search(&conn, Some("old"), None, None, 10).unwrap().len(), 1);
+
+        assert!(invalidate(&conn, "m1", 20).unwrap());
+        assert!(search(&conn, Some("old"), None, None, 10)
+            .unwrap()
+            .is_empty());
+        assert!(list(&conn, None, 10).unwrap().is_empty());
+        // The historical row remains, with its validity window closed.
+        let raw: (i64, i64) = conn
+            .query_row(
+                "SELECT valid_from, valid_to FROM memory_entries WHERE id = 'm1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(raw, (5, 20));
+    }
+
+    #[test]
+    fn invalidate_twice_is_a_noop() {
+        let conn = db();
+        insert(&conn, &entry("m1", "x", &[], false, 1)).unwrap();
+        assert!(invalidate(&conn, "m1", 10).unwrap());
+        assert!(!invalidate(&conn, "m1", 11).unwrap());
     }
 }

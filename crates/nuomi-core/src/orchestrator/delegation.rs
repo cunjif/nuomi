@@ -28,18 +28,242 @@ pub type TaskId = String;
 /// Buffered progress events per running task before the receiver is taken.
 const EVENT_BUFFER: usize = 64;
 
-/// Work handed to a [`DelegateExecutor`].
+/// Structured handoff from a parent agent to a child (ADR-0043 P2,
+/// research doc §5.8 / §6.5): the six fields a child needs to start work
+/// without inheriting the parent's full transcript.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffEnvelope {
+    /// What the child must accomplish.
+    pub objective: String,
+    /// Hard constraints that must not be violated.
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    /// Decisions already settled by the parent (do not reopen them).
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    /// File paths / URLs / artifact handles the child may need.
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    /// Questions the child is expected to answer.
+    #[serde(default)]
+    pub open_questions: Vec<String>,
+    /// Where this child came from — the audit trail back to the parent run.
+    #[serde(default)]
+    pub provenance: Option<HandoffProvenance>,
+    /// How the child should shape its reply.
+    #[serde(default)]
+    pub return_format: ReturnFormat,
+    /// Independent cache lineage for this child (ADR-0043: parallel children
+    /// must not share a prompt-cache bucket).
+    #[serde(default)]
+    pub cache_scope: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffProvenance {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub parent_task: Option<TaskId>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// Hard cap on what a child may hand back (research doc §5.8 rule 4:
+/// the 1–2K-token summary is a constraint, not a suggestion).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReturnFormat {
+    pub max_tokens: usize,
+    pub must_include: Vec<String>,
+}
+
+impl Default for ReturnFormat {
+    fn default() -> Self {
+        Self {
+            max_tokens: 1_500,
+            must_include: vec![
+                "findings".into(),
+                "evidence".into(),
+                "open_questions".into(),
+            ],
+        }
+    }
+}
+
+impl HandoffEnvelope {
+    pub fn new(objective: impl Into<String>) -> Self {
+        Self {
+            objective: objective.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Per-child lineage root: `{run}:g0:{child_id}`. Fresh generation 0,
+    /// scoped by child id so fan-out siblings never collide.
+    pub fn child_lineage(&self, run_id: &str, child_id: &str) -> String {
+        format!("{run_id}:g0:{child_id}")
+    }
+
+    /// Renders the envelope as the child's context prefix, truncated to
+    /// `budget_tokens` (chars/4 ruler, matching the rest of the pipeline).
+    pub fn render(&self, budget_tokens: usize) -> String {
+        let mut out = String::new();
+        out.push_str("[handoff]\n");
+        out.push_str(&format!("objective: {}\n", self.objective));
+        push_list(&mut out, "constraints", &self.constraints);
+        push_list(&mut out, "decisions", &self.decisions);
+        push_list(&mut out, "artifacts", &self.artifacts);
+        push_list(&mut out, "open_questions", &self.open_questions);
+        if let Some(p) = &self.provenance {
+            out.push_str(&format!(
+                "provenance: run={} parent={} session={}\n",
+                p.run_id,
+                p.parent_task.as_deref().unwrap_or("-"),
+                p.session_id.as_deref().unwrap_or("-")
+            ));
+        }
+        out.push_str(&format!(
+            "return_format: max_tokens={} must_include=[{}]\n",
+            self.return_format.max_tokens,
+            self.return_format.must_include.join(", ")
+        ));
+        if let Some(scope) = &self.cache_scope {
+            out.push_str(&format!("cache_scope: {scope}\n"));
+        }
+        truncate_chars(&out, budget_tokens * 4)
+    }
+}
+
+fn push_list(out: &mut String, name: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    out.push_str(&format!("{name}:\n"));
+    for item in items {
+        out.push_str(&format!("- {item}\n"));
+    }
+}
+
+/// What a parent may see from a child: structured conclusions and pointers,
+/// never the child's full transcript (research doc §6.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistilledResult {
+    #[serde(default)]
+    pub findings: Vec<String>,
+    /// Evidence / citation refs or handles.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    #[serde(default)]
+    pub open_questions: Vec<String>,
+    /// Artifact handles only — the bytes stay in the store.
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+}
+
+impl DistilledResult {
+    /// Enforces the child's return budget: drop the tails of every list
+    /// until the rendered form fits `max_tokens`.
+    pub fn clamp(&mut self, max_tokens: usize) {
+        let limit = max_tokens.saturating_mul(4);
+        for list in [
+            &mut self.findings,
+            &mut self.evidence,
+            &mut self.decisions,
+            &mut self.open_questions,
+            &mut self.artifacts,
+        ] {
+            for item in list.iter_mut() {
+                *item = truncate_chars(item, 400);
+            }
+        }
+        // Drop from the end of whichever list still has more than one item
+        // until the rendered form fits. Two passes keep the borrow disjoint.
+        while render_len(self) > limit {
+            let mut popped = false;
+            for list in [
+                &mut self.findings,
+                &mut self.evidence,
+                &mut self.decisions,
+                &mut self.open_questions,
+                &mut self.artifacts,
+            ] {
+                if list.len() > 1 {
+                    list.pop();
+                    popped = true;
+                    break;
+                }
+            }
+            if !popped {
+                break;
+            }
+        }
+    }
+
+    /// Stable structured text for the parent prompt.
+    pub fn render(&self) -> String {
+        let mut out = String::from("[child result]\n");
+        push_list(&mut out, "findings", &self.findings);
+        push_list(&mut out, "evidence", &self.evidence);
+        push_list(&mut out, "decisions", &self.decisions);
+        push_list(&mut out, "open_questions", &self.open_questions);
+        push_list(&mut out, "artifacts", &self.artifacts);
+        out
+    }
+}
+
+fn render_len(r: &DistilledResult) -> usize {
+    r.render().chars().count()
+}
+
+/// Turns a child's raw output into a bounded structured result. JSON that
+/// already matches [`DistilledResult`] passes through; otherwise paragraphs
+/// become findings (never the raw transcript as one blob).
+pub fn distill(raw: &str, format: &ReturnFormat) -> DistilledResult {
+    if let Ok(mut parsed) = serde_json::from_str::<DistilledResult>(raw) {
+        parsed.clamp(format.max_tokens);
+        return parsed;
+    }
+    let mut result = DistilledResult {
+        findings: raw
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| truncate_chars(p, 400))
+            .collect(),
+        ..DistilledResult::default()
+    };
+    result.clamp(format.max_tokens);
+    result
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max).collect();
+    format!("{cut}…")
+}
+
+/// Work handed to a [`DelegateExecutor`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationTask {
     pub title: String,
     pub payload: serde_json::Value,
+    /// Structured handoff; `None` keeps the legacy payload-only shape.
+    #[serde(default)]
+    pub envelope: Option<HandoffEnvelope>,
 }
 
 /// Final result of a successful delegation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationOutcome {
     pub summary: String,
     pub output: serde_json::Value,
+    /// Structured distillation for the parent; `None` = legacy raw output.
+    #[serde(default)]
+    pub distilled: Option<DistilledResult>,
 }
 
 /// Progress events streamed by an executor while its task runs.
@@ -185,9 +409,23 @@ impl DelegationBroker {
     pub async fn start(
         &self,
         parent: Option<TaskId>,
-        task: DelegationTask,
+        mut task: DelegationTask,
     ) -> Result<TaskId, DelegationError> {
         let task_id: TaskId = new_id();
+        // ADR-0043 P2: give every child its own prompt-cache lineage so
+        // fan-out siblings never share a cache bucket. The executor reads it
+        // from the envelope; a caller-provided scope always wins.
+        if let Some(env) = task.envelope.as_mut() {
+            if env.cache_scope.is_none() {
+                let run_id = env
+                    .provenance
+                    .as_ref()
+                    .map(|p| p.run_id.clone())
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| "run".to_string());
+                env.cache_scope = Some(env.child_lineage(&run_id, &task_id));
+            }
+        }
         let mut tasks = self.inner.tasks.lock().await;
         if let Some(parent_id) = &parent {
             let chain = Self::ancestor_chain(&tasks, parent_id)?;
@@ -522,6 +760,7 @@ mod tests {
             Ok(DelegationOutcome {
                 summary: "landed".to_string(),
                 output: serde_json::json!({ "ok": true }),
+                distilled: None,
             })
         }
     }
@@ -535,6 +774,7 @@ mod tests {
         DelegationTask {
             title: title.to_string(),
             payload: serde_json::json!({ "fail": fail }),
+            envelope: None,
         }
     }
 
@@ -673,5 +913,137 @@ mod tests {
             b.cancel(&id).await,
             Err(DelegationError::UnknownTask(_))
         ));
+    }
+
+    // ---- ADR-0043 P2: structured handoff + distillation --------------
+
+    #[test]
+    fn envelope_renders_all_fields_and_an_isolated_child_lineage() {
+        let mut env = HandoffEnvelope::new("audit the migration order");
+        env.constraints = vec!["no schema edits".into()];
+        env.decisions = vec!["use append-only migrations".into()];
+        env.artifacts = vec!["migrations/0050.sql".into()];
+        env.open_questions = vec!["does 0051 conflict?".into()];
+        env.provenance = Some(HandoffProvenance {
+            run_id: "run-1".into(),
+            parent_task: Some("task-root".into()),
+            session_id: Some("s1".into()),
+        });
+        env.cache_scope = Some(env.child_lineage("run-1", "child-7"));
+
+        let text = env.render(1_000);
+        for expected in [
+            "objective: audit the migration order",
+            "constraints",
+            "no schema edits",
+            "use append-only migrations",
+            "migrations/0050.sql",
+            "does 0051 conflict?",
+            "run=run-1 parent=task-root session=s1",
+            "cache_scope: run-1:g0:child-7",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert_eq!(env.child_lineage("run-1", "child-8"), "run-1:g0:child-8");
+    }
+
+    #[test]
+    fn envelope_render_respects_the_token_budget() {
+        let mut env = HandoffEnvelope::new("objective");
+        env.constraints = (0..50).map(|i| format!("constraint {i}")).collect();
+        let text = env.render(20); // 80 chars
+        assert!(text.chars().count() <= 81, "{}", text.chars().count());
+    }
+
+    #[test]
+    fn distill_passes_through_structured_json() {
+        let raw = serde_json::json!({
+            "findings": ["migration 0050 is last"],
+            "evidence": ["migrations/0050_task_source_and_assignee.sql"],
+            "open_questions": ["is 0051 free?"],
+        })
+        .to_string();
+        let result = distill(&raw, &ReturnFormat::default());
+        assert_eq!(result.findings, vec!["migration 0050 is last"]);
+        assert_eq!(
+            result.evidence,
+            vec!["migrations/0050_task_source_and_assignee.sql"]
+        );
+        assert_eq!(result.open_questions, vec!["is 0051 free?"]);
+    }
+
+    #[tokio::test]
+    async fn child_tasks_get_an_isolated_cache_scope() {
+        struct Capturing {
+            seen: tokio::sync::Mutex<Vec<DelegationTask>>,
+        }
+        #[async_trait]
+        impl DelegateExecutor for Capturing {
+            async fn execute(
+                &self,
+                task: DelegationTask,
+                _events: mpsc::Sender<DelegationEvent>,
+            ) -> Result<DelegationOutcome, DelegationError> {
+                self.seen.lock().await.push(task);
+                Ok(DelegationOutcome {
+                    summary: "ok".into(),
+                    output: serde_json::json!({}),
+                    distilled: None,
+                })
+            }
+        }
+
+        let ex = Arc::new(Capturing {
+            seen: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let broker = DelegationBroker::new(ex.clone(), 1);
+        let mut env = HandoffEnvelope::new("child work");
+        env.provenance = Some(HandoffProvenance {
+            run_id: "run-9".into(),
+            parent_task: None,
+            session_id: None,
+        });
+        let id = broker
+            .start(
+                None,
+                DelegationTask {
+                    title: "child".into(),
+                    payload: serde_json::json!({}),
+                    envelope: Some(env),
+                },
+            )
+            .await
+            .unwrap();
+        broker.wait(&id).await.unwrap();
+
+        let seen = ex.seen.lock().await;
+        let scope = seen[0]
+            .envelope
+            .as_ref()
+            .and_then(|e| e.cache_scope.clone())
+            .expect("child scope filled");
+        assert_eq!(scope, format!("run-9:g0:{id}"));
+    }
+
+    #[test]
+    fn distill_bounds_plain_text_and_never_returns_the_raw_blob() {
+        let raw = (0..40)
+            .map(|i| format!("paragraph {i} {}", "x".repeat(200)))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let format = ReturnFormat {
+            max_tokens: 400,
+            ..ReturnFormat::default()
+        };
+        let result = distill(&raw, &format);
+        assert!(result.findings.len() > 1);
+        let rendered = result.render();
+        assert!(
+            rendered.chars().count() <= 400 * 4 + 64,
+            "rendered {} chars",
+            rendered.chars().count()
+        );
+        // Structured findings, never the original transcript as one blob.
+        assert!(rendered.chars().count() < raw.chars().count());
     }
 }

@@ -11,7 +11,7 @@ use tokio::task::spawn_blocking;
 
 use crate::domain::{now_ms, ConversationKind, Session, StewardSession};
 use crate::harness::EventBus;
-use crate::providers::{ChatMessage, LlmProvider, SecretStore};
+use crate::providers::{ChatMessage, LlmProvider, MessageRole, SecretStore, ToolCall};
 use crate::store::repos::{sessions, steward};
 use crate::store::Db;
 
@@ -255,14 +255,155 @@ async fn steward_history(
     db_path: Arc<str>,
     session_id: &str,
 ) -> Result<Vec<ChatMessage>, StewardError> {
-    let messages = list_session_messages(db_path, session_id, HISTORY_LIMIT).await?;
-    Ok(messages
-        .into_iter()
-        .map(|m| match m.role {
-            StewardMessageRole::User => ChatMessage::user(m.text),
-            StewardMessageRole::Steward => ChatMessage::assistant(m.text),
-        })
-        .collect())
+    // ADR-0043 P2: replay tool rounds too, so a new run sees the same prefix
+    // the previous run actually sent (text-only history made the prefix fork
+    // at the first tool call and killed the cache hit beyond it).
+    steward_timeline(db_path, session_id, HISTORY_LIMIT).await
+}
+
+/// Model-facing timeline: text messages plus `tool_call`/`tool_result`
+/// rounds, replayed as `assistant(tool_calls)` followed by its tool results.
+///
+/// The UI keeps using [`list_session_messages`] (text only); this variant is
+/// strictly for prompt reconstruction. Cleared-at and deleted-event filters
+/// mirror the UI query so hidden history never leaks into the model.
+pub(crate) async fn steward_timeline(
+    db_path: Arc<str>,
+    session_id: &str,
+    limit: u32,
+) -> Result<Vec<ChatMessage>, StewardError> {
+    let session_id = session_id.to_string();
+    spawn_blocking(move || {
+        let db = Db::open(&db_path)?;
+        let conn = &db.0;
+        if steward::get_steward_session(conn, &session_id).is_err() {
+            return Err(StewardError::NotFound {
+                entity: "steward_session",
+                id: session_id.clone(),
+            });
+        }
+        let cleared_at: Option<i64> = conn
+            .query_row(
+                "SELECT cleared_at FROM steward_sessions WHERE id = ?1",
+                rusqlite::params![&session_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+        let cleared_filter = cleared_at.unwrap_or(i64::MIN);
+        let mut stmt = conn.prepare(
+            "SELECT e.kind, e.payload FROM events e
+             LEFT JOIN steward_deleted_events d
+               ON d.session_id = ?1 AND d.event_id = CAST(e.id AS TEXT)
+             WHERE e.aggregate_type = 'steward' AND e.aggregate_id = ?1
+               AND e.kind IN ('steward.message_received','steward.message_sent',
+                              'steward.tool_call','steward.tool_result')
+               AND e.created_at > ?2
+               AND d.event_id IS NULL
+             ORDER BY e.created_at ASC, e.id ASC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![&session_id, cleared_filter, limit],
+            |row| {
+                let kind: String = row.get(0)?;
+                let payload_str: String = row.get(1)?;
+                Ok((kind, payload_str))
+            },
+        )?;
+
+        let mut evs: Vec<(String, serde_json::Value)> = Vec::new();
+        for row in rows {
+            let (kind, payload_str) = row?;
+            evs.push((kind, serde_json::from_str(&payload_str).unwrap_or_default()));
+        }
+
+        let mut out: Vec<ChatMessage> = Vec::new();
+        let mut i = 0usize;
+        while i < evs.len() {
+            let (kind, payload) = &evs[i];
+            if kind == "steward.tool_call" {
+                // Collect this API round's calls and the results answering
+                // them, then emit assistant(calls…)+results as one atomic
+                // batch (the order on disk interleaves call/result pairs).
+                let round = payload.get("round").and_then(|v| v.as_i64());
+                let mut calls: Vec<ToolCall> = Vec::new();
+                let mut results: Vec<ChatMessage> = Vec::new();
+                let mut j = i;
+                while j < evs.len() {
+                    let (k, p) = &evs[j];
+                    match k.as_str() {
+                        "steward.tool_call" => {
+                            let r = p.get("round").and_then(|v| v.as_i64());
+                            if j > i && (round.is_none() || r != round) {
+                                break;
+                            }
+                            calls.push(ToolCall {
+                                id: str_field(p, "tool_call_id"),
+                                name: str_field(p, "name"),
+                                arguments: p
+                                    .get("arguments")
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!({})),
+                            });
+                        }
+                        "steward.tool_result" => {
+                            let id = str_field(p, "tool_call_id");
+                            if !calls.iter().any(|c| c.id == id) {
+                                break;
+                            }
+                            let detail = p
+                                .get("detail")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            results.push(ChatMessage::tool_result(
+                                id,
+                                serde_json::to_string(&detail).unwrap_or_default(),
+                            ));
+                        }
+                        _ => break,
+                    }
+                    j += 1;
+                }
+                if !calls.is_empty() {
+                    let mut assistant = ChatMessage::assistant("");
+                    assistant.tool_calls = calls;
+                    out.push(assistant);
+                    out.extend(results);
+                }
+                i = j.max(i + 1);
+            } else {
+                match kind.as_str() {
+                    "steward.message_received" => {
+                        out.push(ChatMessage::user(str_field(payload, "text")));
+                    }
+                    "steward.message_sent" => {
+                        out.push(ChatMessage::assistant(str_field(payload, "text")));
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        // A leading tool result without its call would be dropped by
+        // `repair_message_sequence`; keep the timeline clean here too.
+        Ok(out
+            .into_iter()
+            .filter(|m| {
+                m.role != MessageRole::Tool
+                    || m.tool_call_id.as_deref().is_some_and(|id| !id.is_empty())
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| StewardError::Store(format!("join error: {e}")))?
+}
+
+fn str_field(payload: &serde_json::Value, key: &str) -> String {
+    payload
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Handles a user message to the steward: safety gate → binding check →
@@ -761,6 +902,7 @@ pub async fn list_session_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::steward::events::StewardEventKind;
 
     async fn db_path() -> Arc<str> {
         let dir = tempfile::tempdir().unwrap();
@@ -1385,5 +1527,109 @@ mod tests {
             .await
             .unwrap();
         assert!(binding.is_none(), "no model configured must be unbound");
+    }
+
+    // ---- ADR-0043 P2: cross-turn tool replay --------------------------
+
+    fn log_ev(
+        conn: &rusqlite::Connection,
+        session: &str,
+        kind: StewardEventKind,
+        payload: serde_json::Value,
+    ) {
+        crate::steward::events::log(conn, session, kind, &payload).unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeline_replays_a_tool_round_between_the_text_turns() {
+        let dbp = db_path().await;
+        let ss = create_steward_session(dbp.clone(), "t", "ws1")
+            .await
+            .unwrap();
+        {
+            let db = Db::open(&dbp).unwrap();
+            let c = &db.0;
+            log_ev(
+                c,
+                &ss.id,
+                StewardEventKind::MessageReceived,
+                serde_json::json!({"text":"q"}),
+            );
+            log_ev(
+                c,
+                &ss.id,
+                StewardEventKind::ToolCall,
+                serde_json::json!({
+                    "tool_call_id":"c1", "name":"read_app_state", "arguments":{},
+                    "round": 0
+                }),
+            );
+            log_ev(
+                c,
+                &ss.id,
+                StewardEventKind::ToolResult,
+                serde_json::json!({
+                    "tool_call_id":"c1", "ok":true,
+                    "detail":{"ok":true,"result":"state"}
+                }),
+            );
+            crate::store::repos::events::append(
+                c,
+                "steward",
+                &ss.id,
+                "steward.message_sent",
+                &serde_json::json!({"text":"a"}),
+                now_ms(),
+            )
+            .unwrap();
+        }
+        let timeline = steward_timeline(dbp, &ss.id, 100).await.unwrap();
+        assert_eq!(timeline.len(), 4);
+        assert_eq!(timeline[0].role, MessageRole::User);
+        assert_eq!(timeline[1].role, MessageRole::Assistant);
+        assert_eq!(timeline[1].tool_calls.len(), 1);
+        assert_eq!(timeline[1].tool_calls[0].id, "c1");
+        assert_eq!(timeline[2].role, MessageRole::Tool);
+        assert_eq!(timeline[2].tool_call_id.as_deref(), Some("c1"));
+        assert!(timeline[2].content.contains("state"));
+        assert_eq!(timeline[3].role, MessageRole::Assistant);
+        assert_eq!(timeline[3].content, "a");
+    }
+
+    #[tokio::test]
+    async fn timeline_groups_all_calls_of_one_round_before_their_results() {
+        let dbp = db_path().await;
+        let ss = create_steward_session(dbp.clone(), "t", "ws1")
+            .await
+            .unwrap();
+        {
+            let db = Db::open(&dbp).unwrap();
+            let c = &db.0;
+            for (id, round) in [("c1", 0), ("c2", 0)] {
+                log_ev(
+                    c,
+                    &ss.id,
+                    StewardEventKind::ToolCall,
+                    serde_json::json!({
+                        "tool_call_id": id, "name":"terminal", "arguments":{},
+                        "round": round
+                    }),
+                );
+                log_ev(
+                    c,
+                    &ss.id,
+                    StewardEventKind::ToolResult,
+                    serde_json::json!({
+                        "tool_call_id": id, "ok":true, "detail":{"ok":true}
+                    }),
+                );
+            }
+        }
+        let timeline = steward_timeline(dbp, &ss.id, 100).await.unwrap();
+        assert_eq!(timeline.len(), 3, "one assistant call batch + two results");
+        assert_eq!(timeline[0].role, MessageRole::Assistant);
+        assert_eq!(timeline[0].tool_calls.len(), 2);
+        assert_eq!(timeline[1].role, MessageRole::Tool);
+        assert_eq!(timeline[2].role, MessageRole::Tool);
     }
 }

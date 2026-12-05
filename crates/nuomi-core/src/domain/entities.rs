@@ -623,6 +623,22 @@ pub struct MemoryEntry {
     pub updated_at: i64,
     /// Per-agent isolation: NULL = global memory, Some(id) = private to that role.
     pub role_id: Option<String>,
+    /// Lifecycle tier (ADR-0043 P2): `working` | `episodic` | `semantic`.
+    /// `working` is session-scoped scratch, `episodic` is a cross-session
+    /// event record, `semantic` is a durable fact/preference.
+    #[serde(default = "default_memory_layer")]
+    pub layer: String,
+    /// Bitemporal validity start (ms since epoch).
+    #[serde(default)]
+    pub valid_from: i64,
+    /// Validity end (ms); `None` = currently valid. Invalidation writes this
+    /// instead of deleting, so earlier states remain answerable.
+    #[serde(default)]
+    pub valid_to: Option<i64>,
+}
+
+fn default_memory_layer() -> String {
+    "episodic".to_string()
 }
 
 /// Shared group-chat blackboard entry (append-only).
