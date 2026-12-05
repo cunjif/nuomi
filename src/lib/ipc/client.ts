@@ -19,6 +19,7 @@ import {
   type CrossSearchOutcomeDto,
   type DiffResultDto,
   type EventDto,
+  type EvolutionSettingsDto,
   type FileReferenceDto,
   type InjectableRuleDto,
   type InjectableSessionDto,
@@ -342,6 +343,10 @@ export const ipc = {
   listMemory: (roleId?: string | null, limit: number = 100) =>
     unwrap(current.listMemory(roleId ?? null, limit)),
   deleteMemory: (id: string) => unwrap(current.deleteMemory(id)),
+  memoryEmbeddingCoverage: () => unwrap(current.memoryEmbeddingCoverage()),
+  getEvolutionSettings: () => unwrap(current.getEvolutionSettings()),
+  setEvolutionSettings: (settings: EvolutionSettingsDto) =>
+    unwrap(current.setEvolutionSettings(settings)),
   revokePreference: (preferenceId: string) =>
     unwrap(current.revokePreference(preferenceId)),
   evolutionReloadFrontend: (artifactDir: string) =>

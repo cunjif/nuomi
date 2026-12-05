@@ -959,7 +959,13 @@
         "retrieval": "检索策略",
         "retrievalKeyword": "关键词",
         "retrievalSemantic": "语义",
-        "retrievalHybrid": "混合"
+        "retrievalHybrid": "混合",
+        "embeddingProvider": "Embedding 端点（Provider ID）",
+        "embeddingModel": "Embedding 模型",
+        "embeddingHint": "开启后记忆文本会发送到该端点；两项留空则只用本地关键词/FTS 检索。",
+        "coverage": "向量覆盖：{{embedded}}/{{active}} 条活跃记忆",
+        "save": "保存",
+        "saving": "保存中…"
       }
     },
     "idleProposal": {

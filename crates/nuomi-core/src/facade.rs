@@ -454,7 +454,11 @@ impl NuomiKernel {
     /// by the shell layer after boot; agent task dispatch tools need this to
     /// materialize providers for team planning / shadow team execution.
     pub async fn set_secrets(&self, secrets: Arc<dyn crate::providers::SecretStore>) {
-        *self.secrets.lock().await = Some(secrets);
+        *self.secrets.lock().await = Some(secrets.clone());
+        // Memory embedding endpoints resolve keys through the same chain
+        // (ADR-0044 §3); the service was built before the shell injected the
+        // store, so it has to learn about it here.
+        self.memory.set_secrets(secrets).await;
     }
 
     /// Returns the secret store, defaulting to an in-memory store when unset.

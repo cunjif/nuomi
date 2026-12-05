@@ -409,6 +409,14 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
             "/../../migrations/0051_memory_layers.sql"
         )),
     ),
+    (
+        52,
+        "0052_memory_embeddings",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../migrations/0052_memory_embeddings.sql"
+        )),
+    ),
 ];
 
 /// Applies all pending migrations inside transactions, updating `user_version`.

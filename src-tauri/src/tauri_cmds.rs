@@ -1394,6 +1394,13 @@ pub async fn recall_memory(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn memory_embedding_coverage(
+    state: tauri::State<'_, AppState>,
+) -> Result<commands::MemoryCoverageDto, IpcError> {
+    commands::impl_memory_embedding_coverage(&state).await
+}
+#[tauri::command]
+#[specta::specta]
 pub async fn list_memory(
     state: tauri::State<'_, AppState>,
     role_id: Option<String>,

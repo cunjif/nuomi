@@ -1206,6 +1206,14 @@ async recallMemory(query: string | null, tag: string | null, roleId: string | nu
     else return { status: "error", error: e  as any };
 }
 },
+async memoryEmbeddingCoverage() : Promise<Result<MemoryCoverageDto, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("memory_embedding_coverage") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async listMemory(roleId: string | null, limit: number) : Promise<Result<MemoryEntryDto[], IpcError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_memory", { roleId, limit }) };
@@ -2233,7 +2241,11 @@ export type BuildConfigDto = { command: string; args: string; preRunCommand: str
 /**
  * System modality capability (mirrors `nuomi_core::domain::Capability`).
  */
-export type CapabilityDto = "reasoning" | "image" | "voice" | "video"
+export type CapabilityDto = "reasoning" | "image" | "voice" | "video" | 
+/**
+ * Text-embedding endpoint (ADR-0044).
+ */
+"embedding"
 export type CleanseReportDto = { poolId: string; inputCount: number; outputCount: number; durationMs: number; uncoveredKinds: string[] }
 export type CleanseRulesInput = { redactPatterns: RedactPatternInput[]; aggregation: AggregationConfigInput }
 export type CleanseScopeInput = { timeRange: [number, number]; includeKinds?: string[]; includeMemoryKinds?: string[] }
@@ -2543,8 +2555,21 @@ export type LspVirtualOpenDto =
 { outcome: "virtual"; content: string }
 export type LspWsSymbolDto = { name: string; kind: number; location: LspLocationDto; containerName?: string | null }
 export type LspWsSymbolReq = { id: number; query: string }
+export type MemoryCoverageDto = { 
+/**
+ * Currently-valid memory rows.
+ */
+active: number; 
+/**
+ * Of those, how many carry a vector for the configured model.
+ */
+embedded: number }
 export type MemoryEntryDto = { id: string; content: string; sourceSessionId: string | null; tags: string[]; kind: string; userProfile: boolean; createdAt: number; updatedAt: number; roleId: string | null }
-export type MemoryPolicyDto = { retentionDays: number; retrieval: RetrievalStrategyDto }
+export type MemoryPolicyDto = { retentionDays: number; retrieval: RetrievalStrategyDto; 
+/**
+ * Embedding endpoint + model (ADR-0044). Both empty = embedding off.
+ */
+embeddingProviderId?: string | null; embeddingModel?: string | null; embeddingTopK?: number; hybridRrfK?: number; minSimilarity?: number }
 export type MemorySummaryDto = { id: string; content: string; tags: string[]; kind: string; userProfile: boolean; roleId: string | null; sourceSessionId: string | null; createdAt: number; updatedAt: number }
 export type MessageQueueItemDto = { id: string; text: string; seq: number; createdAt: number }
 export type MessageStatsDto = { total: number; clearedAt: number | null }

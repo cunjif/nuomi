@@ -24,6 +24,7 @@ use crate::orchestrator::{
     RoundRobinSelector, RouterExecutor, SpeakerSelector, TeamRunInput, WhiteBoardService,
 };
 use crate::plugins::MemoryService;
+use crate::providers::secrets::{env_key_name, resolve_api_key};
 use crate::providers::{
     sensenova_base_url, AnthropicCompatibleClient, LlmProvider, OpenAiCompatibleClient, SecretStore,
 };
@@ -518,39 +519,6 @@ async fn read_catalog(db_path: Arc<str>) -> CoreResult<(Vec<ProviderConfig>, Vec
     )
     .await
     .map_err(join_err)?
-}
-
-/// Resolves the API key for one provider config: keyring reference first,
-/// then the documented environment-variable fallback. `None` means "skip
-/// this provider with a warning" — never a hard failure.
-async fn resolve_api_key(
-    secrets: &Arc<dyn SecretStore>,
-    config: &ProviderConfig,
-) -> Option<String> {
-    if let Some(reference) = config.keyring_ref.as_deref() {
-        if let Ok(key) = secrets.get(reference).await {
-            return Some(key);
-        }
-    }
-    let name = env_key_name(&config.id);
-    std::env::var(&name).ok().filter(|value| !value.is_empty())
-}
-
-/// Environment-variable fallback name for provider keys (naming convention
-/// frozen here per SPEC team-shell-m1 D2a/§5): `NUOMI_PROVIDER_<ID>_API_KEY`
-/// with `<ID>` uppercased and non-alphanumeric runs mapped to `_`.
-fn env_key_name(provider_id: &str) -> String {
-    let sanitized: String = provider_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("NUOMI_PROVIDER_{sanitized}_API_KEY")
 }
 
 /// Loads one team plus its member roles; missing rows map onto orchestrator

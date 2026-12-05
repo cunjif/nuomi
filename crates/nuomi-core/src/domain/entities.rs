@@ -284,14 +284,19 @@ pub enum Capability {
     Image,
     Voice,
     Video,
+    /// Text-embedding endpoint (ADR-0044). Marking a model with this
+    /// capability only advertises it — using an endpoint for memory
+    /// embeddings still requires choosing it explicitly in the memory policy.
+    Embedding,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 4] = [
+    pub const ALL: [Capability; 5] = [
         Capability::Reasoning,
         Capability::Image,
         Capability::Voice,
         Capability::Video,
+        Capability::Embedding,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -300,6 +305,7 @@ impl Capability {
             Capability::Image => "image",
             Capability::Voice => "voice",
             Capability::Video => "video",
+            Capability::Embedding => "embedding",
         }
     }
 
@@ -309,6 +315,7 @@ impl Capability {
             "image" => Some(Capability::Image),
             "voice" => Some(Capability::Voice),
             "video" => Some(Capability::Video),
+            "embedding" => Some(Capability::Embedding),
             _ => None,
         }
     }
@@ -1179,10 +1186,50 @@ pub enum AutoRemember {
 }
 
 /// Dimension (4): persistent memory policy.
+///
+/// The embedding fields are an explicit opt-in (ADR-0044): leaving
+/// `embedding_provider_id` / `embedding_model` empty keeps retrieval on the
+/// keyword/FTS paths byte-for-byte identical to the pre-ADR behaviour, and
+/// nothing ever leaves the machine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryPolicy {
     pub retention_days: u32,
     pub retrieval: RetrievalStrategy,
+    /// ProviderConfig id whose base URL/key serve embedding requests.
+    #[serde(default)]
+    pub embedding_provider_id: Option<String>,
+    /// Embedding model id sent on the wire.
+    #[serde(default)]
+    pub embedding_model: Option<String>,
+    /// Candidates fetched per retrieval channel before fusion.
+    #[serde(default = "default_embedding_top_k")]
+    pub embedding_top_k: u32,
+    /// Reciprocal-rank-fusion smoothing constant.
+    #[serde(default = "default_hybrid_rrf_k")]
+    pub hybrid_rrf_k: u32,
+    /// Minimum cosine for the semantic channel (single-channel hits only).
+    #[serde(default = "default_min_similarity")]
+    pub min_similarity: f32,
+}
+
+fn default_embedding_top_k() -> u32 {
+    40
+}
+
+fn default_hybrid_rrf_k() -> u32 {
+    60
+}
+
+fn default_min_similarity() -> f32 {
+    0.25
+}
+
+impl MemoryPolicy {
+    /// True when the policy names both an embedding endpoint and a model.
+    /// Capability tags on a provider are NOT authorization (ADR-0044 §8).
+    pub fn embedding_enabled(&self) -> bool {
+        self.embedding_provider_id.is_some() && self.embedding_model.is_some()
+    }
 }
 
 impl Default for MemoryPolicy {
@@ -1190,6 +1237,11 @@ impl Default for MemoryPolicy {
         Self {
             retention_days: 90,
             retrieval: RetrievalStrategy::default(),
+            embedding_provider_id: None,
+            embedding_model: None,
+            embedding_top_k: default_embedding_top_k(),
+            hybrid_rrf_k: default_hybrid_rrf_k(),
+            min_similarity: default_min_similarity(),
         }
     }
 }
@@ -1331,6 +1383,7 @@ mod tests {
             memory_policy: MemoryPolicy {
                 retention_days: 180,
                 retrieval: RetrievalStrategy::Hybrid,
+                ..MemoryPolicy::default()
             },
             b1: B1Config {
                 idle_debounce_secs: 90,

@@ -80,3 +80,38 @@ impl SecretStore for MemorySecretStore {
         Ok(())
     }
 }
+/// Resolves a provider's API key: the OS-keyring reference first, then the
+/// `NUOMI_PROVIDER_<ID>_API_KEY` environment fallback. A provider whose key
+/// cannot be found is unusable and the caller skips it with a warning.
+///
+/// Shared by provider materialization (team runs, steward) and memory
+/// embedding resolution (ADR-0044) so the naming convention lives once.
+pub(crate) async fn resolve_api_key(
+    secrets: &std::sync::Arc<dyn SecretStore>,
+    config: &crate::domain::ProviderConfig,
+) -> Option<String> {
+    if let Some(reference) = config.keyring_ref.as_deref() {
+        if let Ok(key) = secrets.get(reference).await {
+            return Some(key);
+        }
+    }
+    let name = env_key_name(&config.id);
+    std::env::var(&name).ok().filter(|value| !value.is_empty())
+}
+
+/// Environment-variable fallback name for provider keys (naming convention
+/// frozen by SPEC team-shell-m1 D2a/§5): `NUOMI_PROVIDER_<ID>_API_KEY` with
+/// `<ID>` uppercased and non-alphanumeric runs mapped to `_`.
+pub(crate) fn env_key_name(provider_id: &str) -> String {
+    let sanitized: String = provider_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("NUOMI_PROVIDER_{sanitized}_API_KEY")
+}

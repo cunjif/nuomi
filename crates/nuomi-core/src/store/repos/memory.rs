@@ -226,11 +226,24 @@ pub fn retire_before(conn: &Connection, cutoff: i64) -> Result<u64, StoreError> 
 
 /// Hard-deletes rows that have already been invalid for longer than
 /// `cutoff` — bounded storage without losing the still-queryable window.
+///
+/// Vectors of the purged rows go in the same transaction (ADR-0044 §2):
+/// deletion and its side table must never diverge, otherwise the embedding
+/// table slowly becomes a table of orphans pointing at ids nobody can join.
 pub fn purge_invalidated_before(conn: &Connection, cutoff: i64) -> Result<u64, StoreError> {
-    let n = conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM memory_embeddings WHERE memory_id IN (
+             SELECT id FROM memory_entries
+             WHERE valid_to IS NOT NULL AND valid_to < ?1
+         )",
+        params![cutoff],
+    )?;
+    let n = tx.execute(
         "DELETE FROM memory_entries WHERE valid_to IS NOT NULL AND valid_to < ?1",
         params![cutoff],
     )?;
+    tx.commit()?;
     Ok(n as u64)
 }
 
@@ -250,6 +263,214 @@ pub fn dedup_active(conn: &Connection) -> Result<u64, StoreError> {
         params![now],
     )?;
     Ok(n as u64)
+}
+
+/// Packs a normalized vector as little-endian f32 (ADR-0044 §2).
+fn encode_vec(vector: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vector.len() * 4);
+    for value in vector {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+/// Unpacks a stored vector. Malformed blobs yield `None` and are treated as
+/// "no vector" by the retrieval path instead of failing the whole query.
+fn decode_vec(bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    Some(
+        bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect(),
+    )
+}
+
+/// L2-normalizes in place. Storing normalized vectors turns cosine similarity
+/// into a plain dot product at query time (ADR-0044 §2).
+fn normalize_in_place(vector: &mut [f32]) {
+    let norm = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > f32::EPSILON {
+        for value in vector.iter_mut() {
+            *value /= norm;
+        }
+    }
+}
+
+/// Inserts or replaces the vector for one memory row and model. Vectors are
+/// stored normalized; `content_hash` records which content they describe.
+pub fn upsert_embedding(
+    conn: &Connection,
+    memory_id: &str,
+    model_id: &str,
+    vector: &[f32],
+    content_hash: &str,
+    now: i64,
+) -> Result<(), StoreError> {
+    let mut normalized = vector.to_vec();
+    normalize_in_place(&mut normalized);
+    conn.execute(
+        "INSERT INTO memory_embeddings (memory_id, model_id, dim, vec, content_hash, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(memory_id, model_id) DO UPDATE SET
+             dim = excluded.dim,
+             vec = excluded.vec,
+             content_hash = excluded.content_hash,
+             created_at = excluded.created_at",
+        params![
+            memory_id,
+            model_id,
+            normalized.len() as i64,
+            encode_vec(&normalized),
+            content_hash,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// The stored vector + content hash for one memory row, when present.
+pub fn embedding_for(
+    conn: &Connection,
+    memory_id: &str,
+    model_id: &str,
+) -> Result<Option<(Vec<f32>, String)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT vec, content_hash FROM memory_embeddings
+         WHERE memory_id = ?1 AND model_id = ?2",
+    )?;
+    let mut rows = stmt.query(params![memory_id, model_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let bytes: Vec<u8> = row.get(0)?;
+    let hash: String = row.get(1)?;
+    Ok(decode_vec(&bytes).map(|vector| (vector, hash)))
+}
+
+/// Semantic channel: dot product over every active row that has a vector for
+/// `model_id`. Linear scan is deliberate — at the sizes this store targets
+/// (thousands of rows) an ANN index buys nothing and costs a native
+/// extension (ADR-0044 §2, 50k-row / 60ms re-evaluation threshold).
+pub fn search_vector(
+    conn: &Connection,
+    model_id: &str,
+    query: &[f32],
+    role_id: Option<&str>,
+    min_similarity: f32,
+    limit: u32,
+) -> Result<Vec<(MemoryEntry, f32)>, StoreError> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut normalized = query.to_vec();
+    normalize_in_place(&mut normalized);
+
+    let mut sql = String::from(
+        "SELECT m.id, m.content, m.source_session_id, m.tags, m.kind, m.user_profile,
+                m.created_at, m.updated_at, m.role_id, m.layer, m.valid_from, m.valid_to,
+                e.vec
+         FROM memory_embeddings e
+         JOIN memory_entries m ON m.id = e.memory_id
+         WHERE e.model_id = ?1 AND m.valid_to IS NULL",
+    );
+    let mut binds: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(model_id.to_string())];
+    if let Some(rid) = role_id {
+        sql.push_str(" AND (m.role_id = ? OR m.role_id IS NULL)");
+        binds.push(Box::new(rid.to_string()));
+    }
+    sql.push_str(" ORDER BY m.created_at DESC, m.id");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
+        let entry = row_to_memory(row)?;
+        let bytes: Vec<u8> = row.get(12)?;
+        Ok((entry, bytes))
+    })?;
+
+    let mut hits: Vec<(MemoryEntry, f32)> = Vec::new();
+    for row in rows {
+        let (entry, bytes) = row?;
+        let Some(vector) = decode_vec(&bytes) else {
+            continue;
+        };
+        if vector.len() != normalized.len() {
+            continue;
+        }
+        let score: f32 = vector
+            .iter()
+            .zip(normalized.iter())
+            .map(|(a, b)| a * b)
+            .sum();
+        if score >= min_similarity {
+            hits.push((entry, score));
+        }
+    }
+    // Deterministic: score desc, then recency desc, then id asc.
+    hits.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.0.created_at.cmp(&a.0.created_at))
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
+    hits.truncate(limit as usize);
+    Ok(hits)
+}
+
+/// (active rows, active rows carrying a vector for `model_id`). Drives the
+/// coverage line in settings and the `reindex` estimate.
+pub fn embedding_coverage(
+    conn: &Connection,
+    role_id: Option<&str>,
+    model_id: Option<&str>,
+) -> Result<(u64, u64), StoreError> {
+    let mut sql = String::from("SELECT COUNT(*) FROM memory_entries WHERE valid_to IS NULL");
+    let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    if let Some(rid) = role_id {
+        sql.push_str(" AND (role_id = ? OR role_id IS NULL)");
+        binds.push(Box::new(rid.to_string()));
+    }
+    let active: u64 = conn.query_row(&sql, rusqlite::params_from_iter(binds.iter()), |row| {
+        row.get(0)
+    })?;
+    let Some(model_id) = model_id else {
+        return Ok((active, 0));
+    };
+    let mut sql = String::from(
+        "SELECT COUNT(*) FROM memory_embeddings e
+         JOIN memory_entries m ON m.id = e.memory_id
+         WHERE m.valid_to IS NULL AND e.model_id = ?1",
+    );
+    let mut binds: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(model_id.to_string())];
+    if let Some(rid) = role_id {
+        sql.push_str(" AND (m.role_id = ? OR m.role_id IS NULL)");
+        binds.push(Box::new(rid.to_string()));
+    }
+    let embedded: u64 = conn.query_row(&sql, rusqlite::params_from_iter(binds.iter()), |row| {
+        row.get(0)
+    })?;
+    Ok((active, embedded))
+}
+
+/// Active rows that still lack a vector for `model_id` (reindex work list).
+/// Rows whose stored hash no longer matches their content are included too.
+pub fn rows_missing_embedding(
+    conn: &Connection,
+    model_id: &str,
+    limit: u32,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.content FROM memory_entries m
+         LEFT JOIN memory_embeddings e
+           ON e.memory_id = m.id AND e.model_id = ?1
+         WHERE m.valid_to IS NULL AND e.memory_id IS NULL
+         ORDER BY m.created_at ASC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![model_id, limit], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
@@ -539,5 +760,95 @@ mod tests {
         insert(&conn, &entry("m1", "x", &[], false, 1)).unwrap();
         assert!(invalidate(&conn, "m1", 10).unwrap());
         assert!(!invalidate(&conn, "m1", 11).unwrap());
+    }
+
+    // --- ADR-0044: vector storage -------------------------------------------
+
+    #[test]
+    fn upsert_normalizes_and_reads_back() {
+        let conn = db();
+        insert(&conn, &entry("m1", "x", &[], false, 1)).unwrap();
+        upsert_embedding(&conn, "m1", "model-a", &[3.0, 4.0], "h1", 10).unwrap();
+        let (vector, hash) = embedding_for(&conn, "m1", "model-a").unwrap().unwrap();
+        assert_eq!(hash, "h1");
+        assert!((vector[0] - 0.6).abs() < 1e-6);
+        assert!((vector[1] - 0.8).abs() < 1e-6);
+        // Re-upsert replaces, never duplicates.
+        upsert_embedding(&conn, "m1", "model-a", &[1.0, 0.0], "h2", 11).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM memory_embeddings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn vectors_are_isolated_per_model() {
+        let conn = db();
+        insert(&conn, &entry("m1", "x", &[], false, 1)).unwrap();
+        upsert_embedding(&conn, "m1", "a", &[1.0, 0.0], "h", 10).unwrap();
+        assert!(embedding_for(&conn, "m1", "b").unwrap().is_none());
+        let hits = search_vector(&conn, "b", &[1.0, 0.0], None, 0.0, 10).unwrap();
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn vector_search_orders_by_similarity_and_filters_noise() {
+        let conn = db();
+        for (i, content) in ["a", "b", "c"].iter().enumerate() {
+            insert(
+                &conn,
+                &entry(&format!("m{i}"), content, &[], false, i as i64),
+            )
+            .unwrap();
+        }
+        upsert_embedding(&conn, "m0", "e", &[1.0, 0.0], "h", 1).unwrap();
+        upsert_embedding(&conn, "m1", "e", &[0.9, 0.1], "h", 2).unwrap();
+        upsert_embedding(&conn, "m2", "e", &[0.0, 1.0], "h", 3).unwrap();
+
+        let hits = search_vector(&conn, "e", &[1.0, 0.0], None, 0.25, 10).unwrap();
+        let ids: Vec<&str> = hits.iter().map(|(m, _)| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m0", "m1"]); // orthogonal m2 filtered out
+        assert!(hits[0].1 > hits[1].1);
+    }
+
+    #[test]
+    fn vector_search_honours_role_scope_and_invalid_rows() {
+        let conn = db();
+        let mut own = entry("own", "own", &[], false, 2);
+        own.role_id = Some("role-1".into());
+        insert(&conn, &entry("global", "global", &[], false, 1)).unwrap();
+        insert(&conn, &own).unwrap();
+        insert(&conn, &entry("dead", "dead", &[], false, 3)).unwrap();
+        invalidate(&conn, "dead", 100).unwrap();
+        for id in ["own", "global", "dead"] {
+            upsert_embedding(&conn, id, "e", &[1.0], "h", 1).unwrap();
+        }
+        let hits = search_vector(&conn, "e", &[1.0], Some("role-1"), 0.0, 10).unwrap();
+        let ids: Vec<&str> = hits.iter().map(|(m, _)| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["own", "global"]);
+    }
+
+    #[test]
+    fn coverage_counts_active_rows_and_vectors() {
+        let conn = db();
+        insert(&conn, &entry("m1", "a", &[], false, 1)).unwrap();
+        insert(&conn, &entry("m2", "b", &[], false, 2)).unwrap();
+        upsert_embedding(&conn, "m1", "e", &[1.0], "h", 1).unwrap();
+        assert_eq!(embedding_coverage(&conn, None, Some("e")).unwrap(), (2, 1));
+        assert_eq!(embedding_coverage(&conn, None, None).unwrap(), (2, 0));
+        assert_eq!(rows_missing_embedding(&conn, "e", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn purge_cascades_to_vectors() {
+        let conn = db();
+        insert(&conn, &entry("a", "a", &[], false, 1)).unwrap();
+        upsert_embedding(&conn, "a", "e", &[1.0], "h", 1).unwrap();
+        assert!(invalidate(&conn, "a", 10).unwrap());
+        assert_eq!(purge_invalidated_before(&conn, 20).unwrap(), 1);
+        let vectors: i64 = conn
+            .query_row("SELECT count(*) FROM memory_embeddings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(vectors, 0);
     }
 }

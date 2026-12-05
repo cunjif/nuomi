@@ -1,8 +1,9 @@
 import type { ReactNode } from "react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { describeError } from "../../i18n";
+import type { EvolutionSettingsDto } from "../../lib/ipc/bindings.gen";
 import { ipc } from "../../lib/ipc/client";
 import { toast } from "../../lib/store/toastStore";
 import { ToolTagInput } from "./ToolTagInput";
@@ -22,6 +23,11 @@ interface EvolutionSettingsState {
   skillFormat: SkillFormat;
   retentionDays: number;
   retrieval: RetrievalStrategy;
+  /** Provider id whose endpoint serves embeddings; empty = embedding off. */
+  embeddingProviderId: string;
+  embeddingModel: string;
+  embeddingTopK: number;
+  minSimilarity: number;
 }
 
 const DEFAULTS: EvolutionSettingsState = {
@@ -35,6 +41,10 @@ const DEFAULTS: EvolutionSettingsState = {
   skillFormat: "skill_md",
   retentionDays: 90,
   retrieval: "keyword",
+  embeddingProviderId: "",
+  embeddingModel: "",
+  embeddingTopK: 40,
+  minSimilarity: 0.25,
 };
 
 /** Four-dimension evolution settings panel (Continual Harness H=(ρ,G,K,M)). */
@@ -57,10 +67,88 @@ export function EvolutionSettingsPanel(): ReactNode {
     onError: (e) => toast.error(`${t("settings.evolution.saveFailed")}: ${describeError(e)}`),
   });
 
+  const settingsQuery = useQuery({
+    queryKey: ["evolutionSettings"],
+    queryFn: ipc.getEvolutionSettings,
+  });
+
+  // Hydrate the form once the stored policy arrives. Edits stay local until
+  // the explicit save, so a slow query never clobbers what the user typed.
+  useEffect(() => {
+    const data = settingsQuery.data;
+    if (!data) return;
+    setState({
+      onlineAuthorized: data.onlineLearning.authorized,
+      onlineAllowlist: data.onlineLearning.allowlist,
+      triggerFailures: data.refine.triggerFailures,
+      minEditStrategy: data.refine.minEditStrategy,
+      evidenceThreshold: data.refine.evidenceThreshold,
+      rollbackEnabled: data.refine.rollbackEnabled,
+      skillCreationEnabled: data.skillCreation.enabled,
+      skillFormat: data.skillCreation.format,
+      retentionDays: data.memoryPolicy.retentionDays,
+      retrieval: data.memoryPolicy.retrieval,
+      embeddingProviderId: data.memoryPolicy.embeddingProviderId ?? "",
+      embeddingModel: data.memoryPolicy.embeddingModel ?? "",
+      embeddingTopK: data.memoryPolicy.embeddingTopK ?? 40,
+      minSimilarity: data.memoryPolicy.minSimilarity ?? 0.25,
+    });
+  }, [settingsQuery.data]);
+
+  const saveMut = useMutation({
+    mutationFn: (settings: EvolutionSettingsDto) => ipc.setEvolutionSettings(settings),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["evolutionSettings"] });
+      void qc.invalidateQueries({ queryKey: ["memoryCoverage"] });
+      toast.success(t("settings.evolution.saved"));
+    },
+    onError: (e) => toast.error(`${t("settings.evolution.saveFailed")}: ${describeError(e)}`),
+  });
+
+  const coverageQuery = useQuery({
+    queryKey: ["memoryCoverage"],
+    queryFn: ipc.memoryEmbeddingCoverage,
+    enabled: Boolean(state.embeddingModel),
+  });
+
+  const save = () => {
+    const data = settingsQuery.data;
+    if (!data) return;
+    const providerId = state.embeddingProviderId.trim();
+    const model = state.embeddingModel.trim();
+    saveMut.mutate({
+      ...data,
+      onlineLearning: { authorized: state.onlineAuthorized, allowlist: state.onlineAllowlist },
+      refine: {
+        triggerFailures: state.triggerFailures,
+        minEditStrategy: state.minEditStrategy,
+        evidenceThreshold: state.evidenceThreshold,
+        rollbackEnabled: state.rollbackEnabled,
+      },
+      skillCreation: { enabled: state.skillCreationEnabled, format: state.skillFormat },
+      memoryPolicy: {
+        ...data.memoryPolicy,
+        retentionDays: state.retentionDays,
+        retrieval: state.retrieval,
+        embeddingProviderId: providerId || null,
+        embeddingModel: model || null,
+        embeddingTopK: state.embeddingTopK,
+        minSimilarity: state.minSimilarity,
+      },
+    });
+  };
+
   const update = <K extends keyof EvolutionSettingsState>(
     key: K,
     value: EvolutionSettingsState[K],
   ) => setState((prev) => ({ ...prev, [key]: value }));
+
+  // Render only once the stored settings have arrived: otherwise the
+  // hydration effect could overwrite edits made against the placeholder
+  // defaults (the race that silently saved empty embedding fields).
+  if (settingsQuery.isLoading) {
+    return null;
+  }
 
   return (
     <section aria-label={t("settings.evolution.heading")} className="flex flex-col gap-3">
@@ -219,6 +307,51 @@ export function EvolutionSettingsPanel(): ReactNode {
               <option value="hybrid">{t("settings.evolution.memory.retrievalHybrid")}</option>
             </select>
           </label>
+        </div>
+        <div className="mt-2 grid grid-cols-2 gap-2">
+          <label className="flex flex-col gap-0.5 text-xs text-ink-muted">
+            {t("settings.evolution.memory.embeddingProvider")}
+            <input
+              type="text"
+              value={state.embeddingProviderId}
+              onChange={(e) => update("embeddingProviderId", e.target.value)}
+              placeholder="provider-id"
+              className="rounded border border-ink-muted/40 bg-surface px-1.5 py-0.5 text-xs"
+            />
+          </label>
+          <label className="flex flex-col gap-0.5 text-xs text-ink-muted">
+            {t("settings.evolution.memory.embeddingModel")}
+            <input
+              type="text"
+              value={state.embeddingModel}
+              onChange={(e) => update("embeddingModel", e.target.value)}
+              placeholder="embedding-model"
+              className="rounded border border-ink-muted/40 bg-surface px-1.5 py-0.5 text-xs"
+            />
+          </label>
+        </div>
+        <p className="mt-1 text-[10px] text-ink-muted">
+          {t("settings.evolution.memory.embeddingHint")}
+        </p>
+        {coverageQuery.data ? (
+          <p className="mt-1 text-[10px] text-ink-muted">
+            {t("settings.evolution.memory.coverage", {
+              embedded: coverageQuery.data.embedded,
+              active: coverageQuery.data.active,
+            })}
+          </p>
+        ) : null}
+        <div className="mt-2 flex justify-end">
+          <button
+            type="button"
+            onClick={save}
+            disabled={saveMut.isPending || !settingsQuery.data}
+            className="rounded border border-ink-muted/40 bg-surface-overlay px-3 py-1 text-xs text-ink hover:bg-surface-raised disabled:opacity-50"
+          >
+            {saveMut.isPending
+              ? t("settings.evolution.memory.saving")
+              : t("settings.evolution.memory.save")}
+          </button>
         </div>
       </div>
     </section>

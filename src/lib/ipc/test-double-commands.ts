@@ -951,7 +951,15 @@ export function testDoubleCommands(): CommandSet {
           rollbackEnabled: true,
         },
         skillCreation: { enabled: false, format: "skill_md" as const },
-        memoryPolicy: { retentionDays: 90, retrieval: "keyword" as const },
+        memoryPolicy: {
+          retentionDays: 90,
+          retrieval: "keyword" as const,
+          embeddingProviderId: null,
+          embeddingModel: null,
+          embeddingTopK: 40,
+          hybridRrfK: 60,
+          minSimilarity: 0.25,
+        },
       });
     },
     async setEvolutionSettings(settings) {
@@ -1572,6 +1580,9 @@ export function testDoubleCommands(): CommandSet {
     },
     async listMemory(_roleId, _limit) {
       return ok<import("./bindings.gen").MemoryEntryDto[]>([]);
+    },
+    async memoryEmbeddingCoverage() {
+      return ok({ active: 0, embedded: 0 });
     },
     async deleteMemory(_id) {
       return ok(true);

@@ -959,7 +959,13 @@
         "retrieval": "Retrieval strategy",
         "retrievalKeyword": "Keyword",
         "retrievalSemantic": "Semantic",
-        "retrievalHybrid": "Hybrid"
+        "retrievalHybrid": "Hybrid",
+        "embeddingProvider": "Embedding endpoint (provider id)",
+        "embeddingModel": "Embedding model",
+        "embeddingHint": "Embedding sends memory text to this endpoint. Leave both fields empty to keep retrieval local (keyword/FTS only).",
+        "coverage": "Vector coverage: {{embedded}}/{{active}} active memories",
+        "save": "Save",
+        "saving": "Saving…"
       }
     },
     "idleProposal": {

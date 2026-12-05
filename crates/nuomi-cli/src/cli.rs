@@ -24,6 +24,7 @@ USAGE:
   nuomi plugin list
   nuomi evolution list [--db <path>]
   nuomi evolution rollback [snapshot-id] [--db <path>]
+  nuomi memory reindex [--limit <n>] [--db <path>]
 
 REPL commands: /new  /sessions  /resume <session-id>  /exit
 API key is read from the NUOMI_API_KEY environment variable.
@@ -37,6 +38,8 @@ pub struct CliOptions {
     pub model: Option<String>,
     pub protocol: Option<String>,
     pub safe_mode: bool,
+    /// Row cap for bounded maintenance commands (`memory reindex`).
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +69,11 @@ pub enum Command {
         snapshot_id: Option<String>,
         opts: CliOptions,
     },
+    /// `nuomi memory reindex` — backfill embedding vectors for rows that do
+    /// not have one (ADR-0044 P3). Explicit: it performs real API calls.
+    MemoryReindex {
+        opts: CliOptions,
+    },
 }
 
 /// Parses argv (without the program name). Returns `Err(usage)` on anything
@@ -91,6 +99,13 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             "--model" => opts.model = Some(take_value(&mut i)?),
             "--protocol" => opts.protocol = Some(take_value(&mut i)?),
             "--safe-mode" => opts.safe_mode = true,
+            "--limit" => {
+                let raw = take_value(&mut i)?;
+                opts.limit = Some(
+                    raw.parse()
+                        .map_err(|_| format!("invalid --limit value '{raw}'\n\n{USAGE}"))?,
+                );
+            }
             other => positionals.push(other.to_string()),
         }
         i += 1;
@@ -113,6 +128,9 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "evolution" if positionals.first().map(|s| s.as_str()) == Some("rollback") => {
             let snapshot_id = positionals.get(1).cloned();
             Ok(Command::EvolutionRollback { snapshot_id, opts })
+        }
+        "memory" if positionals.first().map(|s| s.as_str()) == Some("reindex") => {
+            Ok(Command::MemoryReindex { opts })
         }
         _ => Err(USAGE.to_string()),
     }
@@ -261,6 +279,10 @@ pub async fn execute(cmd: Command) -> anyhow::Result<i32> {
         }
         Command::EvolutionRollback { snapshot_id, opts } => {
             evolution_rollback(snapshot_id, &opts)?;
+            Ok(0)
+        }
+        Command::MemoryReindex { opts } => {
+            memory_reindex(&opts).await?;
             Ok(0)
         }
     }
@@ -561,6 +583,28 @@ fn print_evolution_list(opts: &CliOptions) -> anyhow::Result<()> {
 
 /// `nuomi evolution rollback [snapshot-id]` — reverts a snapshot
 /// (ADR-0025 §6.7). If no ID is given, reverts the most recent active snapshot.
+/// `nuomi memory reindex` — backfills embedding vectors for active memory
+/// rows that do not have one yet (ADR-0044 P3). Bounded by `--limit`
+/// (default 500) because every row is a real embedding request.
+async fn memory_reindex(opts: &CliOptions) -> anyhow::Result<()> {
+    use nuomi_core::plugins::MemoryService;
+
+    let db = resolve_db_path(opts.db.clone(), std::env::var("NUOMI_DB_PATH").ok());
+    let limit = opts.limit.unwrap_or(500).max(1);
+    let service = MemoryService::new(db.to_string_lossy().to_string());
+    let report = service.reindex(limit).await?;
+    println!("indexed {} row(s)", report.indexed);
+    if report.failed > 0 {
+        println!("failed  {} row(s)", report.failed);
+    }
+    if let Some(error) = report.error {
+        eprintln!("note: {error}");
+    }
+    let (active, embedded) = service.embedding_coverage().await?;
+    println!("coverage: {embedded}/{active} active memories carry a vector");
+    Ok(())
+}
+
 fn evolution_rollback(snapshot_id: Option<String>, opts: &CliOptions) -> anyhow::Result<()> {
     use nuomi_core::store::repos::evolution_snapshots;
     use nuomi_core::store::{migrations, Db};
@@ -603,6 +647,16 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_memory_reindex_with_limit() {
+        let cmd = parse_args(&args(&["memory", "reindex", "--limit", "25"])).unwrap();
+        match cmd {
+            Command::MemoryReindex { opts } => assert_eq!(opts.limit, Some(25)),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(parse_args(&args(&["memory", "reindex", "--limit", "nope"])).is_err());
     }
 
     #[test]

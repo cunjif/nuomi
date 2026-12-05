@@ -2695,6 +2695,8 @@ pub enum CapabilityDto {
     Image,
     Voice,
     Video,
+    /// Text-embedding endpoint (ADR-0044).
+    Embedding,
 }
 
 impl From<nuomi_core::domain::Capability> for CapabilityDto {
@@ -2704,6 +2706,7 @@ impl From<nuomi_core::domain::Capability> for CapabilityDto {
             nuomi_core::domain::Capability::Image => Self::Image,
             nuomi_core::domain::Capability::Voice => Self::Voice,
             nuomi_core::domain::Capability::Video => Self::Video,
+            nuomi_core::domain::Capability::Embedding => Self::Embedding,
         }
     }
 }
@@ -2715,6 +2718,7 @@ impl From<CapabilityDto> for nuomi_core::domain::Capability {
             CapabilityDto::Image => nuomi_core::domain::Capability::Image,
             CapabilityDto::Voice => nuomi_core::domain::Capability::Voice,
             CapabilityDto::Video => nuomi_core::domain::Capability::Video,
+            CapabilityDto::Embedding => nuomi_core::domain::Capability::Embedding,
         }
     }
 }
@@ -3317,6 +3321,29 @@ pub struct SkillCreationConfigDto {
 pub struct MemoryPolicyDto {
     pub retention_days: u32,
     pub retrieval: RetrievalStrategyDto,
+    /// Embedding endpoint + model (ADR-0044). Both empty = embedding off.
+    #[serde(default)]
+    pub embedding_provider_id: Option<String>,
+    #[serde(default)]
+    pub embedding_model: Option<String>,
+    #[serde(default = "default_embedding_top_k")]
+    pub embedding_top_k: u32,
+    #[serde(default = "default_hybrid_rrf_k")]
+    pub hybrid_rrf_k: u32,
+    #[serde(default = "default_min_similarity")]
+    pub min_similarity: f32,
+}
+
+fn default_embedding_top_k() -> u32 {
+    40
+}
+
+fn default_hybrid_rrf_k() -> u32 {
+    60
+}
+
+fn default_min_similarity() -> f32 {
+    0.25
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -3388,6 +3415,11 @@ impl EvolutionSettingsDto {
         let MemoryPolicy {
             retention_days,
             retrieval,
+            embedding_provider_id,
+            embedding_model,
+            embedding_top_k,
+            hybrid_rrf_k,
+            min_similarity,
         } = e.memory_policy;
         let nuomi_core::domain::B1Config {
             idle_debounce_secs,
@@ -3414,6 +3446,11 @@ impl EvolutionSettingsDto {
             memory_policy: MemoryPolicyDto {
                 retention_days,
                 retrieval: map_retrieval(retrieval),
+                embedding_provider_id,
+                embedding_model,
+                embedding_top_k,
+                hybrid_rrf_k,
+                min_similarity,
             },
             b1: B1ConfigDto {
                 idle_debounce_secs,
@@ -3462,6 +3499,11 @@ impl EvolutionSettingsDto {
             memory_policy: MemoryPolicy {
                 retention_days: self.memory_policy.retention_days,
                 retrieval: map_retrieval(self.memory_policy.retrieval),
+                embedding_provider_id: self.memory_policy.embedding_provider_id.clone(),
+                embedding_model: self.memory_policy.embedding_model.clone(),
+                embedding_top_k: self.memory_policy.embedding_top_k,
+                hybrid_rrf_k: self.memory_policy.hybrid_rrf_k,
+                min_similarity: self.memory_policy.min_similarity,
             },
             b1: nuomi_core::domain::B1Config {
                 idle_debounce_secs: self.b1.idle_debounce_secs,
@@ -3527,6 +3569,28 @@ pub async fn impl_remember_memory(
         .await
         .map_err(|e| IpcError::new("memory.remember_failed", e.to_string()))?;
     Ok(MemoryEntryDto::from(entry))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryCoverageDto {
+    /// Currently-valid memory rows.
+    pub active: u64,
+    /// Of those, how many carry a vector for the configured model.
+    pub embedded: u64,
+}
+
+/// Vector coverage for the settings panel (ADR-0044 §9): active rows vs rows
+/// already indexed. A shortfall is the prompt to run `nuomi memory reindex`.
+pub async fn impl_memory_embedding_coverage(
+    state: &AppState,
+) -> Result<MemoryCoverageDto, IpcError> {
+    let mem = nuomi_core::plugins::MemoryService::new(state.db_path.clone());
+    let (active, embedded) = mem
+        .embedding_coverage()
+        .await
+        .map_err(|e| IpcError::new("memory.coverage_failed", e.to_string()))?;
+    Ok(MemoryCoverageDto { active, embedded })
 }
 
 pub async fn impl_recall_memory(

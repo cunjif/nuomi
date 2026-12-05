@@ -74,4 +74,32 @@ describe("EvolutionSettingsPanel — four-dimension config", () => {
     const retrievalSelect = screen.getByLabelText(/retrieval/i);
     expect(retrievalSelect).toHaveValue("keyword");
   });
+
+  it("persists the embedding endpoint and model (ADR-0044)", async () => {
+    const setSettings = vi.fn().mockResolvedValue(ok(null));
+    injectIpcCommands({
+      getOnlineAuthorized: vi.fn().mockResolvedValue(ok(false)),
+      setOnlineAuthorized: vi.fn().mockResolvedValue(ok(null)),
+      setEvolutionSettings: setSettings,
+      memoryEmbeddingCoverage: vi.fn().mockResolvedValue(ok({ active: 3, embedded: 1 })),
+    } as never);
+    renderWithProviders(<EvolutionSettingsPanel />);
+
+    const providerInput = await screen.findByLabelText(/embedding endpoint/i);
+    fireEvent.change(providerInput, { target: { value: "local" } });
+    fireEvent.change(screen.getByLabelText(/embedding model/i), {
+      target: { value: "fake-embed" },
+    });
+
+    // Coverage appears once a model is selected (query is gated on it).
+    expect(await screen.findByText(/vector coverage: 1\/3/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => expect(setSettings).toHaveBeenCalledTimes(1));
+    const saved = setSettings.mock.calls[0][0] as {
+      memoryPolicy: { embeddingProviderId: string | null; embeddingModel: string | null };
+    };
+    expect(saved.memoryPolicy.embeddingProviderId).toBe("local");
+    expect(saved.memoryPolicy.embeddingModel).toBe("fake-embed");
+  });
 });
