@@ -4,6 +4,7 @@
 pub mod anthropic;
 pub mod catalog;
 pub mod client;
+pub mod compact;
 pub mod context;
 pub mod fake;
 pub mod master;
@@ -11,6 +12,7 @@ pub mod openai;
 pub mod pool;
 pub mod secrets;
 pub mod sse;
+pub mod token_meter;
 pub mod types;
 
 pub use anthropic::AnthropicCompatibleClient;

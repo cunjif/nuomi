@@ -141,6 +141,30 @@ pub struct ToolDef {
     pub description: String,
     /// JSON schema object.
     pub parameters: serde_json::Value,
+    /// Whether this tool's output can be safely dropped from context and
+    /// re-fetched from an authoritative source (ADR-0043 P1, research doc
+    /// §3.4). Read-only / replayable tools opt in; custom MCP and sideloaded
+    /// tools default to `false` so the compactor never discards an opaque
+    /// result with unknown side effects.
+    #[serde(default)]
+    pub reproducible: bool,
+}
+
+impl ToolDef {
+    /// Minimal constructor for callers that do not need reproducibility
+    /// metadata (custom tools stay non-reproducible by default).
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            parameters,
+            reproducible: false,
+        }
+    }
 }
 
 /// Token usage reported by the provider.

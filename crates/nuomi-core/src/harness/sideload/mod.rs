@@ -285,6 +285,7 @@ impl Tool for NppTool {
             name: self.qualified_name.clone(),
             description: self.description.clone(),
             parameters: self.parameters.clone(),
+            reproducible: false,
         }
     }
 

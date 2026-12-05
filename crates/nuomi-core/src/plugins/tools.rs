@@ -354,6 +354,7 @@ impl Tool for ExchangeListTool {
                 },
                 "required": ["run_id"]
             }),
+            reproducible: true,
         }
     }
 
@@ -394,6 +395,7 @@ impl Tool for ExchangeReadTool {
                 },
                 "required": ["coordinate"]
             }),
+            reproducible: true,
         }
     }
 
@@ -433,6 +435,7 @@ impl Tool for ExchangeTailTool {
                 },
                 "required": ["run_id"]
             }),
+            reproducible: true,
         }
     }
 
@@ -506,6 +509,7 @@ mod tests {
                 name: "echo".into(),
                 description: "echoes".into(),
                 parameters: json!({}),
+                reproducible: false,
             }
         }
         async fn execute(&self, args: &serde_json::Value) -> Result<String, HarnessError> {
@@ -524,6 +528,7 @@ mod tests {
                 name: "counted".into(),
                 description: "counts invocations".into(),
                 parameters: json!({}),
+                reproducible: false,
             }
         }
         async fn execute(&self, _args: &serde_json::Value) -> Result<String, HarnessError> {

@@ -103,6 +103,7 @@ impl SlaveAsTool {
                     },
                     "required": ["prompt"]
                 }),
+                reproducible: false,
             })
             .collect()
     }

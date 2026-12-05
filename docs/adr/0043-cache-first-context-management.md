@@ -1,6 +1,6 @@
 # ADR 0043: 缓存优先的上下文管理（Cache-First Context Manager）
 
-- **状态**: Accepted（2026-12-04 用户批准「写 ADR 并落地 P0-A/B/C」）
+- **状态**: Accepted；P0-A/B/C 已交付（2026-12-04），P1 已交付（2026-12-05）
 - **日期**: 2026-12-04
 - **决策者**: user + core-engineer / bridge-engineer
 - **依据**: `docs/research/agent-context-management-2025-2026.md`（§3.3 缓存纪律、§4.1 dsh surface replace、§4.2/4.3 Claude Code / Codex、§7 nuomi 映射）
@@ -28,7 +28,7 @@
 ### 1. 三条不变量（覆盖一切后续实现）
 
 1. **已发送的消息字节冻结**：任何一轮请求发出后，其 `messages` 前缀不再被改写。去重、角色修复、大结果摘要都只允许作用于**尚未发送**的尾部。
-2. **摘要不得进入缓存前缀**：P0 把折叠摘要从「视图头部」移到「冻结段之后」，因此即使摘要每轮重算也不破坏缓存；完整的「代际切换时生成一次、之后冻结」是 P1 目标。
+2. **摘要不得进入缓存前缀**：P0 把折叠摘要从「视图头部」移到「冻结段之后」，因此即使摘要每轮重算也不破坏缓存；P1 的代际压缩进一步把摘要固定为新 generation 的起点，并对 lineage 轮换做一次显式缓存重建。
 3. **缓存命中率是可测门禁**：`cache_hit_ratio` 必须由 provider 回报的 `Usage` 计算并暴露，P0 起进入回归测试。
 
 ### 2. 发送视图布局
@@ -59,11 +59,15 @@
 - **修正 K5**：`openai.rs` 不再向 `/chat/completions` 发送 `prompt_cache_key`（该字段属于 OpenAI Responses API）。若将来有 compat 端点声明支持，按端点能力标志重新引入，不默认发送。
 - 「冻结前缀末尾」的第三个显式断点留待 P1 与代际压缩一起引入：滚动断点已覆盖完整前缀，再增加一个对命中率无实质提升，反而增加 `ChatRequest` 字段与全量构造点改动。
 
-### 4. Lineage 与代际压缩
+### 4. Lineage 与代际压缩（P1 已实现）
 
 - 会话创建时 `sessions.cache_scope = session_id`（lineage root），由 `facade` 读出注入 `LoopConfig.cache_scope`，steward 侧在 `handle_message` 读出注入 `ChatRequest`。
-- 代际切换时轮换为 `"{session_id}:g{N}"`：承认**一次**全量缓存重建，换之后稳定。压缩产物写 `compaction/*` 事件（含被遮蔽 seq 与 provenance，原文仍可从 `events` 表回查），摘要迭代式更新（`PREVIOUS + NEW TURNS → UPDATE`），不做每轮全量重算。
-- 触发口径采用 Codex `BodyAfterPrefix` 思路：`active = prompt_tokens - cache_read_tokens`，只对缓存前缀之后的增量判断阈值；预留输出空间、递归守卫、连续失败 3 次熔断。避免「前缀很大但新增很少」时误压缩——压缩本身会打断缓存。
+- 触发口径为 Codex `BodyAfterPrefix`：`active = prompt - cache_read`（Anthropic 侧为 `input + cache_write`），用 `TokenMeter` 的 provider 真实用量优先、`chars/4` 回退；有效预算 `(W - max_output) × 75%`（小窗口水位），另有递归守卫（`QuerySource::Compact/SessionMemory` 不再嵌套）、连续失败 3 次熔断、`snip_freed` 扣除。
+- 压缩走成本阶梯 `L1 → L3`：L1 只把 `reproducible` 工具结果换成语义占位符（零摘要）；仍超预算才用九段式/handoff 结构化摘要替换**连续中段**，保留头部 `protect_head` 个完整 API 轮与 `tail_ratio` 尾部。
+- **零额外 LLM**：摘要由本地渲染（用户原话逐条、文件路径、错误行、待办、下一步、transcript 指针、provenance），PTL 重试是本地按 API turn 丢最老组，不做第二次 provider 往返。`render_llm_prompt` 保留「一次 LLM 精化」接口但默认不调用。
+- 四道质量门 `commit_compaction`：真省 token（`new < old×0.9`） / 配对与角色交替（在 `repair_message_sequence` 之后检查） / 不可再生实体召回 ≥ 0.95 / 原子提交（返回经校验的 surface，调用方直接采用并推进 generation）。
+- 提交成功后：写 `steward.compaction` 事件（`phase: committed`，含 generation、shadowed 区间、freed_tokens、dropped_groups、l1_only），`sessions.cache_scope` 轮换为 `"{session_id}:g{N}"`，本 run 内后续请求用新 scope；拒绝则写 `phase: rejected` 并计入熔断。
+
 
 ### 5. 度量
 
@@ -88,7 +92,7 @@ OpenAI 兼容:      hit = cache_read / prompt_tokens                            
 | **P0-A** | 能力门控打开缓存、lineage 初始化与注入、K5 修正 | ✅ |
 | **P0-B** | `prune_view_frozen(messages, frozen_len, budget)`：冻结段原样、裁剪只作用 tail、摘要置于冻结段之后；`llm_loop` 改维护 `sent`(上次实际发送字节) + `pending`(本轮新增)；快照 note 移出 system | ✅ |
 | **P0-C** | usage 事件 + `cache_hit_ratio` + DTO/bindings/前端 | ✅ |
-| **P1** | provider usage 替代 `chars/4` 的 TokenMeter；`should_compact` + 输出预留 + 熔断 + `commit_compaction` 四道质量门；结构化摘要模板 + 迭代 + PTL；重建工作现场；Exchange FS 接 L0 大结果落盘/JIT | 后续 |
+| **P1** | `TokenMeter`（provider usage 优先 / chars/4 回退）+ `should_compact`（BodyAfterPrefix、输出预留、递归守卫、熔断、snip_freed）；`ToolDef.reproducible` 可遗忘白名单；结构化九段式/handoff 摘要 + 迭代 + 本地 PTL；`commit_compaction` 四道质量门；`compact_surface` 成本阶梯（L1 占位符 → L3 摘要 → L4 头尾保留）；代际提交 + lineage 轮换 + `steward.compaction` 事件 | ✅ |
 | **P2** | HandoffEnvelope + distill、子 Agent 独立 lineage、记忆分层、steward 跨轮重放 tool_result 以补齐前缀 | 后续 |
 
 **P0-A 与 P0-B 必须同批**：只开缓存而不停止前缀重写，命中率会在超预算瞬间跌回 0。
@@ -104,7 +108,9 @@ OpenAI 兼容:      hit = cache_read / prompt_tokens                            
 
 - 代际切换必然有一次全量缓存重建：接受一次、换后续稳定，不算缺陷。
 - Anthropic 默认 5 分钟 TTL 与桌面交互节奏需实测，`Long`(1h, 2× 写入费) 不默认启用。
-- steward 的 `steward_history` 只重放 user/assistant 文本（`steward/kernel.rs:254`），不含 tool_result；若上一轮有工具调用，跨轮前缀会在该点分叉，命中率只到分叉处。列为 P2，P0 不改动历史重放语义。
+- steward 的 `steward_history` 只重放 user/assistant 文本（`steward/kernel.rs:254`），不含 tool_result；若上一轮有工具调用，跨轮前缀会在该点分叉，命中率只到分叉处。列为 P2。
+- P1 摘要仍为零额外 LLM 调用：`render_llm_prompt` 只是预留接口。若实测摘要质量不足，再按端点能力开关接一次 LLM 精化（需同时处理压缩请求自身的 PTL）。
+- L0「大结果落盘」落地为「语义占位符 + 事件日志/`exchange_read` 回查指针」：steward 路径不持有 `ExchangeJournal` 实例，真正的 artifact store 落盘仍是 P2。
 - 不以「压缩率」为 KPI；看 `cache_hit_ratio`、`success/token`、`compaction survival`。
 - 不删 `events` 表原文（可审计/回放）。
 

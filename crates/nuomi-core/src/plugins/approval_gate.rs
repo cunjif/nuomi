@@ -280,6 +280,7 @@ mod tests {
                 name: "fs.write".into(),
                 description: "writes a file".into(),
                 parameters: json!({}),
+                reproducible: false,
             }
         }
         async fn execute(&self, _args: &serde_json::Value) -> Result<String, HarnessError> {

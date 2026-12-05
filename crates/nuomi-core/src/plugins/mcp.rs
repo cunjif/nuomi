@@ -236,6 +236,7 @@ impl McpClient {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or(json!({ "type": "object" })),
+                reproducible: false,
             })
             .collect())
     }

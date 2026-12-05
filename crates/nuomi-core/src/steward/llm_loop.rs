@@ -29,7 +29,12 @@ use tokio::task::spawn_blocking;
 
 use crate::harness::{Event, EventBus};
 use crate::providers::client::LlmProvider;
+use crate::providers::compact::{
+    compact_surface, CompactTemplate, SurfaceCompactRequest, DEFAULT_PROTECT_HEAD,
+    DEFAULT_TAIL_RATIO,
+};
 use crate::providers::context::{prune_view_frozen, PruneStats};
+use crate::providers::token_meter::{MeterConfig, QuerySource, TokenMeter};
 use crate::providers::{
     ChatMessage, ChatRequest, ChatResponse, ProviderError, SecretStore, StreamEvent,
 };
@@ -149,6 +154,15 @@ const EMPTY_REPLY: &str = "模型返回了空回复，请重试。";
 /// should stay readable.
 const PROVIDER_ERROR_DETAIL_MAX_CHARS: usize = 500;
 
+/// Extracts the generation counter from a lineage scope of the form
+/// `{session_id}:gN`. Unset / legacy scopes start at generation 0.
+fn generation_of(scope: Option<&str>) -> u32 {
+    scope
+        .and_then(|s| s.rsplit_once(":g"))
+        .and_then(|(_, n)| n.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
 fn truncate_reply_detail(detail: &str) -> String {
     if detail.chars().count() <= PROVIDER_ERROR_DETAIL_MAX_CHARS {
         detail.to_string()
@@ -262,6 +276,17 @@ pub async fn run_with_config(
     let deadline = Instant::now() + Duration::from_millis(config.llm_timeout_ms);
     let delta_seq = AtomicU64::new(0);
 
+    // ADR-0043 P1: real-token metering drives generational compaction. The
+    // meter prefers provider-reported usage (BodyAfterPrefix), and the
+    // lineage scope rotates on every accepted compaction.
+    let mut meter = TokenMeter::new(MeterConfig {
+        window_tokens: CONTEXT_BUDGET_TOKENS,
+        ..MeterConfig::default()
+    });
+    let mut cache_scope = input.cache_scope.clone();
+    let mut generation = generation_of(cache_scope.as_deref());
+    let mut previous_summary: Option<String> = None;
+
     let mut rounds = 0usize;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -271,11 +296,91 @@ pub async fn run_with_config(
             });
         }
 
+        // Build the full view (frozen prefix + this round's new messages)
+        // before both the compaction check and the prune.
+        let mut view_src = sent.clone();
+        view_src.extend(pending.iter().cloned());
+
+        // Generational compaction: only at the BodyAfterPrefix water mark.
+        // It replaces a continuous middle with a structured summary, rotates
+        // the cache lineage (one accepted cache rebuild), and re-freezes the
+        // new surface. Rejections count toward the circuit breaker.
+        if !sent.is_empty() && meter.should_compact(&view_src, QuerySource::Normal) {
+            let req = SurfaceCompactRequest {
+                surface: &view_src,
+                budget_tokens: meter.effective_budget(),
+                tool_defs: &tool_defs,
+                session_id: &input.session_id,
+                generation,
+                template: CompactTemplate::NineSection,
+                previous_summary: previous_summary.as_deref(),
+                protect_head: DEFAULT_PROTECT_HEAD,
+                tail_ratio: DEFAULT_TAIL_RATIO,
+            };
+            match compact_surface(&req) {
+                Ok(result) => {
+                    generation += 1;
+                    let new_scope = format!("{}:g{}", input.session_id, generation);
+                    events::publish_event(
+                        Arc::clone(&db_path),
+                        &input.session_id,
+                        StewardEventKind::Compaction,
+                        &json!({
+                            "session_id": &input.session_id,
+                            "phase": "committed",
+                            "generation": generation,
+                            "cache_scope": &new_scope,
+                            "shadowed_start": result.shadowed.0,
+                            "shadowed_end": result.shadowed.1,
+                            "freed_tokens": result.freed_tokens,
+                            "dropped_groups": result.dropped_groups,
+                            "l1_only": result.l1_only,
+                            "summary_chars": result.summary.len(),
+                        }),
+                    )
+                    .await;
+                    // Persist the rotated lineage so the NEXT run starts on
+                    // the new generation (append-only event stays the audit).
+                    let path = Arc::clone(&db_path);
+                    let sid = input.session_id.clone();
+                    let scope = new_scope.clone();
+                    let _ = spawn_blocking(move || {
+                        let db = crate::store::Db::open(&path)?;
+                        crate::store::repos::sessions::set_cache_scope(&db.0, &sid, &scope)?;
+                        Ok::<_, crate::store::StoreError>(())
+                    })
+                    .await;
+                    cache_scope = Some(new_scope);
+                    sent = result.surface;
+                    pending.clear();
+                    if !result.summary.is_empty() {
+                        previous_summary = Some(result.summary);
+                    }
+                    meter.record_success();
+                    meter.snip_freed = result.freed_tokens;
+                    view_src = sent.clone();
+                }
+                Err(rejection) => {
+                    meter.record_failure();
+                    events::publish_event(
+                        Arc::clone(&db_path),
+                        &input.session_id,
+                        StewardEventKind::Compaction,
+                        &json!({
+                            "session_id": &input.session_id,
+                            "phase": "rejected",
+                            "generation": generation,
+                            "reason": rejection.to_string(),
+                        }),
+                    )
+                    .await;
+                }
+            }
+        }
+
         // Prune only the pending tail; the already-sent prefix stays frozen
         // so the provider's prompt cache keeps hitting (ADR-0043). Emit an
         // audit event whenever pruning actually collapsed something.
-        let mut view_src = sent.clone();
-        view_src.extend(pending.iter().cloned());
         let pruned = prune_view_frozen(&view_src, sent.len(), CONTEXT_BUDGET_TOKENS);
         if pruned.stats != PruneStats::default() {
             events::publish_event(
@@ -304,7 +409,7 @@ pub async fn run_with_config(
             // breakpoints, OpenAI-compatible endpoints cache by prefix with
             // no wire marker, CLI agents opt out (ADR-0043).
             cache_retention: provider.cache_capability().retention(),
-            cache_scope: input.cache_scope.clone(),
+            cache_scope: cache_scope.clone(),
             external_session_id: None,
         };
         // Freeze exactly what goes on the wire for the next round.
@@ -363,6 +468,8 @@ pub async fn run_with_config(
         // context-usage panel can report a real cache_hit_ratio instead of
         // estimating one. Append-only; never blocks the reply on DB errors.
         if let Some(usage) = &response.usage {
+            // Feed exact token accounting back into the budget meter.
+            meter.observe(Some(usage));
             events::publish_event(
                 Arc::clone(&db_path),
                 &input.session_id,
@@ -1340,5 +1447,92 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].payload["cache_read_tokens"].as_i64(), Some(9_000));
         assert_eq!(events[0].payload["cache_write_tokens"].as_i64(), Some(500));
+    }
+
+    // ---- ADR-0043 P1: generational compaction --------------------------
+
+    #[test]
+    fn generation_of_parses_lineage_scope() {
+        assert_eq!(generation_of(None), 0);
+        assert_eq!(generation_of(Some("s1")), 0);
+        assert_eq!(generation_of(Some("s1:g3")), 3);
+        assert_eq!(generation_of(Some("s1:g12")), 12);
+    }
+
+    #[tokio::test]
+    async fn compaction_rotates_lineage_and_audits_the_replace() {
+        let dbp = db_path().await;
+        seed_provider(&dbp).await;
+        {
+            let db = Db::open(&dbp).unwrap();
+            db.0.execute(
+                "INSERT INTO sessions (id, title, created_at, updated_at, kind, cache_scope)
+                     VALUES ('s1', 'test', 1, 1, 'background', 's1')",
+                [],
+            )
+            .unwrap();
+        }
+        let mut first = tool_response(vec![call("c1", "read_app_state", json!({}))]);
+        first.usage = Some(crate::providers::Usage {
+            prompt_tokens: 20_000, // crosses the 18_432 BodyAfterPrefix water mark
+            completion_tokens: 40,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+        });
+        let fake = Arc::new(FakeLlm::new("f", vec![first, text_response("done")]));
+
+        let mut inp = input("s1", "latest task");
+        let mut history = Vec::new();
+        for i in 0..20 {
+            history.push(ChatMessage::user(format!(
+                "user turn {i} {}",
+                "x".repeat(2_000)
+            )));
+            history.push(ChatMessage::assistant(format!(
+                "assistant turn {i} {}",
+                "y".repeat(2_000)
+            )));
+        }
+        inp.history = history;
+        run_loop(dbp.clone(), fake.clone(), inp).await;
+
+        let db = Db::open(&dbp).unwrap();
+        let evts = events::list(
+            &db.0,
+            Some("s1"),
+            Some(StewardEventKind::Compaction.as_str()),
+            10,
+        )
+        .unwrap();
+        assert!(!evts.is_empty(), "compaction was attempted and audited");
+        let committed = evts.iter().find(|e| e.payload["phase"] == "committed");
+        assert!(committed.is_some(), "gates accepted: {evts:?}");
+        let ev = committed.unwrap();
+        assert!(ev.payload["shadowed_end"].as_i64().unwrap_or(0) > 0);
+        assert!(ev.payload["freed_tokens"].as_i64().unwrap_or(0) > 0);
+        // Lineage rotated and persisted for the next run.
+        let scope = crate::store::repos::sessions::cache_scope(&db.0, "s1")
+            .unwrap()
+            .expect("lineage persisted");
+        assert!(scope.ends_with(":g1"), "rotated scope: {scope}");
+        assert_eq!(ev.payload["cache_scope"].as_str(), Some(scope.as_str()));
+    }
+
+    #[tokio::test]
+    async fn compaction_is_skipped_below_the_water_mark() {
+        let dbp = db_path().await;
+        let fake = Arc::new(FakeLlm::new("f", vec![text_response("ok")]));
+        run_loop(dbp.clone(), fake.clone(), input("s1", "q")).await;
+        let db = Db::open(&dbp).unwrap();
+        let evts = events::list(
+            &db.0,
+            Some("s1"),
+            Some(StewardEventKind::Compaction.as_str()),
+            10,
+        )
+        .unwrap();
+        assert!(evts.is_empty(), "no compaction on a short conversation");
+        let requests = fake.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
     }
 }

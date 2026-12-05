@@ -216,7 +216,7 @@ fn content_hash(content: &str) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GroupKind {
+pub(crate) enum GroupKind {
     System,
     Plain,
     /// An assistant turn with tool calls plus its answers; kept atomic.
@@ -224,9 +224,9 @@ enum GroupKind {
 }
 
 #[derive(Debug)]
-struct Group {
-    kind: GroupKind,
-    messages: Vec<ChatMessage>,
+pub(crate) struct Group {
+    pub(crate) kind: GroupKind,
+    pub(crate) messages: Vec<ChatMessage>,
 }
 
 impl Group {
@@ -237,7 +237,7 @@ impl Group {
 
 /// Splits a view into atomic groups: a tool_call/tool_result pairing plus
 /// every single standalone message.
-fn group_messages(view: &[ChatMessage]) -> Vec<Group> {
+pub(crate) fn group_messages(view: &[ChatMessage]) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     let mut i = 0;
     while i < view.len() {
@@ -311,8 +311,9 @@ fn select_tail(groups: &[Group], budget_tokens: usize) -> usize {
 }
 
 /// Caps oversized tool results inside the kept tail when the tail alone
-/// exceeds the budget: each capped result is replaced by a one-line
-/// semantic summary (largest first, only while over budget).
+/// exceeds the budget: each capped result is replaced by a semantic
+/// one-liner **plus a recovery pointer** (ADR-0043 P1 / research §3.4(2)).
+/// Largest first, only while over budget.
 fn keep_within_budget(
     mut messages: Vec<ChatMessage>,
     budget_tokens: usize,
@@ -322,7 +323,7 @@ fn keep_within_budget(
         let Some((idx, summary)) = largest_summarizable(&messages).map(|idx| {
             let id = messages[idx].tool_call_id.clone();
             let (name, args) = call_lookup(&messages, id.as_deref());
-            let summary = summarize_tool_result(&name, args, &messages[idx].content);
+            let summary = offload_placeholder(&name, args, &messages[idx].content);
             (idx, summary)
         }) else {
             break;
@@ -331,6 +332,25 @@ fn keep_within_budget(
         stats.results_summarized += 1;
     }
     messages
+}
+
+/// A semantic one-liner that keeps the "what was run / what came back"
+/// clue and points at where the full output still lives. The append-only
+/// event log retains the original result; Exchange-enabled runs can replay
+/// it through `exchange_read`. This turns a context budget into a tool
+/// budget instead of silently clearing the result (research §3.2(1)).
+pub fn offload_placeholder(
+    tool_name: &str,
+    arguments: Option<&serde_json::Value>,
+    result: &str,
+) -> String {
+    format!(
+        "{}\n  ↳ full output retained in the append-only event log \
+         (steward.tool_result / message_received); replay via the transcript \
+         pointer or exchange_read. Do not redo the call unless the full output \
+         is actually needed.",
+        summarize_tool_result(tool_name, arguments, result)
+    )
 }
 
 /// Index of the largest tool result worth summarizing (placeholders and
@@ -568,6 +588,12 @@ fn call_for<'a>(
 fn approx_tokens(messages: &[ChatMessage]) -> usize {
     let chars: usize = messages.iter().map(|m| m.content.len()).sum();
     chars / CHARS_PER_TOKEN
+}
+
+/// Approximate token count of a message view (chars/4). Shared with the
+/// compaction budget meter (ADR-0043 P1).
+pub(crate) fn estimate_tokens(messages: &[ChatMessage]) -> usize {
+    approx_tokens(messages)
 }
 
 #[cfg(test)]

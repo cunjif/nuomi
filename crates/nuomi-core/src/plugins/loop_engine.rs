@@ -672,6 +672,7 @@ mod tests {
                 name: "add".into(),
                 description: "adds".into(),
                 parameters: json!({}),
+                reproducible: false,
             }
         }
         async fn execute(&self, args: &serde_json::Value) -> Result<String, HarnessError> {

@@ -39,6 +39,7 @@ fn handoff_tool_def() -> ToolDef {
             },
             "required": ["target"]
         }),
+        reproducible: false,
     }
 }
 

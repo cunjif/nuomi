@@ -92,12 +92,18 @@ pub trait StewardTool: Send + Sync {
     ) -> Result<ToolOutcome, StewardError>;
 }
 
+/// Read-only / replayable steward tools whose results can be dropped from
+/// context and re-fetched (ADR-0043 P1, research doc §3.4). Anything with a
+/// side effect (proposals, dispatch, evolution) stays non-reproducible.
+const REPRODUCIBLE_STEWARD_TOOLS: &[&str] = &["read_app_state", "list_schedules", "list_tasks"];
+
 /// Serializes a tool definition into the providers-layer `ToolDef` wire type.
 fn tool_def(tool: &dyn StewardTool) -> ToolDef {
     ToolDef {
         name: tool.name().to_string(),
         description: tool.description().to_string(),
         parameters: tool.parameters_schema(),
+        reproducible: REPRODUCIBLE_STEWARD_TOOLS.contains(&tool.name()),
     }
 }
 

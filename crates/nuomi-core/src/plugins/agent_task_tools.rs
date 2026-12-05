@@ -151,6 +151,7 @@ impl Tool for CreateSelfTaskTool {
                 "required": ["title"],
                 "additionalProperties": false,
             }),
+            reproducible: false,
         }
     }
 
@@ -452,6 +453,7 @@ impl Tool for ProposeTeamDispatchTool {
                 "required": ["task_ids"],
                 "additionalProperties": false,
             }),
+            reproducible: false,
         }
     }
 

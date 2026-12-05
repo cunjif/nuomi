@@ -54,6 +54,7 @@ pub enum StewardEventKind {
     ToolResult,
     ContextPruned,
     LlmUsage,
+    Compaction,
     Message,
     ReplyCompleted,
     ConfigChangeCancelled,
@@ -86,6 +87,7 @@ impl StewardEventKind {
             Self::ToolResult => "steward.tool_result",
             Self::ContextPruned => "steward.context_pruned",
             Self::LlmUsage => "steward.llm_usage",
+            Self::Compaction => "steward.compaction",
             Self::Message => "steward.message",
             Self::ReplyCompleted => "steward.reply_completed",
             Self::ConfigChangeCancelled => "steward.config_change_cancelled",
@@ -118,6 +120,7 @@ impl StewardEventKind {
             Self::ToolResult,
             Self::ContextPruned,
             Self::LlmUsage,
+            Self::Compaction,
             Self::Message,
             Self::ReplyCompleted,
             Self::ConfigChangeCancelled,
@@ -298,10 +301,10 @@ mod tests {
     #[test]
     fn all_kinds_have_distinct_strings() {
         let kinds = StewardEventKind::all();
-        assert_eq!(kinds.len(), 26);
+        assert_eq!(kinds.len(), 27);
         let strs: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
         let unique: std::collections::HashSet<&str> = strs.iter().copied().collect();
-        assert_eq!(unique.len(), 26, "all 26 kind strings must be distinct");
+        assert_eq!(unique.len(), 27, "all 27 kind strings must be distinct");
     }
 
     #[test]
@@ -444,7 +447,7 @@ mod tests {
             log(&conn, "test", *kind, &json!({"kind": kind.as_str()})).unwrap();
         }
         let evts = list(&conn, Some("test"), None, 100).unwrap();
-        assert_eq!(evts.len(), 26);
+        assert_eq!(evts.len(), 27);
     }
 
     // T8-13: zero-intrusion verification
