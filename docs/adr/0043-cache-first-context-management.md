@@ -1,6 +1,6 @@
 # ADR 0043: 缓存优先的上下文管理（Cache-First Context Manager）
 
-- **状态**: Accepted；P0-A/B/C 已交付（2026-12-04），P1 已交付（2026-12-05），P2 已交付（2026-12-05）
+- **状态**: Accepted；P0-A/B/C（2026-12-04）、P1（2026-12-05）、P2（2026-12-05）、P3（2026-12-05）均已交付
 - **日期**: 2026-12-04
 - **决策者**: user + core-engineer / bridge-engineer
 - **依据**: `docs/research/agent-context-management-2025-2026.md`（§3.3 缓存纪律、§4.1 dsh surface replace、§4.2/4.3 Claude Code / Codex、§7 nuomi 映射）
@@ -91,6 +91,14 @@ OpenAI 兼容:      hit = cache_read / prompt_tokens                            
 
 **记忆分层 + 双时态**（migration 0051）：`memory_entries` 增 `layer`（working / episodic / semantic，默认 episodic）、`valid_from`、`valid_to`；`MemoryEntry` 带 serde default 保持兼容。`remember` 把 user_profile 事实提升为 semantic，其余为 episodic；recall / list / search / user_profile 只返回 `valid_to IS NULL`，并按 semantic > episodic > working 排序；`invalidate(id, at)` 写 `valid_to` 不删行，`MemoryService::invalidate` 暴露软失效。**写路径的 LLM ADD/UPDATE/DELETE 决策留 P3**（研究 §6.4），本批只做「可解释的分层与失效」，不引入额外的写入模型调用。
 
+### 7. P3：真实落盘 + 写入决策 + 可选精化（已实现）
+
+**ArtifactStore**（`steward/artifact_store.rs`）：超大工具结果（> 8,000 字符）写入 `<db_dir>/.nuomi/artifacts/<session>/<id>.txt`，上下文中替换为 `[artifact <id>] … read_artifact('<id>', offset, limit)`。落盘在**写入时一次性决定**（符合不变量 1），I/O 失败回退内联正文（不丢结果）。id 只保留 `[A-Za-z0-9_-]`，写入前再校验路径不越出 root。`read_artifact` 是新的只读 steward 工具（标记 reproducible），分片返回 `content/total_chars/has_more/next_offset`。
+
+**记忆写入决策**（`plugins/memory_decide.rs`）：`extract_facts` 本地抽取 1–3 条陈述句（丢弃问句与碎片）；只有**已召回相似候选**时才调用一次 provider 判定 `ADD / UPDATE / DELETE / NOOP`；无候选、无 provider、超时、不可解析、未知 target 全部降级为 `ADD`。`apply` 中 `UPDATE`/`DELETE` 走 `invalidate` 软失效（双时态），绝不硬删。接线点在 `facade` 的自动记忆写入（`tokio::spawn`，不阻塞回复）。
+
+**摘要精化**（`compact::refine_summary`）：默认关闭（`app_settings` 键 `steward.compaction.llm_refine`）。开启且 provider 为原生端点时，用本地摘要作草稿请求一次精化；失败或空回复保留本地摘要；精化结果必须**再过一遍四道质量门**才替换。CLI 端点不参与（`complete` 会起进程）。
+
 ## 落地路线
 
 | 优先级 | 内容 | 本次交付 |
@@ -100,6 +108,7 @@ OpenAI 兼容:      hit = cache_read / prompt_tokens                            
 | **P0-C** | usage 事件 + `cache_hit_ratio` + DTO/bindings/前端 | ✅ |
 | **P1** | `TokenMeter`（provider usage 优先 / chars/4 回退）+ `should_compact`（BodyAfterPrefix、输出预留、递归守卫、熔断、snip_freed）；`ToolDef.reproducible` 可遗忘白名单；结构化九段式/handoff 摘要 + 迭代 + 本地 PTL；`commit_compaction` 四道质量门；`compact_surface` 成本阶梯（L1 占位符 → L3 摘要 → L4 头尾保留）；代际提交 + lineage 轮换 + `steward.compaction` 事件 | ✅ |
 | **P2** | HandoffEnvelope + distill（≤1.5K）、子 Agent 独立 lineage `{run}:g0:{child}`、steward 跨轮重放 tool_call/tool_result、记忆分层（working/episodic/semantic）+ 双时态（migration 0051 + `invalidate`） | ✅ |
+| **P3** | 真实 ArtifactStore（落盘 + `read_artifact` JIT）+ 记忆写入 LLM 决策（候选存在才调用、失败降级 ADD）+ 可选摘要精化（开关默认关、精化后重过质量门） | ✅ |
 
 **P0-A 与 P0-B 必须同批**：只开缓存而不停止前缀重写，命中率会在超预算瞬间跌回 0。
 
@@ -115,9 +124,9 @@ OpenAI 兼容:      hit = cache_read / prompt_tokens                            
 - 代际切换必然有一次全量缓存重建：接受一次、换后续稳定，不算缺陷。
 - Anthropic 默认 5 分钟 TTL 与桌面交互节奏需实测，`Long`(1h, 2× 写入费) 不默认启用。
 - ~~steward 的 `steward_history` 只重放 user/assistant 文本~~ → P2 已由 `steward_timeline` 补齐工具轮重放。
-- P1 摘要仍为零额外 LLM 调用：`render_llm_prompt` 只是预留接口。若实测摘要质量不足，再按端点能力开关接一次 LLM 精化（需同时处理压缩请求自身的 PTL）。
-- L0「大结果落盘」落地为「语义占位符 + 事件日志/`exchange_read` 回查指针」：steward 路径不持有 `ExchangeJournal` 实例，真正的 artifact store 落盘仍是 P3。
-- P2 的记忆分层只做「可解释的分层 + 双时态失效」，不做研究 §6.4 的 LLM 写决策（ADD/UPDATE/DELETE/NOOP）——那需要把一次 LLM 判断放进写入路径，属于 P3。
+- P3 已把三项遗留落实：真实 artifact 落盘（`read_artifact` JIT）、记忆写入的 LLM 决策（候选存在才调用，失败一律降级 ADD）、可选的摘要精化（默认关闭，精化后再过四道门）。
+- 剩余可选增强（不阻塞）：记忆的向量检索、写决策的离线批量重写、artifact 的自动清理（当前按 session 目录保留，靠后续 GC 处理）。
+- 记忆写决策引入了一次 LLM 调用（仅当召回相似候选时）；若成本敏感，可在 `MemoryService` 调用点前置判断或改为后台批处理。
 - `HandoffEnvelope.cache_scope` 已随信封传递；真正把它注入 `ChatRequest` 的仍是 executor / session 层——team/dev_team 走独立 session，天然隔离。
 - 不以「压缩率」为 KPI；看 `cache_hit_ratio`、`success/token`、`compaction survival`。
 - 不删 `events` 表原文（可审计/回放）。

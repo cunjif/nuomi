@@ -10,10 +10,11 @@
 
 use std::collections::HashSet;
 
+use crate::providers::client::LlmProvider;
 use crate::providers::context::{
     estimate_tokens, group_messages, offload_placeholder, repair_message_sequence, Group,
 };
-use crate::providers::types::{ChatMessage, MessageRole, ToolDef};
+use crate::providers::types::{CacheRetention, ChatMessage, ChatRequest, MessageRole, ToolDef};
 
 /// Token budget allowed for the summary input (the middle being replaced).
 pub const DEFAULT_SUMMARY_BUDGET_TOKENS: usize = 4_096;
@@ -467,6 +468,52 @@ fn prefix(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+// ---------------------------------------------------------------- L3 refinement
+
+/// Optional L3 refinement (ADR-0043 P3): asks the bound provider to rewrite
+/// the local summary into a tighter one. One retry with a halved draft covers
+/// the common "summary request itself too long" failure; any provider error
+/// or empty reply returns `None`, so the caller keeps the zero-LLM summary.
+/// This is one-shot and deliberately does NOT request prompt caching.
+pub async fn refine_summary(
+    provider: &dyn LlmProvider,
+    model: &str,
+    local_summary: &str,
+) -> Option<String> {
+    let total = local_summary.chars().count();
+    for attempt in 0..2 {
+        let budget = if attempt == 0 {
+            total
+        } else {
+            (total / 2).max(1)
+        };
+        let draft: String = local_summary.chars().take(budget).collect();
+        let request = ChatRequest {
+            model: model.to_string(),
+            system_prompt: Some(
+                "Rewrite the following draft into a tighter continuation summary. \
+                 Keep every user quote, file path, error and next step verbatim; \
+                 drop only clearly stale detail. Reply with the summary only."
+                    .to_string(),
+            ),
+            messages: vec![ChatMessage::user(draft)],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: Some(1_500),
+            cache_retention: CacheRetention::None,
+            cache_scope: None,
+            external_session_id: None,
+        };
+        if let Ok(response) = provider.complete(&request).await {
+            let text = response.content.trim();
+            if !text.is_empty() {
+                return Some(text.to_string());
+            }
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------- cost ladder
 
 /// Protect the first N complete API turns (head) and the most recent
@@ -880,6 +927,19 @@ mod tests {
         assert!(s2.text().contains("original goal: refactor the loader"));
         assert!(s2.text().contains("now also fix the tests"));
         assert!(s2.text().contains("generation=2"));
+    }
+
+    #[tokio::test]
+    async fn refine_summary_returns_the_provider_rewrite() {
+        let provider = crate::providers::fake::FakeLlm::new(
+            "f",
+            vec![crate::providers::ChatResponse {
+                content: "refined summary".into(),
+                ..crate::providers::ChatResponse::default()
+            }],
+        );
+        let out = refine_summary(&provider, "m", "draft summary").await;
+        assert_eq!(out.as_deref(), Some("refined summary"));
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod hooks;
 pub mod loop_engine;
 pub mod mcp;
 pub mod memory;
+pub mod memory_decide;
 pub mod sandbox;
 pub mod sdk_builtin;
 pub mod system_prompt;

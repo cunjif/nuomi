@@ -919,10 +919,43 @@ impl NuomiKernel {
                 let tags = mc.tags.clone();
                 let rid = overlay_role_id.clone();
                 let task_text = task.to_string();
+                // ADR-0043 P3: decide ADD/UPDATE/DELETE/NOOP instead of
+                // appending every turn. No candidate → local ADD (no LLM);
+                // any provider failure → ADD (never silently drop).
+                let decide_provider = Arc::clone(&self.provider);
+                let decide_model = self.model.clone();
                 tokio::spawn(async move {
-                    let _ = mem
-                        .remember(task_text, Some(sid), tags, "turn_user_input", false, rid)
+                    let facts = crate::plugins::memory_decide::extract_facts(&task_text);
+                    if facts.is_empty() {
+                        // Nothing declarative in this turn: keep the legacy
+                        // raw-turn row so short inputs are not lost.
+                        let _ = mem
+                            .remember(task_text, Some(sid), tags, "turn_user_input", false, rid)
+                            .await;
+                        return;
+                    }
+                    for fact in facts {
+                        let candidates = mem
+                            .recall(Some(fact.clone()), None, rid.clone(), 5)
+                            .await
+                            .unwrap_or_default();
+                        let op = crate::plugins::memory_decide::decide(
+                            Some(decide_provider.as_ref()),
+                            &decide_model,
+                            &fact,
+                            &candidates,
+                        )
                         .await;
+                        let _ = crate::plugins::memory_decide::apply(
+                            &mem,
+                            &op,
+                            fact,
+                            Some(sid.clone()),
+                            tags.clone(),
+                            rid.clone(),
+                        )
+                        .await;
+                    }
                 });
             }
         }

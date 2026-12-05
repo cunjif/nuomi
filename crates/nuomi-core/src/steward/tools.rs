@@ -17,6 +17,7 @@ use crate::harness::EventBus;
 use crate::providers::{SecretStore, ToolDef};
 use crate::store::Db;
 
+use super::artifact_store::{ArtifactStore, DEFAULT_READ_LIMIT as ARTIFACT_READ_DEFAULT_LIMIT};
 use super::config_change::{self, ConfigTarget};
 use super::cycle::{self, EvolutionTrigger};
 use super::kernel::StewardReply;
@@ -95,7 +96,12 @@ pub trait StewardTool: Send + Sync {
 /// Read-only / replayable steward tools whose results can be dropped from
 /// context and re-fetched (ADR-0043 P1, research doc §3.4). Anything with a
 /// side effect (proposals, dispatch, evolution) stays non-reproducible.
-const REPRODUCIBLE_STEWARD_TOOLS: &[&str] = &["read_app_state", "list_schedules", "list_tasks"];
+const REPRODUCIBLE_STEWARD_TOOLS: &[&str] = &[
+    "read_app_state",
+    "list_schedules",
+    "list_tasks",
+    "read_artifact",
+];
 
 /// Serializes a tool definition into the providers-layer `ToolDef` wire type.
 fn tool_def(tool: &dyn StewardTool) -> ToolDef {
@@ -159,6 +165,7 @@ impl StewardToolRegistry {
             Arc::new(ProposeTeamDispatchTool),
             Arc::new(DispatchTaskNowTool),
             Arc::new(ListTasksTool),
+            Arc::new(ReadArtifactTool),
         ];
         for tool in builtins {
             if let Err(e) = reg.register(tool) {
@@ -890,6 +897,74 @@ impl StewardTool for ListTasksTool {
     }
 }
 
+/// `read_artifact` — pages back an oversized tool output that the loop
+/// offloaded to disk (ADR-0043 P3). The model receives the handle in the tool
+/// result it already saw; this is the JIT path to the full text.
+struct ReadArtifactTool;
+
+#[async_trait]
+impl StewardTool for ReadArtifactTool {
+    fn name(&self) -> &'static str {
+        "read_artifact"
+    }
+
+    fn description(&self) -> &'static str {
+        "Read a page of an offloaded tool output by its artifact id. Use offset/limit to page through large outputs."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Artifact id from the tool result" },
+                "offset": { "type": "integer", "minimum": 0, "description": "Character offset (default 0)" },
+                "limit": { "type": "integer", "minimum": 1, "description": "Max characters to return" }
+            },
+            "required": ["id"]
+        })
+    }
+
+    async fn execute(
+        &self,
+        ctx: &StewardToolContext,
+        arguments: &serde_json::Value,
+    ) -> Result<ToolOutcome, StewardError> {
+        let id = arguments
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| StewardError::Intent("'id' is required".into()))?
+            .to_string();
+        let offset = arguments
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let limit = arguments
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(ARTIFACT_READ_DEFAULT_LIMIT);
+        let db_path = ctx.db_path.to_string();
+        let session_id = ctx.session_id.clone();
+        let id_for_read = id.clone();
+        let (chunk, total) = spawn_blocking(move || {
+            let store = ArtifactStore::beside_db(&db_path);
+            store.read(&session_id, &id_for_read, offset, limit)
+        })
+        .await
+        .map_err(|e| StewardError::Store(format!("join error: {e}")))?
+        .map_err(|e| StewardError::Store(format!("artifact read failed: {e}")))?;
+        let next = offset.saturating_add(chunk.chars().count());
+        Ok(ToolOutcome::Result(json!({
+            "id": id,
+            "offset": offset,
+            "content": chunk,
+            "total_chars": total,
+            "has_more": next < total,
+            "next_offset": if next < total { Some(next) } else { None },
+        })))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,6 +1029,7 @@ mod tests {
                 "propose_team_dispatch",
                 "dispatch_task_now",
                 "list_tasks",
+                "read_artifact",
             ]
         );
     }
@@ -983,7 +1059,7 @@ mod tests {
     fn tool_defs_serialization_format() {
         let reg = StewardToolRegistry::with_builtin_tools();
         let defs = reg.tool_defs();
-        assert_eq!(defs.len(), 8);
+        assert_eq!(defs.len(), 9);
         for def in &defs {
             assert!(!def.name.is_empty());
             assert!(!def.description.is_empty());

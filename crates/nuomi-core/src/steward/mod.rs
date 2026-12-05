@@ -24,6 +24,7 @@
 //! - `prompt_optimizer`: one-shot draft rewrite on the bound provider
 
 pub mod artifact;
+pub mod artifact_store;
 pub mod attachments;
 pub mod cleanse;
 pub mod config_change;

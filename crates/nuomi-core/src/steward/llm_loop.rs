@@ -36,9 +36,10 @@ use crate::providers::compact::{
 use crate::providers::context::{prune_view_frozen, PruneStats};
 use crate::providers::token_meter::{MeterConfig, QuerySource, TokenMeter};
 use crate::providers::{
-    ChatMessage, ChatRequest, ChatResponse, ProviderError, SecretStore, StreamEvent,
+    ChatMessage, ChatRequest, ChatResponse, ProviderError, SecretStore, StreamEvent, ToolCall,
 };
 
+use super::artifact_store::{ArtifactStore, ARTIFACT_THRESHOLD_CHARS};
 use super::events::{self, StewardEventKind};
 use super::kernel::{check_safety_policy, StewardReply};
 use super::snapshot;
@@ -48,6 +49,10 @@ use super::StewardError;
 /// `app_settings` key for the total loop timeout in milliseconds.
 pub const LLM_TIMEOUT_MS_KEY: &str = "steward_llm_timeout_ms";
 /// `app_settings` key for the tool-round cap.
+/// `app_settings` key: opt into LLM refinement of compaction summaries
+/// (ADR-0043 P3). Off unless explicitly enabled.
+pub const LLM_REFINE_KEY: &str = "steward.compaction.llm_refine";
+
 pub const MAX_TOOL_ROUNDS_KEY: &str = "steward_max_tool_rounds";
 /// Default total loop timeout (spec 5.1 / design §2.1.3.1).
 pub const DEFAULT_LLM_TIMEOUT_MS: u64 = 60_000;
@@ -66,6 +71,9 @@ pub struct StewardLoopConfig {
     pub llm_timeout_ms: u64,
     /// Maximum tool-dispatch rounds before the loop circuit-breaks.
     pub max_tool_rounds: usize,
+    /// ADR-0043 P3: ask the bound provider to refine compaction summaries.
+    /// Off by default — the zero-LLM local summary stays the baseline.
+    pub llm_refine: bool,
 }
 
 impl Default for StewardLoopConfig {
@@ -73,6 +81,7 @@ impl Default for StewardLoopConfig {
         Self {
             llm_timeout_ms: DEFAULT_LLM_TIMEOUT_MS,
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            llm_refine: false,
         }
     }
 }
@@ -99,9 +108,18 @@ impl StewardLoopConfig {
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|n| *n > 0)
                 .unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
+            let llm_refine = crate::store::repos::settings::get(conn, LLM_REFINE_KEY)
+                .ok()
+                .flatten()
+                .map(|v| {
+                    let v = v.trim().to_ascii_lowercase();
+                    v == "1" || v == "true" || v == "on"
+                })
+                .unwrap_or(false);
             Self {
                 llm_timeout_ms: timeout,
                 max_tool_rounds: rounds,
+                llm_refine,
             }
         })
         .await
@@ -153,6 +171,45 @@ const EMPTY_REPLY: &str = "模型返回了空回复，请重试。";
 /// `ensure_status` already caps vendor bodies at 4 KiB, but a chat bubble
 /// should stay readable.
 const PROVIDER_ERROR_DETAIL_MAX_CHARS: usize = 500;
+
+/// ADR-0043 P3: tool outputs above [`ARTIFACT_THRESHOLD_CHARS`] are written
+/// to the artifact store and replaced by a handle + JIT pointer. Any I/O
+/// failure degrades to the inline body — the result is never lost.
+async fn offload_if_large(
+    db_path: &Arc<str>,
+    session_id: &str,
+    call: &ToolCall,
+    content: String,
+) -> String {
+    let chars = content.chars().count();
+    if chars <= ARTIFACT_THRESHOLD_CHARS {
+        return content;
+    }
+    let db = db_path.to_string();
+    let sid = session_id.to_string();
+    let id = format!("{}-{}", call.name, call.id);
+    let body = content.clone();
+    let write_id = id.clone();
+    let stored = spawn_blocking(move || {
+        let store = ArtifactStore::beside_db(&db);
+        store.put(&sid, &write_id, &body)
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok());
+
+    match stored {
+        Some(id) => format!(
+            "[artifact {id}] {tool} output ({chars} chars)\n  \
+             ↳ Full output is stored on disk. Call read_artifact('{id}', offset, limit) \
+             to page through it; do not redo the tool call unless the content is needed.",
+            id = id,
+            tool = call.name,
+            chars = chars
+        ),
+        None => content,
+    }
+}
 
 /// Extracts the generation counter from a lineage scope of the form
 /// `{session_id}:gN`. Unset / legacy scopes start at generation 0.
@@ -319,6 +376,39 @@ pub async fn run_with_config(
             };
             match compact_surface(&req) {
                 Ok(result) => {
+                    let mut result = result;
+                    // ADR-0043 P3: optional LLM refinement. Only native
+                    // providers refine (CLI `complete` would spawn a process);
+                    // any failure keeps the zero-LLM local summary, and the
+                    // refined text must pass the same four gates again.
+                    let native = !matches!(
+                        provider.cache_capability(),
+                        crate::providers::CacheCapability::None
+                    );
+                    if config.llm_refine && native && !result.summary.is_empty() {
+                        if let Some(refined) = crate::providers::compact::refine_summary(
+                            provider.as_ref(),
+                            model,
+                            &result.summary,
+                        )
+                        .await
+                        {
+                            let mut replaced = result.surface.clone();
+                            if let Some(msg) = replaced
+                                .iter_mut()
+                                .find(|m| m.content.contains("[Context compacted"))
+                            {
+                                msg.content = refined.clone();
+                            }
+                            let must_keep = crate::providers::compact::must_keep_from(&view_src);
+                            if let Ok(gated) = crate::providers::compact::commit_compaction(
+                                &view_src, &replaced, &must_keep,
+                            ) {
+                                result.surface = gated;
+                                result.summary = refined;
+                            }
+                        }
+                    }
                     generation += 1;
                     let new_scope = format!("{}:g{}", input.session_id, generation);
                     events::publish_event(
@@ -625,6 +715,10 @@ pub async fn run_with_config(
                         }),
                     );
                     let content = serde_json::to_string(&payload)?;
+                    // ADR-0043 P3: oversized results go to disk and the model
+                    // gets a real handle it can page back via read_artifact.
+                    let content =
+                        offload_if_large(&db_path, &input.session_id, call, content).await;
                     pending.push(ChatMessage::tool_result(call.id.clone(), content));
                 }
             }
@@ -755,6 +849,7 @@ mod tests {
         StewardLoopConfig {
             llm_timeout_ms: 5_000,
             max_tool_rounds: 6,
+            ..StewardLoopConfig::default()
         }
     }
 
@@ -938,6 +1033,7 @@ mod tests {
             StewardLoopConfig {
                 llm_timeout_ms: 5_000,
                 max_tool_rounds: 2,
+                ..StewardLoopConfig::default()
             },
         )
         .await
@@ -988,6 +1084,7 @@ mod tests {
             StewardLoopConfig {
                 llm_timeout_ms: 50,
                 max_tool_rounds: 6,
+                ..StewardLoopConfig::default()
             },
         )
         .await
@@ -1516,6 +1613,29 @@ mod tests {
             .expect("lineage persisted");
         assert!(scope.ends_with(":g1"), "rotated scope: {scope}");
         assert_eq!(ev.payload["cache_scope"].as_str(), Some(scope.as_str()));
+    }
+
+    #[tokio::test]
+    async fn oversized_tool_output_is_offloaded_and_recoverable() {
+        let dbp = db_path().await;
+        let call = call("c1", "terminal", json!({}));
+        let big = "x".repeat(ARTIFACT_THRESHOLD_CHARS + 10);
+        let out = offload_if_large(&dbp, "s1", &call, big.clone()).await;
+        assert!(out.contains("[artifact terminal-c1]"), "{out}");
+        assert!(out.contains("read_artifact('terminal-c1'"));
+        let store = crate::steward::artifact_store::ArtifactStore::beside_db(&dbp);
+        let (chunk, total) = store.read("s1", "terminal-c1", 0, 100).unwrap();
+        assert_eq!(total, big.chars().count());
+        assert_eq!(chunk.chars().count(), 100);
+    }
+
+    #[tokio::test]
+    async fn small_tool_output_stays_inline() {
+        let dbp = db_path().await;
+        let call = call("c1", "terminal", json!({}));
+        let small = "ok".to_string();
+        let out = offload_if_large(&dbp, "s1", &call, small.clone()).await;
+        assert_eq!(out, small);
     }
 
     #[tokio::test]
