@@ -14,9 +14,11 @@ use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::harness::{Context, Event, HarnessError, Plugin};
+use crate::providers::context::prune_view_frozen;
 use crate::providers::{ChatMessage, ChatRequest, LlmProvider, SecretStore, StreamEvent, ToolCall};
 use crate::services::authorization::{AuthorizationGate, GateOutcome};
 use crate::services::source_collector::{self, SourceEntry};
+use crate::steward::llm_loop::CONTEXT_BUDGET_TOKENS;
 use crate::tools::budget::ResultBudget;
 use crate::tools::events::ToolEventSink;
 use crate::tools::executor::Executor;
@@ -141,6 +143,9 @@ pub struct LoopEngine {
     use_executor: bool,
     /// Result budget threshold in chars; 0 disables truncation.
     result_budget_chars: usize,
+    /// ADR-0043/0045: freeze the already-sent prefix and prune only the
+    /// tail, so the provider's prompt cache keeps hitting.
+    cache_first: bool,
 }
 
 /// Drains the collected source evidence (poison-tolerant, like drain_queue).
@@ -180,7 +185,14 @@ impl LoopEngine {
             tool_runtime: None,
             use_executor: false,
             result_budget_chars: 0,
+            cache_first: false,
         }
+    }
+
+    /// Enables prefix freezing + tail-only pruning (ADR-0043 discipline).
+    pub fn with_cache_first(mut self, enabled: bool) -> Self {
+        self.cache_first = enabled;
+        self
     }
 
     /// Gives context-aware tools the database + secret store they need.
@@ -488,6 +500,9 @@ impl LoopEngine {
 
         let mut steps = 0usize;
         let mut last_cli_session_id: Option<String> = None;
+        // ADR-0043/0045: messages sent so far stay byte-identical; only the
+        // tail may be pruned. `sent_len` is a message count into `transcript`.
+        let mut sent_len = transcript.len();
         while steps < self.config.max_steps {
             if self.cancelled() {
                 // Session-scoped payload: the shell bridge drops session
@@ -516,12 +531,20 @@ impl LoopEngine {
                 .map(|hook| hook(steps))
                 .unwrap_or_default();
             let provider = turn_override.provider.as_ref().unwrap_or(&self.provider);
+            let request_messages = if self.cache_first {
+                let pruned = prune_view_frozen(&transcript, sent_len, CONTEXT_BUDGET_TOKENS);
+                transcript = pruned.messages.clone();
+                sent_len = pruned.messages.len();
+                pruned.messages
+            } else {
+                transcript.clone()
+            };
             let request = ChatRequest {
                 model: turn_override
                     .model
                     .unwrap_or_else(|| self.config.model.clone()),
                 system_prompt: Some(system_prompt.clone()),
-                messages: transcript.clone(),
+                messages: request_messages,
                 tools: defs.clone(),
                 temperature: turn_override.temperature,
                 max_tokens: turn_override.max_tokens,
@@ -765,6 +788,12 @@ impl LoopEngine {
                     }
                     transcript.push(ChatMessage::tool_result(call.id, result));
                 }
+            }
+
+            if self.cache_first {
+                // Everything produced this turn (assistant + tool results) is
+                // frozen for the next request; only new steering stays tail.
+                sent_len = transcript.len();
             }
 
             // Steering drained at turn end enters the context before the
@@ -1330,6 +1359,31 @@ mod tests {
             .expect("tool message");
         assert!(tool_msg.content.starts_with("[tool error]"));
         assert!(tool_msg.content.contains("\"code\":\"internal\""));
+    }
+
+    #[tokio::test]
+    async fn cache_first_freezes_the_already_sent_prefix() {
+        let provider = Arc::new(FakeLlm::new(
+            "fake",
+            vec![tool_call_response(), FakeLlm::response("done")],
+        ));
+        let ctx = Context::default();
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(AddTool)).await.unwrap();
+        let engine =
+            LoopEngine::new(provider.clone(), LoopConfig::default()).with_cache_first(true);
+        engine.run(&ctx, &tools, None, None, "add").await.unwrap();
+
+        let reqs = provider.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let first = &reqs[0].messages;
+        let second = &reqs[1].messages;
+        assert!(!first.is_empty());
+        assert!(second.len() > first.len());
+        for (a, b) in first.iter().zip(second.iter()) {
+            assert_eq!(a.role, b.role);
+            assert_eq!(a.content, b.content);
+        }
     }
 
     #[tokio::test]

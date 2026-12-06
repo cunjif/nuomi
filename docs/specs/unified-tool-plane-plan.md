@@ -18,7 +18,7 @@
 | T0.8 ResultBudget | ✅ | 截断/落盘/续读、字符计数 |
 | T0.9 事件面 | ✅（模块级） | call/result/denied/timeout/error；待接统一 loop |
 | T0.10 执行器接入 | ◐ 路径已通 | LoopEngine 增 `with_executor/with_tool_runtime/with_result_budget`；默认关闭；3 个端到端用例（执行/结构化错误/白名单） |
-| T0.5 steward 合并 | ⬜ 未开始 | 需把 sent/pending+代际迁入统一 loop（下一步，最高风险） |
+| T0.5 steward 合并 | ◐ 前缀冻结已移植 | LoopEngine 增 `with_cache_first`（sent_len 冻结 + `prune_view_frozen` 只裁尾部），默认关闭；代际压缩（TokenMeter + compact_surface + generation 轮换）与 steward 切流未做 |
 | T0.11 离线契约集 | ◐ 部分 | 模块级 54 + loop 17 用例绿；双跑对比待 T0.5 |
 | T0.12 门禁/文档 | ◐ 部分 | clippy 零警告；循环/steward/facade/sideload/CLI 回归绿；principle.md 待 T0.5 |
 
