@@ -126,6 +126,12 @@ impl CreateSelfTaskTool {
 
 #[async_trait]
 impl Tool for CreateSelfTaskTool {
+    fn annotations(&self) -> Option<crate::tools::ToolAnnotations> {
+        Some(
+            crate::tools::ToolAnnotations::declared(false, true, false, false).with_timeout(10_000),
+        )
+    }
+
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "create_self_task".into(),
@@ -428,6 +434,13 @@ impl ProposeTeamDispatchTool {
 
 #[async_trait]
 impl Tool for ProposeTeamDispatchTool {
+    fn annotations(&self) -> Option<crate::tools::ToolAnnotations> {
+        Some(
+            crate::tools::ToolAnnotations::declared(false, false, false, false)
+                .with_timeout(10_000),
+        )
+    }
+
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "propose_team_dispatch".into(),

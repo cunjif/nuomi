@@ -96,6 +96,11 @@ pub trait StewardTool: Send + Sync {
 /// Read-only / replayable steward tools whose results can be dropped from
 /// context and re-fetched (ADR-0043 P1, research doc §3.4). Anything with a
 /// side effect (proposals, dispatch, evolution) stays non-reproducible.
+/// Public form of the reproducible list (ADR-0045 adapter).
+pub fn is_reproducible(name: &str) -> bool {
+    REPRODUCIBLE_STEWARD_TOOLS.contains(&name)
+}
+
 const REPRODUCIBLE_STEWARD_TOOLS: &[&str] = &[
     "read_app_state",
     "list_schedules",

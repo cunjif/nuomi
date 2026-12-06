@@ -276,10 +276,16 @@ struct NppTool {
     /// (ADR-0039); eager plugins' handles stay running.
     conn: Arc<PluginHandle>,
     timeout: Duration,
+    /// ADR-0045: manifest-declared annotations; `None` = undeclared.
+    annotations: Option<crate::tools::ToolAnnotations>,
 }
 
 #[async_trait]
 impl Tool for NppTool {
+    fn annotations(&self) -> Option<crate::tools::ToolAnnotations> {
+        self.annotations.clone()
+    }
+
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.qualified_name.clone(),
@@ -522,6 +528,17 @@ impl SideloadedPlugin {
                     parameters: contribution.input.clone(),
                     conn: Arc::clone(handle),
                     timeout: Duration::from_millis(contribution.timeout_ms),
+                    annotations: contribution.annotations.as_ref().map(|spec| {
+                        let mut annotations = crate::tools::ToolAnnotations::declared(
+                            spec.read_only,
+                            spec.destructive,
+                            spec.idempotent,
+                            spec.open_world,
+                        );
+                        annotations.requires_approval = spec.requires_approval;
+                        annotations.max_output_chars = spec.max_output_chars;
+                        annotations
+                    }),
                 };
                 registry.register(Arc::new(tool)).await?;
                 continue;
@@ -542,6 +559,17 @@ impl SideloadedPlugin {
                 parameters,
                 conn: Arc::clone(handle),
                 timeout: Duration::from_millis(contribution.timeout_ms),
+                annotations: contribution.annotations.as_ref().map(|spec| {
+                    let mut annotations = crate::tools::ToolAnnotations::declared(
+                        spec.read_only,
+                        spec.destructive,
+                        spec.idempotent,
+                        spec.open_world,
+                    );
+                    annotations.requires_approval = spec.requires_approval;
+                    annotations.max_output_chars = spec.max_output_chars;
+                    annotations
+                }),
             };
             registry.register(Arc::new(tool)).await?;
         }

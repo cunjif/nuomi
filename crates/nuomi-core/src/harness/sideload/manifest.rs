@@ -38,10 +38,27 @@ pub struct FsPermissions {
     pub write: Vec<String>,
 }
 
+/// ADR-0045: scheduling/approval metadata declared in the manifest. First
+/// party tools must declare it; NPP tools may omit it (strict mode then
+/// skips the tool instead of rejecting the whole plugin).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ToolAnnotationsSpec {
+    pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
+    pub open_world: bool,
+    #[serde(default)]
+    pub requires_approval: Option<bool>,
+    #[serde(default)]
+    pub max_output_chars: Option<usize>,
+}
+
 /// One `[[tools]]` entry. `input` is a JSON Schema object.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolContribution {
     pub name: String,
+    #[serde(default)]
+    pub annotations: Option<ToolAnnotationsSpec>,
     #[serde(default)]
     pub description: String,
     #[serde(default = "default_input_schema")]

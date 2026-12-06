@@ -29,5 +29,6 @@ pub mod sdk;
 pub mod services;
 pub mod steward;
 pub mod store;
+pub mod tools;
 
 pub use error::{CoreError, CoreResult};

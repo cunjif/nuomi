@@ -14,9 +14,14 @@ use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::harness::{Context, Event, HarnessError, Plugin};
-use crate::providers::{ChatMessage, ChatRequest, LlmProvider, StreamEvent};
+use crate::providers::{ChatMessage, ChatRequest, LlmProvider, SecretStore, StreamEvent, ToolCall};
 use crate::services::authorization::{AuthorizationGate, GateOutcome};
 use crate::services::source_collector::{self, SourceEntry};
+use crate::tools::budget::ResultBudget;
+use crate::tools::events::ToolEventSink;
+use crate::tools::executor::Executor;
+use crate::tools::policy::PolicyEngine;
+use crate::tools::{SuspendRequest, ToolContext, ToolResult};
 use async_trait::async_trait;
 
 use super::hooks::{HookDecision, HookPoint, HookRegistry};
@@ -128,6 +133,14 @@ pub struct LoopEngine {
     /// File-operation authorization gate (chat_rich_bind spec 5.4, D4:
     /// native-provider HOST tools only). `None` = ungated (legacy callers).
     authorization: Option<Arc<AuthorizationGate>>,
+    /// ADR-0045: runtime state for context-aware tools (db + secrets). When
+    /// unset, the executor path gets a minimal throwaway context.
+    tool_runtime: Option<(Arc<str>, Arc<dyn SecretStore>)>,
+    /// ADR-0045: route the tool batch through the Executor (parallel /
+    /// timeout / structured errors / budget). Off until double-run passes.
+    use_executor: bool,
+    /// Result budget threshold in chars; 0 disables truncation.
+    result_budget_chars: usize,
 }
 
 /// Drains the collected source evidence (poison-tolerant, like drain_queue).
@@ -164,7 +177,28 @@ impl LoopEngine {
             tool_allowlist: Vec::new(),
             sources: Arc::new(Mutex::new(Vec::new())),
             authorization: None,
+            tool_runtime: None,
+            use_executor: false,
+            result_budget_chars: 0,
         }
+    }
+
+    /// Gives context-aware tools the database + secret store they need.
+    pub fn with_tool_runtime(mut self, db_path: Arc<str>, secrets: Arc<dyn SecretStore>) -> Self {
+        self.tool_runtime = Some((db_path, secrets));
+        self
+    }
+
+    /// Enables the unified Executor for tool batches (ADR-0045 T0.10).
+    pub fn with_executor(mut self, enabled: bool) -> Self {
+        self.use_executor = enabled;
+        self
+    }
+
+    /// Enables result budgeting at `chars` characters (0 = off).
+    pub fn with_result_budget(mut self, chars: usize) -> Self {
+        self.result_budget_chars = chars;
+        self
     }
 
     /// Attaches the file-operation authorization gate (chat_rich_bind
@@ -200,6 +234,111 @@ impl LoopEngine {
             .as_ref()
             .map(|t| t.is_cancelled())
             .unwrap_or(false)
+    }
+
+    /// ADR-0045 T0.10: one assistant turn's tool batch through the unified
+    /// executor. Returns the suspend request when a tool paused the turn.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_tool_batch(
+        &self,
+        transcript: &mut Vec<ChatMessage>,
+        calls: &[ToolCall],
+        tools: &ToolRegistry,
+        hooks: Option<&HookRegistry>,
+        ctx: &Context,
+        output_truncated: bool,
+    ) -> Option<SuspendRequest> {
+        if output_truncated {
+            for call in calls {
+                transcript.push(ChatMessage::tool_result(
+                    call.id.clone(),
+                    "[tool call skipped] output truncated; arguments may be incomplete",
+                ));
+            }
+            return None;
+        }
+
+        // Role allowlist is enforced before execution: a model that invents a
+        // tool name gets a structured denial, not a registry lookup.
+        let mut allowed: Vec<ToolCall> = Vec::new();
+        for call in calls {
+            if self.tool_allowlist.is_empty()
+                || self.tool_allowlist.iter().any(|name| name == &call.name)
+            {
+                allowed.push(call.clone());
+                continue;
+            }
+            transcript.push(ChatMessage::tool_result(
+                call.id.clone(),
+                format!("[denied] tool '{}' is not in the role allowlist", call.name),
+            ));
+        }
+
+        let (db_path, secrets) = self.tool_runtime.clone().unwrap_or_else(|| {
+            (
+                Arc::<str>::from("/tmp/nuomi-tool-runtime.db"),
+                Arc::new(crate::providers::MemorySecretStore::default()) as Arc<dyn SecretStore>,
+            )
+        });
+        let session_id = self.config.session_id.clone().unwrap_or_default();
+        let tool_ctx = ToolContext {
+            db_path: db_path.clone(),
+            secrets,
+            session_id: Some(session_id.clone()),
+            workspace_id: None,
+            role_id: self.config.role_id.clone(),
+            bus: Some(ctx.bus()),
+            budget: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            cancel: self.cancel.clone().unwrap_or_default(),
+        };
+        let policy = match &self.authorization {
+            Some(gate) => PolicyEngine::new().with_authorization(gate.clone()),
+            None => PolicyEngine::new(),
+        };
+        let budget = if self.result_budget_chars > 0 {
+            ResultBudget::new(self.result_budget_chars, &db_path, session_id)
+        } else {
+            ResultBudget::passthrough()
+        };
+        let sink = ToolEventSink::new(Some(ctx.bus()));
+        let executor = Executor::default();
+        let plan = executor.plan(allowed.clone(), tools).await;
+        let results = executor
+            .run(plan, tools, &tool_ctx, &policy, &budget, &sink, hooks)
+            .await;
+
+        let mut suspend = None;
+        for (call_id, result) in results {
+            let call = allowed.iter().find(|call| call.id == call_id);
+            match result {
+                ToolResult::Ok { content, .. } => {
+                    if let Some(call) = call {
+                        let mut collected = self
+                            .sources
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        source_collector::collect_from_tool_call(
+                            &call.name,
+                            &call.arguments,
+                            &content,
+                            &mut collected,
+                        );
+                    }
+                    transcript.push(ChatMessage::tool_result(call_id, content));
+                }
+                ToolResult::Err(error) => {
+                    transcript.push(ChatMessage::tool_result(
+                        call_id,
+                        format!("[tool error] {}", error.to_json()),
+                    ));
+                }
+                ToolResult::Suspend(request) => {
+                    transcript.push(ChatMessage::tool_result(call_id, request.summary.clone()));
+                    suspend = Some(request);
+                }
+            }
+        }
+        suspend
     }
 
     /// Sets an optional callback invoked for every streamed text delta
@@ -476,121 +615,156 @@ impl LoopEngine {
             assistant.tool_calls = response.tool_calls.clone();
             transcript.push(assistant);
 
-            for call in response.tool_calls {
-                if output_truncated {
-                    transcript.push(ChatMessage::tool_result(
-                        call.id,
-                        "[tool call skipped] output truncated; arguments may be incomplete",
+            if self.use_executor {
+                if let Some(suspend_req) = self
+                    .run_tool_batch(
+                        &mut transcript,
+                        &response.tool_calls,
+                        tools,
+                        hooks,
+                        ctx,
+                        output_truncated,
+                    )
+                    .await
+                {
+                    ctx.publish(Event::new(
+                        "tool.suspended",
+                        serde_json::json!({
+                            "confirm_handle": suspend_req.confirm_handle,
+                            "entity_id": suspend_req.entity_id,
+                            "summary": suspend_req.summary,
+                        }),
                     ));
-                    continue;
+                    return Ok(LoopRunResult {
+                        transcript,
+                        final_text: String::new(),
+                        steps,
+                        truncated: false,
+                        cli_session_id: last_cli_session_id,
+                        sources: drain_sources(&self.sources),
+                        suspended: true,
+                        suspend_handle: Some(suspend_req.confirm_handle),
+                    });
                 }
-                let payload = serde_json::json!({ "tool": call.name, "arguments": call.arguments });
-                let mut denied: Option<String> = None;
-                if let Some(hook_reg) = hooks {
-                    let decision = hook_reg.run(HookPoint::PreToolCall, &payload).await;
-                    ctx.publish(HookRegistry::audit_event(
-                        HookPoint::PreToolCall,
-                        &payload,
-                        &decision,
-                    ));
-                    if let HookDecision::Deny(reason) = decision {
-                        denied = Some(reason);
+            } else {
+                for call in response.tool_calls {
+                    if output_truncated {
+                        transcript.push(ChatMessage::tool_result(
+                            call.id,
+                            "[tool call skipped] output truncated; arguments may be incomplete",
+                        ));
+                        continue;
                     }
-                }
-                ctx.publish(super::tools::ToolRegistry::event(
-                    &call.name,
-                    &call.arguments,
-                ));
+                    let payload =
+                        serde_json::json!({ "tool": call.name, "arguments": call.arguments });
+                    let mut denied: Option<String> = None;
+                    if let Some(hook_reg) = hooks {
+                        let decision = hook_reg.run(HookPoint::PreToolCall, &payload).await;
+                        ctx.publish(HookRegistry::audit_event(
+                            HookPoint::PreToolCall,
+                            &payload,
+                            &decision,
+                        ));
+                        if let HookDecision::Deny(reason) = decision {
+                            denied = Some(reason);
+                        }
+                    }
+                    ctx.publish(super::tools::ToolRegistry::event(
+                        &call.name,
+                        &call.arguments,
+                    ));
 
-                // Authorization gate (chat_rich_bind 5.4, D4): HOST write/
-                // delete tools (and out-of-bound reads, D7) pause on a
-                // pending user decision BEFORE executing.
-                if denied.is_none() {
-                    if let Some(gate) = &self.authorization {
-                        match gate.authorize(&call.name, &call.arguments).await {
-                            Ok(GateOutcome::Allow) | Ok(GateOutcome::Grant) => {}
-                            Ok(GateOutcome::Deny { reason }) => {
-                                denied = Some(reason);
-                            }
-                            Err(authz_error) => {
-                                // Authorization infrastructure failure: deny
-                                // closed (fail-safe — never execute ungated).
-                                denied = Some(format!("[authorization unavailable] {authz_error}"));
+                    // Authorization gate (chat_rich_bind 5.4, D4): HOST write/
+                    // delete tools (and out-of-bound reads, D7) pause on a
+                    // pending user decision BEFORE executing.
+                    if denied.is_none() {
+                        if let Some(gate) = &self.authorization {
+                            match gate.authorize(&call.name, &call.arguments).await {
+                                Ok(GateOutcome::Allow) | Ok(GateOutcome::Grant) => {}
+                                Ok(GateOutcome::Deny { reason }) => {
+                                    denied = Some(reason);
+                                }
+                                Err(authz_error) => {
+                                    // Authorization infrastructure failure: deny
+                                    // closed (fail-safe — never execute ungated).
+                                    denied =
+                                        Some(format!("[authorization unavailable] {authz_error}"));
+                                }
                             }
                         }
                     }
-                }
 
-                let result = match denied {
-                    Some(ref reason) => format!("[denied by hook] {reason}"),
-                    None => match tools.execute(&call.name, &call.arguments).await {
-                        Ok(out) => out,
-                        Err(e) => format!("[tool error] {e}"),
-                    },
-                };
+                    let result = match denied {
+                        Some(ref reason) => format!("[denied by hook] {reason}"),
+                        None => match tools.execute(&call.name, &call.arguments).await {
+                            Ok(out) => out,
+                            Err(e) => format!("[tool error] {e}"),
+                        },
+                    };
 
-                // ADR-0030: Suspend-type tools pause the loop after
-                // execution. The tool's execute() has already completed
-                // its side effects (e.g. writing a proposal); its return
-                // value is a JSON-serialized SuspendRequest.
-                if denied.is_none() && tools.is_suspend_tool(&call.name).await {
-                    if let Ok(suspend_req) =
-                        serde_json::from_str::<super::tools::SuspendRequest>(&result)
-                    {
-                        // Feed the summary back to the model so it knows
-                        // the action is pending confirmation.
-                        transcript.push(ChatMessage::tool_result(
-                            call.id,
-                            suspend_req.summary.clone(),
-                        ));
-                        // Publish suspend event for the frontend.
-                        ctx.publish(Event::new(
-                            "tool.suspended",
-                            serde_json::json!({
-                                "confirm_handle": suspend_req.confirm_handle,
-                                "entity_id": suspend_req.entity_id,
-                                "summary": suspend_req.summary,
-                            }),
-                        ));
-                        return Ok(LoopRunResult {
-                            transcript,
-                            final_text: String::new(),
-                            steps,
-                            truncated: false,
-                            cli_session_id: last_cli_session_id,
-                            sources: drain_sources(&self.sources),
-                            suspended: true,
-                            suspend_handle: Some(suspend_req.confirm_handle),
-                        });
+                    // ADR-0030: Suspend-type tools pause the loop after
+                    // execution. The tool's execute() has already completed
+                    // its side effects (e.g. writing a proposal); its return
+                    // value is a JSON-serialized SuspendRequest.
+                    if denied.is_none() && tools.is_suspend_tool(&call.name).await {
+                        if let Ok(suspend_req) =
+                            serde_json::from_str::<super::tools::SuspendRequest>(&result)
+                        {
+                            // Feed the summary back to the model so it knows
+                            // the action is pending confirmation.
+                            transcript.push(ChatMessage::tool_result(
+                                call.id,
+                                suspend_req.summary.clone(),
+                            ));
+                            // Publish suspend event for the frontend.
+                            ctx.publish(Event::new(
+                                "tool.suspended",
+                                serde_json::json!({
+                                    "confirm_handle": suspend_req.confirm_handle,
+                                    "entity_id": suspend_req.entity_id,
+                                    "summary": suspend_req.summary,
+                                }),
+                            ));
+                            return Ok(LoopRunResult {
+                                transcript,
+                                final_text: String::new(),
+                                steps,
+                                truncated: false,
+                                cli_session_id: last_cli_session_id,
+                                sources: drain_sources(&self.sources),
+                                suspended: true,
+                                suspend_handle: Some(suspend_req.confirm_handle),
+                            });
+                        }
+                        // If deserialization fails, treat as normal result
+                        // (the tool's execute returned a plain string).
                     }
-                    // If deserialization fails, treat as normal result
-                    // (the tool's execute returned a plain string).
-                }
 
-                // Source evidence: only calls that actually executed count
-                // (a denied call never touched the file/URL).
-                if denied.is_none() {
-                    let mut collected = self
-                        .sources
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    source_collector::collect_from_tool_call(
-                        &call.name,
-                        &call.arguments,
-                        &result,
-                        &mut collected,
-                    );
+                    // Source evidence: only calls that actually executed count
+                    // (a denied call never touched the file/URL).
+                    if denied.is_none() {
+                        let mut collected = self
+                            .sources
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        source_collector::collect_from_tool_call(
+                            &call.name,
+                            &call.arguments,
+                            &result,
+                            &mut collected,
+                        );
+                    }
+                    if let Some(hook_reg) = hooks {
+                        let payload = serde_json::json!({ "tool": call.name, "result": result });
+                        let decision = hook_reg.run(HookPoint::PostToolCall, &payload).await;
+                        ctx.publish(HookRegistry::audit_event(
+                            HookPoint::PostToolCall,
+                            &payload,
+                            &decision,
+                        ));
+                    }
+                    transcript.push(ChatMessage::tool_result(call.id, result));
                 }
-                if let Some(hook_reg) = hooks {
-                    let payload = serde_json::json!({ "tool": call.name, "result": result });
-                    let decision = hook_reg.run(HookPoint::PostToolCall, &payload).await;
-                    ctx.publish(HookRegistry::audit_event(
-                        HookPoint::PostToolCall,
-                        &payload,
-                        &decision,
-                    ));
-                }
-                transcript.push(ChatMessage::tool_result(call.id, result));
             }
 
             // Steering drained at turn end enters the context before the
@@ -1092,5 +1266,86 @@ mod tests {
         engine.run(&ctx, &tools, None, None, "hi").await.unwrap();
         let reqs = provider.requests.lock().unwrap();
         assert_eq!(reqs[0].cache_scope.as_deref(), Some("lineage-root"));
+    }
+
+    // --- ADR-0045 T0.10: unified executor path ---------------------------
+
+    fn executor_engine(provider: Arc<FakeLlm>) -> crate::plugins::loop_engine::LoopEngine {
+        LoopEngine::new(provider, LoopConfig::default()).with_executor(true)
+    }
+
+    #[tokio::test]
+    async fn executor_path_executes_tool_then_answers() {
+        let provider = Arc::new(FakeLlm::new(
+            "fake",
+            vec![tool_call_response(), FakeLlm::response("the sum is 3")],
+        ));
+        let ctx = Context::default();
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(AddTool)).await.unwrap();
+        let result = executor_engine(provider)
+            .run(&ctx, &tools, None, None, "add")
+            .await
+            .unwrap();
+        assert_eq!(result.final_text, "the sum is 3");
+        assert!(result
+            .transcript
+            .iter()
+            .any(|m| m.role == MessageRole::Tool && m.content == "3"));
+    }
+
+    #[tokio::test]
+    async fn executor_path_reports_structured_errors() {
+        struct FailingTool;
+        #[async_trait]
+        impl crate::plugins::tools::Tool for FailingTool {
+            fn def(&self) -> ToolDef {
+                ToolDef {
+                    name: "add".into(),
+                    description: "fails".into(),
+                    parameters: json!({}),
+                    reproducible: false,
+                }
+            }
+            async fn execute(&self, _args: &serde_json::Value) -> Result<String, HarnessError> {
+                Err(HarnessError::PluginFailed {
+                    plugin: "test".into(),
+                    phase: "call",
+                    message: "boom".into(),
+                })
+            }
+        }
+        let provider = Arc::new(FakeLlm::new("fake", vec![tool_call_response()]));
+        let ctx = Context::default();
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(FailingTool)).await.unwrap();
+        let result = executor_engine(provider)
+            .run(&ctx, &tools, None, None, "add")
+            .await
+            .unwrap();
+        let tool_msg = result
+            .transcript
+            .iter()
+            .find(|m| m.role == MessageRole::Tool)
+            .expect("tool message");
+        assert!(tool_msg.content.starts_with("[tool error]"));
+        assert!(tool_msg.content.contains("\"code\":\"internal\""));
+    }
+
+    #[tokio::test]
+    async fn executor_path_enforces_the_role_allowlist() {
+        let provider = Arc::new(FakeLlm::new("fake", vec![tool_call_response()]));
+        let ctx = Context::default();
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(AddTool)).await.unwrap();
+        let engine = executor_engine(provider).with_tool_allowlist(vec!["other".into()]);
+        let result = engine.run(&ctx, &tools, None, None, "add").await.unwrap();
+        let tool_msg = result
+            .transcript
+            .iter()
+            .find(|m| m.role == MessageRole::Tool)
+            .expect("tool message");
+        assert!(tool_msg.content.contains("[denied]"));
+        assert!(!tool_msg.content.contains("3"));
     }
 }

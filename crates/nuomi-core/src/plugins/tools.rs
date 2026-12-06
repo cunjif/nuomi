@@ -16,19 +16,13 @@ use super::super::harness::{Event, HarnessError};
 /// provide run context (exchange records remain grouped and readable).
 const DEFAULT_RUN_ID: &str = "default";
 
-/// A callable tool. MCP tools, slave-provider delegations and builtins
-/// all implement this.
-#[async_trait]
-pub trait Tool: Send + Sync {
-    fn def(&self) -> ToolDef;
-    async fn execute(&self, arguments: &serde_json::Value) -> Result<String, HarnessError>;
-    /// Declares whether this tool suspends the loop after execution,
-    /// waiting for async confirmation (e.g. approval inbox). Default
-    /// `false` — most tools are plain Result-type.
-    fn suspend_on_call(&self) -> bool {
-        false
-    }
-}
+/// The unified tool contract lives in `crate::tools` (ADR-0045); this
+/// re-export keeps every existing `use crate::plugins::tools::Tool` working
+/// during the migration.
+pub use crate::tools::{
+    ArtifactRef, SuspendRequest, Tool, ToolAnnotations, ToolContext, ToolDescriptor, ToolError,
+    ToolErrorCode, ToolResult,
+};
 
 /// Outcome of a tool execution in the loop engine — either a plain
 /// result string (fed back to the model) or a suspend request that
@@ -41,20 +35,6 @@ pub enum ToolOutcome {
     Suspend(SuspendRequest),
 }
 
-/// Carries the metadata needed by the loop engine and frontend when a
-/// suspend-type tool pauses execution (ADR-0030).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct SuspendRequest {
-    /// Confirm handle (e.g. "resolve_proposal") — the frontend routes
-    /// the confirmation UI based on this.
-    pub confirm_handle: String,
-    /// Human-readable summary fed back to the model so it knows the
-    /// action is pending confirmation.
-    pub summary: String,
-    /// Associated entity id (proposal_id / task_id etc.).
-    pub entity_id: Option<String>,
-}
-
 /// Registry shared via the plugin Context.
 #[derive(Default)]
 pub struct ToolRegistry {
@@ -63,6 +43,9 @@ pub struct ToolRegistry {
     /// (submit → gate → execute → complete → receipt). `None` keeps the
     /// legacy direct path (default: off).
     exchange: tokio::sync::RwLock<Option<Arc<ExchangeJournal>>>,
+    /// ADR-0045 Q8: reject first-party tools that do not declare annotations.
+    /// Off during the migration, flipped on once every builtin is annotated.
+    annotations_strict: std::sync::atomic::AtomicBool,
 }
 
 impl ToolRegistry {
@@ -70,8 +53,26 @@ impl ToolRegistry {
         Self::default()
     }
 
+    /// Enables/disables the annotation requirement (ADR-0045 Q8).
+    pub fn set_annotations_strict(&self, strict: bool) {
+        self.annotations_strict
+            .store(strict, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn annotations_strict(&self) -> bool {
+        self.annotations_strict
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub async fn register(&self, tool: Arc<dyn Tool>) -> Result<(), HarnessError> {
         let name = tool.def().name.clone();
+        if self.annotations_strict() && tool.annotations().is_none() {
+            return Err(HarnessError::PluginFailed {
+                plugin: format!("tool#{name}"),
+                phase: "annotations",
+                message: "tool must declare ToolAnnotations (ADR-0045 Q8)".to_string(),
+            });
+        }
         let mut tools = self.tools.write().await;
         if tools.contains_key(&name) {
             return Err(HarnessError::DuplicateService {
@@ -95,6 +96,42 @@ impl ToolRegistry {
             .get(name)
             .map(|t| t.suspend_on_call())
             .unwrap_or(false)
+    }
+
+    /// Full descriptor (annotations included) for one tool.
+    pub async fn descriptor(&self, name: &str) -> Option<ToolDescriptor> {
+        self.tools
+            .read()
+            .await
+            .get(name)
+            .map(|tool| tool.descriptor())
+    }
+
+    /// Annotations for one tool; undeclared tools get `None`.
+    pub async fn annotations_for(&self, name: &str) -> Option<ToolAnnotations> {
+        self.tools
+            .read()
+            .await
+            .get(name)
+            .and_then(|t| t.annotations())
+    }
+
+    /// Context-aware execution (ADR-0045 P0). Unlike the legacy
+    /// `execute_in_run`, this path never routes through the exchange journal;
+    /// the caller is responsible for policy and budgeting.
+    pub async fn call(
+        &self,
+        name: &str,
+        ctx: &ToolContext,
+        arguments: &serde_json::Value,
+    ) -> ToolResult {
+        match self.get(name).await {
+            Some(tool) => tool.call(ctx, arguments).await,
+            None => ToolResult::Err(ToolError::new(
+                ToolErrorCode::NotFound,
+                format!("tool '{name}' is not registered"),
+            )),
+        }
     }
 
     /// Tool definitions, optionally filtered by a role allowlist
