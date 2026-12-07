@@ -18,9 +18,9 @@
 | T0.8 ResultBudget | ✅ | 截断/落盘/续读、字符计数 |
 | T0.9 事件面 | ✅（模块级） | call/result/denied/timeout/error；待接统一 loop |
 | T0.10 执行器接入 | ◐ 路径已通 | LoopEngine 增 `with_executor/with_tool_runtime/with_result_budget`；默认关闭；3 个端到端用例（执行/结构化错误/白名单） |
-| T0.5 steward 合并 | ◐ 切流 + 双跑（部分） | LoopEngine：`with_cache_first` + 代际压缩；steward：9 工具经适配器进统一注册表、dispatch 走 `ToolRegistry::call`（suspend 经 `payload` 保真）。双跑 3 例（无工具/工具成功/suspend）transcript 零差异；**已知差异**：错误与拒绝文案格式（legacy `[denied by hook]`/`[tool error] Display` vs 统一 JSON），翻默认前需统一 |
-| T0.11 离线契约集 | ◐ 部分 | 模块级 54 + loop 17 用例绿；双跑对比待 T0.5 |
-| T0.12 门禁/文档 | ◐ 部分 | clippy 零警告；循环/steward/facade/sideload/CLI 回归绿；principle.md 待 T0.5 |
+| T0.5 steward 合并 | ✅ | LoopEngine：`with_cache_first` + 代际压缩；steward：9 工具经适配器进统一注册表、dispatch 走 `ToolRegistry::call`（suspend 经 `payload` 保真）。双跑 6 例（无工具/工具成功/suspend/工具错误/hook 拒绝/事件比对）零差异；错误与拒绝文案统一（`error_text/denial_error`）；legacy 补发 `tool.call`（带注解）与 `tool.result`；**剩余差异**仅 unified 额外的 `tool.denied/timeout/error`（超集） |
+| T0.11 离线契约集 | ✅ | 模块级 55 + loop 25（含双跑 6 例）全绿 |
+| T0.12 门禁/文档 | ✅ | clippy 零警告；core/CLI/shell/frontend 门禁绿；principle.md 已补「统一工具平面」；ADR-0045 状态 Accepted + 实现备注 |
 
 ---
 

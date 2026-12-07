@@ -1,6 +1,6 @@
 # ADR 0045: 统一工具平面（Unified Tool Plane）
 
-- **状态**: Proposed；8 项关键决策已于 2026-12-05 逐项确认，待最终确认后开工
+- **状态**: Accepted；P0（契约 + 统一执行器 + steward 切流 + 双跑 + 开关翻转）已交付（2026-12-05），P1–P3 待做
 - **日期**: 2026-12-05
 - **决策者**: user + core-engineer / bridge-engineer
 - **依赖**: ADR-0030（审批/注入）、ADR-0043（前缀冻结 + 代际 + ArtifactStore）、ADR-0044（embedding 通道）、ADR-0022（沙箱）
@@ -267,6 +267,19 @@ steward 既有 `steward.tool_call/tool_result` 与历史重放保持兼容（新
 | 结果统一走 Exchange FS | 否决（Q5=A 下线）：artifact 更轻且已验证，闸门语义并入 PolicyEngine |
 | 注解即权限（跳过 authorization gate） | 否决：注解是声明，边界由网关与沙箱保证 |
 | 注解缺失按保守默认静默放行 | 否决（Q8=D）：强制显式，缺失即失败；第三方走可见的保守默认 |
+
+
+## 实现备注（2026-12-05）
+
+| 项 | 落地形态 | 与本文差异 |
+|---|---|---|
+| 契约 | `tools/{mod,annotations,adapter_steward,executor,policy,budget,events}.rs`；`Tool` 增 `call/annotations/descriptor`，`execute` 保留默认实现 | `ToolDef` 未改字段（`output_hint/examples` 只在 `ToolDescriptor`），wire 字节不变 |
+| 执行器 | LoopEngine 增 `with_executor/with_cache_first/with_tool_runtime/with_result_budget/with_context_budget`；`run_tool_batch` 走 Executor | steward 仍逐调用串行（未用 Executor 并发分组），dispatch 已统一 |
+| 切流 | steward 9 工具经 `StewardToolAdapter` 进统一注册表；`SuspendRequest.payload` 回放原始 `StewardReply` | `steward.tool_call/result` 持久事件保留 |
+| 双跑 | 6 例零差异：无工具/工具成功/suspend/工具错误/hook 拒绝/事件比对 | unified 额外发 `tool.denied/timeout/error`（观测超集） |
+| 开关 | `tools.unified_executor` / `tools.cache_first` 默认 **true**，`app_settings` 显式 `0/false/off` 回退 | 设置页 UI 未做（P1） |
+| 结果预算 | 开启时 8k 字符截断 + artifact 续读 | 仅 unified 路径生效，legacy 路径不变 |
+| 未做 | host 文件工具、MCP 接线、ToolCatalog 延迟加载、code mode、Skills | P1–P3 |
 
 ## 后续待决
 

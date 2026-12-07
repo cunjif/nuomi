@@ -189,8 +189,8 @@ pub type SessionInjectionQueue = Arc<StdMutex<HashMap<String, VecDeque<String>>>
 
 /// A booted kernel bound to one database and one provider.
 /// Reads the ADR-0045 rollout switches from `app_settings`. Both default to
-/// false so behavior stays byte-identical until the double-run comparison
-/// clears the unified executor.
+/// **true** now that the double-run comparison passes (six scenarios with
+/// byte-identical transcripts); an explicit `0/false/off` row opts out.
 async fn tool_switches(db_path: &Arc<str>) -> (bool, bool) {
     let path = Arc::clone(db_path);
     tokio::task::spawn_blocking(move || {
@@ -205,7 +205,7 @@ async fn tool_switches(db_path: &Arc<str>) -> (bool, bool) {
                     let value = value.trim().to_ascii_lowercase();
                     value == "1" || value == "true" || value == "on"
                 })
-                .unwrap_or(false)
+                .unwrap_or(true)
         };
         (read("tools.unified_executor"), read("tools.cache_first"))
     })
