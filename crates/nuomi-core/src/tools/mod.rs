@@ -193,6 +193,25 @@ pub struct SuspendRequest {
     pub confirm_handle: String,
     pub summary: String,
     pub entity_id: Option<String>,
+    /// Raw domain reply (e.g. the steward's `StewardReply`), so a caller that
+    /// owns the domain type can resume with full fidelity (ADR-0045 T0.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+}
+
+impl SuspendRequest {
+    pub fn new(
+        confirm_handle: impl Into<String>,
+        summary: impl Into<String>,
+        entity_id: Option<String>,
+    ) -> Self {
+        Self {
+            confirm_handle: confirm_handle.into(),
+            summary: summary.into(),
+            entity_id,
+            payload: None,
+        }
+    }
 }
 
 /// A tool's full declaration: wire fields plus scheduling/policy metadata.

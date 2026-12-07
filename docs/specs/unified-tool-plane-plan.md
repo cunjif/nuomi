@@ -18,7 +18,7 @@
 | T0.8 ResultBudget | ✅ | 截断/落盘/续读、字符计数 |
 | T0.9 事件面 | ✅（模块级） | call/result/denied/timeout/error；待接统一 loop |
 | T0.10 执行器接入 | ◐ 路径已通 | LoopEngine 增 `with_executor/with_tool_runtime/with_result_budget`；默认关闭；3 个端到端用例（执行/结构化错误/白名单） |
-| T0.5 steward 合并 | ◐ 冻结+压缩已移植 | LoopEngine 增 `with_cache_first`（前缀冻结、尾部裁剪）与代际压缩（TokenMeter + compact_surface + generation 轮换 + 落库/事件），默认关闭；steward 切流与双跑未做 |
+| T0.5 steward 合并 | ◐ 切流完成一半 | LoopEngine：`with_cache_first` + 代际压缩（默认关闭）；steward：9 工具经 `StewardToolAdapter` 进统一注册表、dispatch 改走 `ToolRegistry::call`（suspend 经 `payload` 保真回放），steward 事件保持；尚未用 Executor 并发、未做双跑 |
 | T0.11 离线契约集 | ◐ 部分 | 模块级 54 + loop 17 用例绿；双跑对比待 T0.5 |
 | T0.12 门禁/文档 | ◐ 部分 | clippy 零警告；循环/steward/facade/sideload/CLI 回归绿；principle.md 待 T0.5 |
 

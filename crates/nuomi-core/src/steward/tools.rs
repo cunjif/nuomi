@@ -158,10 +158,10 @@ impl StewardToolRegistry {
         Self::default()
     }
 
-    /// A registry pre-loaded with the built-in tools.
-    pub fn with_builtin_tools() -> Self {
-        let mut reg = Self::new();
-        let builtins: Vec<Arc<dyn StewardTool>> = vec![
+    /// The nine built-in tools, unregistered. Shared by the steward loop and
+    /// the unified adapter (ADR-0045) so both see exactly the same set.
+    pub fn builtin_tools() -> Vec<Arc<dyn StewardTool>> {
+        vec![
             Arc::new(ReadAppStateTool),
             Arc::new(ProposeConfigChangeTool),
             Arc::new(TriggerEvolutionTool),
@@ -171,8 +171,13 @@ impl StewardToolRegistry {
             Arc::new(DispatchTaskNowTool),
             Arc::new(ListTasksTool),
             Arc::new(ReadArtifactTool),
-        ];
-        for tool in builtins {
+        ]
+    }
+
+    /// A registry pre-loaded with the built-in tools.
+    pub fn with_builtin_tools() -> Self {
+        let mut reg = Self::new();
+        for tool in Self::builtin_tools() {
             if let Err(e) = reg.register(tool) {
                 tracing::warn!(error = %e, "duplicate builtin steward tool name");
             }

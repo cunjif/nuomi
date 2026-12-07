@@ -188,6 +188,31 @@ struct SessionState {
 pub type SessionInjectionQueue = Arc<StdMutex<HashMap<String, VecDeque<String>>>>;
 
 /// A booted kernel bound to one database and one provider.
+/// Reads the ADR-0045 rollout switches from `app_settings`. Both default to
+/// false so behavior stays byte-identical until the double-run comparison
+/// clears the unified executor.
+async fn tool_switches(db_path: &Arc<str>) -> (bool, bool) {
+    let path = Arc::clone(db_path);
+    tokio::task::spawn_blocking(move || {
+        let Ok(db) = Db::open(&path) else {
+            return (false, false);
+        };
+        let read = |key: &str| {
+            crate::store::repos::settings::get(&db.0, key)
+                .ok()
+                .flatten()
+                .map(|value| {
+                    let value = value.trim().to_ascii_lowercase();
+                    value == "1" || value == "true" || value == "on"
+                })
+                .unwrap_or(false)
+        };
+        (read("tools.unified_executor"), read("tools.cache_first"))
+    })
+    .await
+    .unwrap_or((false, false))
+}
+
 pub struct NuomiKernel {
     db_path: Arc<str>,
     model: String,
@@ -760,6 +785,14 @@ impl NuomiKernel {
             },
         )
         .with_delta_callback(delta_bridge);
+        // ADR-0045: unified executor / cache-first switches (default off until
+        // the double-run comparison passes).
+        let (unified_executor, cache_first) = tool_switches(&self.db_path).await;
+        let engine = engine
+            .with_tool_runtime(self.db_path.clone(), self.secrets_or_default().await)
+            .with_executor(unified_executor)
+            .with_cache_first(cache_first)
+            .with_result_budget(if unified_executor { 8_000 } else { 0 });
         // Apply RoleOverlay (D4): system_prompt override + tool allowlist +
         // temperature (via turn hook). Aligns with PipelineExecutor /
         // GroupChatExecutor existing injection points.

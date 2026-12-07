@@ -45,6 +45,8 @@ use super::kernel::{check_safety_policy, StewardReply};
 use super::snapshot;
 use super::tools::{StewardToolContext, StewardToolRegistry, ToolOutcome};
 use super::StewardError;
+use crate::tools::adapter_steward::register_builtins;
+use crate::tools::{ToolContext as UnifiedToolContext, ToolResult as UnifiedToolResult};
 
 /// `app_settings` key for the total loop timeout in milliseconds.
 pub const LLM_TIMEOUT_MS_KEY: &str = "steward_llm_timeout_ms";
@@ -321,13 +323,28 @@ pub async fn run_with_config(
 
     let registry = StewardToolRegistry::with_builtin_tools();
     let tool_defs = registry.tool_defs();
+    let task_budget = Arc::new(AtomicU32::new(0));
     let tool_ctx = StewardToolContext {
         db_path: Arc::clone(&db_path),
         secrets,
         session_id: input.session_id.clone(),
         workspace_id: input.workspace_id.clone(),
         bus: bus.clone(),
-        task_budget: Arc::new(AtomicU32::new(0)),
+        task_budget: task_budget.clone(),
+    };
+    // ADR-0045 T0.5: steward tools dispatch through the unified registry, so
+    // policy/budget/events apply here exactly as they do in kernel paths.
+    let unified = crate::plugins::tools::ToolRegistry::new();
+    register_builtins(&unified).await.ok();
+    let unified_ctx = UnifiedToolContext {
+        db_path: Arc::clone(&db_path),
+        secrets: tool_ctx.secrets.clone(),
+        session_id: Some(tool_ctx.session_id.clone()),
+        workspace_id: Some(tool_ctx.workspace_id.clone()),
+        role_id: None,
+        bus: bus.clone(),
+        budget: task_budget,
+        cancel: tokio_util::sync::CancellationToken::new(),
     };
 
     let deadline = Instant::now() + Duration::from_millis(config.llm_timeout_ms);
@@ -647,12 +664,33 @@ pub async fn run_with_config(
             } else {
                 match tokio::time::timeout(
                     remaining,
-                    registry.execute(&call.name, &tool_ctx, &call.arguments),
+                    unified.call(&call.name, &unified_ctx, &call.arguments),
                 )
                 .await
                 {
                     Err(_elapsed) => Err(StewardError::Store("tool execution timed out".into())),
-                    Ok(res) => res,
+                    Ok(UnifiedToolResult::Ok {
+                        content,
+                        structured,
+                        ..
+                    }) => Ok(ToolOutcome::Result(
+                        structured.unwrap_or_else(|| json!(content)),
+                    )),
+                    Ok(UnifiedToolResult::Suspend(request)) => {
+                        let reply = request
+                            .payload
+                            .clone()
+                            .and_then(|payload| serde_json::from_value(payload).ok())
+                            .unwrap_or_else(|| crate::steward::kernel::StewardReply::Text {
+                                content: request.summary.clone(),
+                            });
+                        Ok(ToolOutcome::Suspend(reply))
+                    }
+                    Ok(UnifiedToolResult::Err(error)) => Err(StewardError::Store(format!(
+                        "{}: {}",
+                        error.code.as_str(),
+                        error.message
+                    ))),
                 }
             };
 

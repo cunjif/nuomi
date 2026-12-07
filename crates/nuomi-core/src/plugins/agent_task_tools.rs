@@ -612,6 +612,7 @@ impl Tool for ProposeTeamDispatchTool {
                 tasks.len()
             ),
             entity_id: Some(proposal_id.clone()),
+            payload: None,
         };
         serde_json::to_string(&suspend).map_err(|e| HarnessError::PluginFailed {
             plugin: "agent_task".into(),

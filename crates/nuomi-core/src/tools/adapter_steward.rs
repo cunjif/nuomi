@@ -16,6 +16,26 @@ use crate::tools::{
     ToolResult,
 };
 
+/// The nine built-in steward tools wrapped for the unified registry.
+/// Both the steward loop and any kernel path that needs steward capabilities
+/// see the exact same instances (ADR-0045 T0.5).
+pub fn adapted_builtins() -> Vec<Arc<dyn Tool>> {
+    crate::steward::tools::StewardToolRegistry::builtin_tools()
+        .into_iter()
+        .map(|inner| Arc::new(StewardToolAdapter::new(inner)) as Arc<dyn Tool>)
+        .collect()
+}
+
+/// Registers the adapted builtins into a registry (per-role forks reuse it).
+pub async fn register_builtins(
+    registry: &crate::plugins::tools::ToolRegistry,
+) -> Result<(), crate::harness::HarnessError> {
+    for tool in adapted_builtins() {
+        registry.register(tool).await?;
+    }
+    Ok(())
+}
+
 /// T0.3 annotation table for the built-in steward tools.
 pub fn steward_annotations(name: &str) -> ToolAnnotations {
     let (read_only, destructive, idempotent, timeout_ms) = match name {
@@ -103,7 +123,7 @@ impl Tool for StewardToolAdapter {
 /// Maps a steward suspend reply onto the loop's confirmation request.
 pub fn suspend_request_from_reply(reply: &crate::steward::kernel::StewardReply) -> SuspendRequest {
     use crate::steward::kernel::StewardReply;
-    match reply {
+    let mut request = match reply {
         StewardReply::ConfigProposal {
             proposal_id,
             confirm_handle,
@@ -112,6 +132,7 @@ pub fn suspend_request_from_reply(reply: &crate::steward::kernel::StewardReply) 
             confirm_handle: confirm_handle.clone(),
             summary: format!("configuration change proposal {proposal_id} is pending confirmation"),
             entity_id: Some(proposal_id.clone()),
+            payload: None,
         },
         StewardReply::TaskDispatchPending {
             task_id,
@@ -121,6 +142,7 @@ pub fn suspend_request_from_reply(reply: &crate::steward::kernel::StewardReply) 
             confirm_handle: confirm_handle.clone(),
             summary: format!("task {task_id} for team {team_id} is pending confirmation"),
             entity_id: Some(task_id.clone()),
+            payload: None,
         },
         StewardReply::TeamProposalPending {
             proposal_id,
@@ -129,28 +151,35 @@ pub fn suspend_request_from_reply(reply: &crate::steward::kernel::StewardReply) 
             confirm_handle: confirm_handle.clone(),
             summary: format!("team proposal {proposal_id} is pending confirmation"),
             entity_id: Some(proposal_id.clone()),
+            payload: None,
         },
         StewardReply::EvolutionAccepted { cycle_id, .. } => SuspendRequest {
             confirm_handle: "evolution_started".to_string(),
             summary: format!("evolution cycle {cycle_id} was accepted"),
             entity_id: Some(cycle_id.clone()),
+            payload: None,
         },
         StewardReply::Text { content } => SuspendRequest {
             confirm_handle: "steward_text".to_string(),
             summary: content.clone(),
             entity_id: None,
+            payload: None,
         },
         StewardReply::Clarify { .. } => SuspendRequest {
             confirm_handle: "steward_clarify".to_string(),
             summary: "the steward needs clarification".to_string(),
             entity_id: None,
+            payload: None,
         },
         StewardReply::Refused { reason } => SuspendRequest {
             confirm_handle: "steward_refused".to_string(),
             summary: reason.clone(),
             entity_id: None,
+            payload: None,
         },
-    }
+    };
+    request.payload = serde_json::to_value(reply).ok();
+    request
 }
 
 /// Maps steward errors onto the six tool error classes.
@@ -242,6 +271,29 @@ mod tests {
                 assert_eq!(request.entity_id.as_deref(), Some("p1"));
             }
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn adapted_builtins_match_the_steward_registry() {
+        let adapted = adapted_builtins();
+        assert_eq!(adapted.len(), 9);
+        let steward = crate::steward::tools::StewardToolRegistry::with_builtin_tools();
+        assert_eq!(adapted.len(), steward.names().len());
+
+        let registry = crate::plugins::tools::ToolRegistry::new();
+        register_builtins(&registry).await.unwrap();
+        assert_eq!(registry.defs_for(&[]).await.len(), 9);
+
+        for tool in &adapted {
+            let descriptor = tool.descriptor();
+            assert_eq!(
+                descriptor.annotations.source,
+                AnnotationSource::Declared,
+                "{} must declare annotations",
+                descriptor.name
+            );
+            assert!(steward.names().contains(&descriptor.name.as_str()));
         }
     }
 
