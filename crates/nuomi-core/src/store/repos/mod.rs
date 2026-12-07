@@ -10,6 +10,7 @@ pub mod evolution_snapshots;
 pub mod file_authorizations;
 pub mod integrations;
 pub mod journal;
+pub mod mcp_servers;
 pub mod memory;
 pub mod message_queue;
 pub mod product_registry;

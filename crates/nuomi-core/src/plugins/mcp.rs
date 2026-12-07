@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 
 use crate::harness::{Context, HarnessError, Plugin};
 use crate::providers::ToolDef;
+use crate::store::repos::mcp_servers;
+use crate::store::Db;
+use crate::tools::{AnnotationSource, ToolAnnotations};
 
 use super::tools::{Tool, ToolRegistry};
 
@@ -183,10 +186,45 @@ impl McpTransport for HttpTransport {
     async fn shutdown(&self) {}
 }
 
+/// Protocol version used when a server does not negotiate one.
+const FALLBACK_PROTOCOL: &str = "2024-11-05";
+
+/// Maps MCP tool hints to unified annotations (Q8): a hint set is trusted
+/// only when it declares readOnlyHint; otherwise the visible conservative
+/// default applies.
+pub fn annotations_from_tool(tool: &Value) -> ToolAnnotations {
+    let hints = tool.get("annotations").unwrap_or(tool);
+    let hint = |key: &str| hints.get(key).and_then(Value::as_bool);
+    let Some(read_only) = hint("readOnlyHint") else {
+        return ToolAnnotations::mcp_default();
+    };
+    ToolAnnotations {
+        read_only,
+        destructive: hint("destructiveHint").unwrap_or(!read_only),
+        idempotent: hint("idempotentHint").unwrap_or(read_only),
+        open_world: hint("openWorldHint").unwrap_or(false),
+        requires_approval: None,
+        timeout_ms: None,
+        max_output_chars: None,
+        source: AnnotationSource::McpHints,
+    }
+}
+
+/// One tool discovered on an MCP server, with its mapped annotations.
+#[derive(Debug, Clone)]
+pub struct DiscoveredTool {
+    pub def: ToolDef,
+    pub annotations: ToolAnnotations,
+}
+
 /// One connected MCP server exposing tools into the kernel registry.
 pub struct McpClient {
     pub name: String,
     transport: Arc<dyn McpTransport>,
+    /// True after server/discover succeeded: every request then carries
+    /// _meta (protocol version + client info) instead of a session init.
+    stateless: std::sync::atomic::AtomicBool,
+    protocol_version: std::sync::Mutex<String>,
 }
 
 impl McpClient {
@@ -194,15 +232,37 @@ impl McpClient {
         Self {
             name: name.into(),
             transport,
+            stateless: std::sync::atomic::AtomicBool::new(false),
+            protocol_version: std::sync::Mutex::new(FALLBACK_PROTOCOL.to_string()),
         }
     }
 
+    /// Negotiates the transport mode (ADR-0045 T1.3): prefer the stateless
+    /// server/discover capability, fall back to the legacy initialize
+    /// handshake.
+    pub async fn negotiate(&self) -> Result<(), HarnessError> {
+        match self.transport.request("server/discover", json!({})).await {
+            Ok(result) => {
+                if let Some(version) = result.get("protocolVersion").and_then(Value::as_str) {
+                    if let Ok(mut slot) = self.protocol_version.lock() {
+                        *slot = version.to_string();
+                    }
+                }
+                self.stateless
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            Err(_) => self.initialize().await,
+        }
+    }
+
+    /// Legacy session handshake (used when server/discover is unsupported).
     pub async fn initialize(&self) -> Result<(), HarnessError> {
         self.transport
             .request(
                 "initialize",
                 json!({
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": FALLBACK_PROTOCOL,
                     "capabilities": {},
                     "clientInfo": { "name": "nuomi", "version": env!("CARGO_PKG_VERSION") }
                 }),
@@ -211,9 +271,38 @@ impl McpClient {
             .map(|_| ())
     }
 
-    /// Discovers remote tools as unified `ToolDef`s.
-    pub async fn list_tools(&self) -> Result<Vec<ToolDef>, HarnessError> {
-        let result = self.transport.request("tools/list", json!({})).await?;
+    /// Adds the stateless _meta block when the server negotiated the new
+    /// protocol; legacy servers keep plain params.
+    fn params(&self, params: Value) -> Value {
+        if !self.stateless.load(std::sync::atomic::Ordering::SeqCst) {
+            return params;
+        }
+        let version = self
+            .protocol_version
+            .lock()
+            .map(|slot| slot.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+        match params {
+            Value::Object(mut map) => {
+                map.insert(
+                    "_meta".into(),
+                    json!({
+                        "protocolVersion": version,
+                        "clientInfo": { "name": "nuomi", "version": env!("CARGO_PKG_VERSION") }
+                    }),
+                );
+                Value::Object(map)
+            }
+            other => other,
+        }
+    }
+
+    /// Discovers remote tools with their annotations.
+    pub async fn list_tools(&self) -> Result<Vec<DiscoveredTool>, HarnessError> {
+        let result = self
+            .transport
+            .request("tools/list", self.params(json!({})))
+            .await?;
         let tools = result
             .get("tools")
             .and_then(Value::as_array)
@@ -221,22 +310,25 @@ impl McpClient {
             .unwrap_or_default();
         Ok(tools
             .iter()
-            .map(|t| ToolDef {
-                name: t
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                description: t
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                parameters: t
-                    .get("inputSchema")
-                    .cloned()
-                    .unwrap_or(json!({ "type": "object" })),
-                reproducible: false,
+            .map(|t| DiscoveredTool {
+                def: ToolDef {
+                    name: t
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    description: t
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    parameters: t
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or(json!({ "type": "object" })),
+                    reproducible: false,
+                },
+                annotations: annotations_from_tool(t),
             })
             .collect())
     }
@@ -246,7 +338,7 @@ impl McpClient {
             .transport
             .request(
                 "tools/call",
-                json!({ "name": name, "arguments": arguments }),
+                self.params(json!({ "name": name, "arguments": arguments })),
             )
             .await?;
         let content = result
@@ -265,6 +357,7 @@ impl McpClient {
 /// A registry tool backed by a remote MCP server.
 struct McpTool {
     def: ToolDef,
+    annotations: ToolAnnotations,
     client: Arc<McpClient>,
 }
 
@@ -273,12 +366,17 @@ impl Tool for McpTool {
     fn def(&self) -> ToolDef {
         self.def.clone()
     }
+
+    fn annotations(&self) -> Option<ToolAnnotations> {
+        Some(self.annotations.clone())
+    }
+
     async fn execute(&self, arguments: &Value) -> Result<String, HarnessError> {
         self.client.call_tool(&self.def.name, arguments).await
     }
 }
 
-/// Server spec consumed by [`McpPlugin`].
+/// Server spec consumed by McpPlugin.
 pub enum McpServerSpec {
     Stdio {
         name: String,
@@ -293,20 +391,107 @@ pub enum McpServerSpec {
     },
 }
 
+impl McpServerSpec {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Stdio { name, .. } | Self::Http { name, .. } => name,
+        }
+    }
+}
+
+/// One configured server with its durable identity and approval state.
+pub struct McpServerConfig {
+    pub id: String,
+    pub approved: bool,
+    pub spec: McpServerSpec,
+}
+
 /// Connects configured servers at boot and merges their tools into the
-/// shared [`ToolRegistry`].
+/// shared ToolRegistry. When a database path is present the plugin also
+/// maintains the discovery cache and the pending-approval gate (T1.2).
 pub struct McpPlugin {
-    specs: Vec<McpServerSpec>,
+    db_path: Option<Arc<str>>,
+    configs: Vec<McpServerConfig>,
     clients: tokio::sync::Mutex<Vec<Arc<McpClient>>>,
 }
 
 impl McpPlugin {
+    /// Test/embedded constructor: no persistence, everything is approved.
     pub fn new(specs: Vec<McpServerSpec>) -> Self {
+        let configs = specs
+            .into_iter()
+            .map(|spec| McpServerConfig {
+                id: spec.name().to_string(),
+                approved: true,
+                spec,
+            })
+            .collect();
         Self {
-            specs,
+            db_path: None,
+            configs,
             clients: tokio::sync::Mutex::new(Vec::new()),
         }
     }
+
+    /// Boot constructor backed by the mcp_servers table.
+    pub fn with_configs(db_path: Arc<str>, configs: Vec<McpServerConfig>) -> Self {
+        Self {
+            db_path: Some(db_path),
+            configs,
+            clients: tokio::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Persists the discovery cache, flips the server to pending when the
+    /// tool hash changed, and returns whether the tools may be registered.
+    fn admit_tools(&self, config: &McpServerConfig, tools: &[DiscoveredTool]) -> bool {
+        let Some(db_path) = &self.db_path else {
+            return true;
+        };
+        let hash = tools_hash(tools);
+        let Ok(db) = Db::open(db_path) else {
+            return false;
+        };
+        let stored = mcp_servers::find(&db.0, &config.id).ok().flatten();
+        let previous_hash = stored.as_ref().and_then(|row| row.tools_hash.clone());
+        let changed = previous_hash.as_deref().is_some_and(|old| old != hash);
+        let admitted = config.approved && !changed;
+        let records: Vec<mcp_servers::McpToolEntry> = tools
+            .iter()
+            .map(|tool| mcp_servers::McpToolEntry {
+                server_id: config.id.clone(),
+                name: tool.def.name.clone(),
+                description: tool.def.description.clone(),
+                input_schema: tool.def.parameters.to_string(),
+                annotations: serde_json::to_string(&tool.annotations).ok(),
+                approved: admitted,
+            })
+            .collect();
+        let _ = mcp_servers::replace_tools(&db.0, &config.id, &records);
+        let state = if admitted {
+            mcp_servers::APPROVED
+        } else {
+            mcp_servers::PENDING
+        };
+        let _ = mcp_servers::set_approval(&db.0, &config.id, state, Some(&hash));
+        admitted
+    }
+}
+
+/// Stable content hash of a discovered tool set (name + description +
+/// schema). A change flips the server back to pending approval.
+pub fn tools_hash(tools: &[DiscoveredTool]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for tool in tools {
+        hasher.update(tool.def.name.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(tool.def.description.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(tool.def.parameters.to_string().as_bytes());
+        hasher.update(b"\n--\n");
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 #[async_trait]
@@ -320,8 +505,8 @@ impl Plugin for McpPlugin {
             return Err(HarnessError::PluginNotFound("tool registry".into()));
         };
         let mut clients = self.clients.lock().await;
-        for spec in &self.specs {
-            let client = match spec {
+        for config in &self.configs {
+            let client = match &config.spec {
                 McpServerSpec::Stdio {
                     name,
                     program,
@@ -330,22 +515,50 @@ impl Plugin for McpPlugin {
                 } => {
                     let env_refs: Vec<(&str, &str)> =
                         envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                    let transport = StdioTransport::spawn(program, args, &env_refs)?;
-                    Arc::new(McpClient::new(name.clone(), Arc::new(transport)))
+                    match StdioTransport::spawn(program, args, &env_refs) {
+                        Ok(transport) => {
+                            Arc::new(McpClient::new(name.clone(), Arc::new(transport)))
+                        }
+                        Err(error) => {
+                            tracing::warn!(server = %name, %error, "MCP stdio server failed to start");
+                            continue;
+                        }
+                    }
                 }
                 McpServerSpec::Http { name, url, headers } => Arc::new(McpClient::new(
                     name.clone(),
                     Arc::new(HttpTransport::new(url.clone(), headers.clone())),
                 )),
             };
-            client.initialize().await?;
-            for def in client.list_tools().await? {
-                registry
-                    .register(Arc::new(McpTool {
-                        def,
-                        client: client.clone(),
-                    }))
-                    .await?;
+            if let Err(error) = client.negotiate().await {
+                tracing::warn!(server = %client.name, %error, "MCP handshake failed");
+                continue;
+            }
+            let tools = match client.list_tools().await {
+                Ok(tools) => tools,
+                Err(error) => {
+                    tracing::warn!(server = %client.name, %error, "MCP tools/list failed");
+                    continue;
+                }
+            };
+            if self.admit_tools(config, &tools) {
+                for tool in tools {
+                    if let Err(error) = registry
+                        .register(Arc::new(McpTool {
+                            def: tool.def,
+                            annotations: tool.annotations,
+                            client: client.clone(),
+                        }))
+                        .await
+                    {
+                        tracing::warn!(server = %client.name, %error, "MCP tool registration failed");
+                    }
+                }
+            } else {
+                tracing::info!(
+                    server = %client.name,
+                    "MCP tools awaiting approval (new or changed tool set)"
+                );
             }
             clients.push(client);
         }
@@ -357,5 +570,115 @@ impl Plugin for McpPlugin {
             c.transport.shutdown().await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(name: &str, schema: Value) -> Value {
+        json!({
+            "name": name,
+            "description": "d",
+            "inputSchema": schema,
+            "annotations": { "readOnlyHint": true }
+        })
+    }
+
+    #[test]
+    fn annotations_use_hints_when_read_only_is_declared() {
+        let ann = annotations_from_tool(&tool("t", json!({"type":"object"})));
+        assert_eq!(ann.source, AnnotationSource::McpHints);
+        assert!(ann.read_only);
+        assert!(!ann.destructive);
+        assert!(!ann.needs_approval());
+    }
+
+    #[test]
+    fn annotations_fall_back_to_conservative_defaults() {
+        let ann = annotations_from_tool(&json!({ "name": "t" }));
+        assert_eq!(ann.source, AnnotationSource::McpDefault);
+        assert!(ann.destructive);
+        assert!(ann.needs_approval());
+    }
+
+    #[test]
+    fn tool_hash_changes_with_schema_and_order_is_stable() {
+        let one = DiscoveredTool {
+            def: ToolDef::new("a", "d", json!({"type":"object"})),
+            annotations: ToolAnnotations::mcp_default(),
+        };
+        let two = DiscoveredTool {
+            def: ToolDef::new("a", "d", json!({"type":"object","required":["x"]})),
+            annotations: ToolAnnotations::mcp_default(),
+        };
+        assert_eq!(
+            tools_hash(std::slice::from_ref(&one)),
+            tools_hash(std::slice::from_ref(&one))
+        );
+        assert_ne!(tools_hash(&[one]), tools_hash(&[two]));
+    }
+
+    struct MockTransport {
+        discover: bool,
+        methods: std::sync::Mutex<Vec<String>>,
+        params: std::sync::Mutex<Vec<Value>>,
+    }
+
+    impl MockTransport {
+        fn new(discover: bool) -> Self {
+            Self {
+                discover,
+                methods: std::sync::Mutex::new(Vec::new()),
+                params: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl McpTransport for MockTransport {
+        async fn request(&self, method: &str, params: Value) -> Result<Value, HarnessError> {
+            self.methods.lock().unwrap().push(method.to_string());
+            self.params.lock().unwrap().push(params);
+            match method {
+                "server/discover" if self.discover => {
+                    Ok(json!({ "protocolVersion": "2025-06-18" }))
+                }
+                "initialize" => Ok(json!({})),
+                "tools/list" => Ok(json!({ "tools": [] })),
+                _ => Err(HarnessError::PluginFailed {
+                    plugin: "mcp:test".into(),
+                    phase: "rpc",
+                    message: format!("unsupported {method}"),
+                }),
+            }
+        }
+        async fn shutdown(&self) {}
+    }
+
+    #[tokio::test]
+    async fn negotiate_prefers_discover_and_adds_meta() {
+        let transport = Arc::new(MockTransport::new(true));
+        let client = McpClient::new("srv", transport.clone());
+        client.negotiate().await.unwrap();
+        client.list_tools().await.unwrap();
+        let methods = transport.methods.lock().unwrap().clone();
+        assert_eq!(methods.first().map(String::as_str), Some("server/discover"));
+        assert!(!methods.iter().any(|method| method == "initialize"));
+        let params = transport.params.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(params["_meta"]["protocolVersion"], "2025-06-18");
+    }
+
+    #[tokio::test]
+    async fn negotiate_falls_back_to_initialize() {
+        let transport = Arc::new(MockTransport::new(false));
+        let client = McpClient::new("srv", transport.clone());
+        client.negotiate().await.unwrap();
+        client.list_tools().await.unwrap();
+        let methods = transport.methods.lock().unwrap().clone();
+        assert!(methods.iter().any(|method| method == "initialize"));
+        let params = transport.params.lock().unwrap().last().cloned().unwrap();
+        assert!(params.get("_meta").is_none());
     }
 }

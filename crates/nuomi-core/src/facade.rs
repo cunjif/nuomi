@@ -187,30 +187,175 @@ struct SessionState {
 /// them into the transcript before the next loop iteration.
 pub type SessionInjectionQueue = Arc<StdMutex<HashMap<String, VecDeque<String>>>>;
 
-/// A booted kernel bound to one database and one provider.
-/// Reads the ADR-0045 rollout switches from `app_settings`. Both default to
-/// **true** now that the double-run comparison passes (six scenarios with
-/// byte-identical transcripts); an explicit `0/false/off` row opts out.
-async fn tool_switches(db_path: &Arc<str>) -> (bool, bool) {
+/// ADR-0045 rollout switches read from `app_settings` once per run. The
+/// unified executor and cache-first paths default to **true** now that the
+/// double-run comparison passes; an explicit `0/false/off` row opts out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolSwitches {
+    pub unified_executor: bool,
+    pub cache_first: bool,
+    pub host_fs: bool,
+    pub annotations_strict: bool,
+    pub tool_search: bool,
+    pub codegen: bool,
+}
+
+impl Default for ToolSwitches {
+    fn default() -> Self {
+        Self {
+            unified_executor: true,
+            cache_first: true,
+            host_fs: true,
+            annotations_strict: false,
+            tool_search: false,
+            codegen: false,
+        }
+    }
+}
+
+fn parse_switch(value: &str, default: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" => true,
+        "0" | "false" | "off" => false,
+        _ => default,
+    }
+}
+
+/// Reads one boolean flag from `app_settings` (blocking work off-runtime).
+pub async fn tool_flag(db_path: &Arc<str>, key: &str, default: bool) -> bool {
+    let path = Arc::clone(db_path);
+    let key = key.to_string();
+    tokio::task::spawn_blocking(move || {
+        let Ok(db) = Db::open(&path) else {
+            return default;
+        };
+        match crate::store::repos::settings::get(&db.0, &key) {
+            Ok(Some(value)) => parse_switch(&value, default),
+            _ => default,
+        }
+    })
+    .await
+    .unwrap_or(default)
+}
+
+async fn tool_switches(db_path: &Arc<str>) -> ToolSwitches {
     let path = Arc::clone(db_path);
     tokio::task::spawn_blocking(move || {
         let Ok(db) = Db::open(&path) else {
-            return (false, false);
+            return ToolSwitches::default();
         };
-        let read = |key: &str| {
+        let read = |key: &str, default: bool| {
             crate::store::repos::settings::get(&db.0, key)
                 .ok()
                 .flatten()
-                .map(|value| {
-                    let value = value.trim().to_ascii_lowercase();
-                    value == "1" || value == "true" || value == "on"
-                })
-                .unwrap_or(true)
+                .map(|value| parse_switch(&value, default))
+                .unwrap_or(default)
         };
-        (read("tools.unified_executor"), read("tools.cache_first"))
+        ToolSwitches {
+            unified_executor: read("tools.unified_executor", true),
+            cache_first: read("tools.cache_first", true),
+            host_fs: read("tools.host_fs_enabled", true),
+            annotations_strict: read("tools.annotations_strict", false),
+            tool_search: read("tools.tool_search_enabled", false),
+            codegen: read("tools.codegen_enabled", false),
+        }
     })
     .await
-    .unwrap_or((false, false))
+    .unwrap_or_else(|_| ToolSwitches::default())
+}
+
+/// MCP servers are user configuration; boot reads the enabled rows and
+/// hands them to the plugin. Pending servers still connect so their tool set
+/// can be listed for approval (approved tools alone enter the registry).
+async fn load_mcp_configs(db_path: &Arc<str>) -> Vec<crate::plugins::mcp::McpServerConfig> {
+    let path = Arc::clone(db_path);
+    let (rows, outbound) = tokio::task::spawn_blocking(move || {
+        let Ok(db) = Db::open(&path) else {
+            return (
+                Vec::new(),
+                crate::tools::outbound::OutboundPolicy::default(),
+            );
+        };
+        let policy = crate::tools::outbound::OutboundPolicy::from_conn(&db.0).unwrap_or_default();
+        (
+            crate::store::repos::mcp_servers::list(&db.0).unwrap_or_default(),
+            policy,
+        )
+    })
+    .await
+    .unwrap_or_default();
+    rows.into_iter()
+        .filter(|row| row.enabled)
+        .filter_map(|row| {
+            let spec = parse_mcp_transport(&row.name, &row.transport)?;
+            // ADR-0045 T2.3: HTTP servers must pass the deployment allowlist.
+            if let crate::plugins::mcp::McpServerSpec::Http { url, .. } = &spec {
+                if !outbound.allows_url(url) {
+                    tracing::warn!(
+                        server = %row.name,
+                        "MCP server skipped: host not in {}",
+                        crate::tools::outbound::HOSTS_KEY
+                    );
+                    return None;
+                }
+            }
+            Some(crate::plugins::mcp::McpServerConfig {
+                approved: row.approval_state == crate::store::repos::mcp_servers::APPROVED,
+                id: row.id,
+                spec,
+            })
+        })
+        .collect()
+}
+
+fn parse_mcp_transport(name: &str, raw: &str) -> Option<crate::plugins::mcp::McpServerSpec> {
+    use crate::plugins::mcp::McpServerSpec;
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let kind = value.get("kind").and_then(|kind| kind.as_str())?;
+    match kind {
+        "stdio" => Some(McpServerSpec::Stdio {
+            name: name.to_string(),
+            program: value.get("program").and_then(|v| v.as_str())?.to_string(),
+            args: value
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            envs: json_pairs(value.get("envs")),
+        }),
+        "http" => Some(McpServerSpec::Http {
+            name: name.to_string(),
+            url: value.get("url").and_then(|v| v.as_str())?.to_string(),
+            headers: json_pairs(value.get("headers")),
+        }),
+        _ => None,
+    }
+}
+
+/// Accepts either an object map or an array of [key, value] pairs.
+fn json_pairs(value: Option<&serde_json::Value>) -> Vec<(String, String)> {
+    match value {
+        Some(serde_json::Value::Object(map)) => map
+            .iter()
+            .filter_map(|(key, value)| value.as_str().map(|v| (key.clone(), v.to_string())))
+            .collect(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                let pair = item.as_array()?;
+                Some((
+                    pair.first()?.as_str()?.to_string(),
+                    pair.get(1)?.as_str()?.to_string(),
+                ))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 pub struct NuomiKernel {
@@ -354,6 +499,15 @@ impl NuomiKernel {
             sandbox_base_url,
             db_path.clone(),
         )))?;
+        // MCP (ADR-0045 T1.2/T1.3): servers come from the mcp_servers table;
+        // tools enter the registry only once their set is approved.
+        let mcp_configs = load_mcp_configs(&db_path).await;
+        if !mcp_configs.is_empty() {
+            kernel.register(Arc::new(crate::plugins::mcp::McpPlugin::with_configs(
+                db_path.clone(),
+                mcp_configs,
+            )))?;
+        }
 
         // SDK & Runtime Environment (ADR-0035/0037): the SdkRegistry service
         // is shared by builtin language plugins and sideloaded `[[sdk]]`
@@ -450,6 +604,47 @@ impl NuomiKernel {
             .await
             .ok_or_else(|| missing("sandbox"))?)
         .clone();
+
+        // ADR-0045 T1.1: host filesystem tools (read/write/delete/search) are
+        // opt-out via app_settings. They stay confined to the session's bound
+        // work directory whenever no interactive authorization gate is in play.
+        if tool_flag(&db_path, "tools.host_fs_enabled", true).await {
+            for tool in crate::tools::host_fs::host_tools() {
+                if let Err(error) = tools.register(tool).await {
+                    tracing::warn!(%error, "host filesystem tool registration failed");
+                }
+            }
+        }
+        // ADR-0045 T3.3: installed skills (SKILL.md directories) contribute a
+        // metadata list tool and an on-demand body loader.
+        if let Some(config_dir) = dirs::config_dir() {
+            let root = config_dir.join("nuomi").join("skills");
+            if root.is_dir() {
+                let catalog = Arc::new(crate::tools::skills::SkillCatalog::scan(&root));
+                for tool in crate::tools::skills::skill_tools(catalog) {
+                    if let Err(error) = tools.register(tool).await {
+                        tracing::warn!(%error, "skill tool registration failed");
+                    }
+                }
+            }
+        }
+        // ADR-0045 T3.2: code mode is opt-in. The runner submits `run_code`
+        // sandbox tasks; the bridge (tools::code_mode) stays unregistered
+        // until this switch is on.
+        if tool_flag(&db_path, "tools.codegen_enabled", false).await {
+            let runner = Arc::new(crate::plugins::code_mode_runner::SandboxCodeRunner::new(
+                sandbox.clone(),
+                "python",
+            ));
+            let tool = crate::tools::code_mode::CodeModeTool::new(&tools, runner, Vec::new());
+            if let Err(error) = tools.register(Arc::new(tool)).await {
+                tracing::warn!(%error, "code mode tool registration failed");
+            }
+        }
+        // Annotation enforcement is a deployment decision: third-party tools
+        // may legitimately arrive without declarations and receive the
+        // visible conservative defaults (ADR-0045 Q8).
+        tools.set_annotations_strict(tool_flag(&db_path, "tools.annotations_strict", false).await);
 
         Ok(Self {
             db_path,
@@ -785,14 +980,15 @@ impl NuomiKernel {
             },
         )
         .with_delta_callback(delta_bridge);
-        // ADR-0045: unified executor / cache-first switches (default off until
-        // the double-run comparison passes).
-        let (unified_executor, cache_first) = tool_switches(&self.db_path).await;
+        // ADR-0045: unified executor / cache-first switches (default on after
+        // the double-run comparison; explicit 0/false/off opts out).
+        let switches = tool_switches(&self.db_path).await;
         let engine = engine
             .with_tool_runtime(self.db_path.clone(), self.secrets_or_default().await)
-            .with_executor(unified_executor)
-            .with_cache_first(cache_first)
-            .with_result_budget(if unified_executor { 8_000 } else { 0 });
+            .with_executor(switches.unified_executor)
+            .with_cache_first(switches.cache_first)
+            .with_tool_search(switches.tool_search)
+            .with_result_budget(if switches.unified_executor { 8_000 } else { 0 });
         // Apply RoleOverlay (D4): system_prompt override + tool allowlist +
         // temperature (via turn hook). Aligns with PipelineExecutor /
         // GroupChatExecutor existing injection points.
@@ -875,9 +1071,6 @@ impl NuomiKernel {
             for tool in self.tools.snapshot_tools().await {
                 fork.register(tool).await.ok();
             }
-            if let Some(journal) = self.tools.exchange().await {
-                fork.set_exchange(journal).await.ok();
-            }
             fork
         } else {
             // No overlay → use the shared registry directly via a temporary
@@ -888,9 +1081,6 @@ impl NuomiKernel {
             let fork = ToolRegistry::new();
             for tool in self.tools.snapshot_tools().await {
                 fork.register(tool).await.ok();
-            }
-            if let Some(journal) = self.tools.exchange().await {
-                fork.set_exchange(journal).await.ok();
             }
             fork
         };

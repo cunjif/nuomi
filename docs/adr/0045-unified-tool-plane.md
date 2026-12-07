@@ -281,6 +281,15 @@ steward 既有 `steward.tool_call/tool_result` 与历史重放保持兼容（新
 | 结果预算 | 开启时 8k 字符截断 + artifact 续读 | 仅 unified 路径生效，legacy 路径不变 |
 | 未做 | host 文件工具、MCP 接线、ToolCatalog 延迟加载、code mode、Skills | P1–P3 |
 
+
+## 实现备注（2026-12-07，P1–P3）
+
+| 阶段 | 落地形态 | 与本文差异 |
+|---|---|---|
+| P1 通道 | tools/host_fs.rs（8 工具，绑定目录 canonicalize + 符号链接拦截）、0053_mcp_servers.sql + store/repos/mcp_servers.rs + 6 IPC + Settings「MCP」页、MCP server/discover 优先/initialize 回退、Exchange 下线（ADR-0007 Superseded） | host 工具在无交互授权门（headless）时以绑定目录为硬边界；有门时信任门决定 |
+| P2 规模化 | tools/catalog.rs BM25 + tool_search（>30 工具触发）、工具集变化即 generation+1、tools/safety.rs untrusted 边界 + 注入/PII 标记、tools/outbound.rs 域名白名单（MCP HTTP + integration webhook）、nuomi bench tools | 白名单空列表 = 不额外限制；注入检测为标记而非丢弃 |
+| P3 编排 | tools/skills.rs（SKILL.md 扫描/元数据/按需加载）、tools/codegen.rs（Python 桩 + 只读扇出判定）、tools/code_mode.rs（回环桥 + run_code + RegistryDispatcher）、plugins/code_mode_runner.rs（SandboxCodeRunner）、ADR-0046 Accepted | code mode 由 tools.codegen_enabled 控制（默认 false）；执行器需保证 loopback-only；Skills 仅扫用户配置目录 nuomi/skills |
+
 ## 后续待决
 
 1. **ADR-0046**：沙箱 ↔ 内核工具桥接协议（Q6 遗留）——通道形态、schema 校验、配额与超时、错误回传、审计事件。

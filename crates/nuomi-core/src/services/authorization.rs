@@ -276,6 +276,11 @@ impl AuthorizationGate {
         let op = AuthorizationOp::Write;
 
         if !is_write {
+            // A relative path is resolved by the host tool against the bound
+            // directory, so it is inside by construction (ADR-0045 T1.1).
+            if std::path::Path::new(&path).is_relative() {
+                return Ok(GateOutcome::Allow);
+            }
             // Reads: free inside the bound directory; gated outside (D7);
             // unbound legacy sessions stay ungated (spec 4.5-3).
             let db_path = self.db_path.clone();

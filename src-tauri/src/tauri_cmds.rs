@@ -2585,3 +2585,59 @@ pub async fn sdk_list_builds(
 ) -> Result<Vec<lsp_commands::SdkBuildTypeDto>, IpcError> {
     lsp_commands::impl_sdk_list_builds(&state).await
 }
+
+// ---------------------------------------------------------------- ADR 0045 MCP
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_mcp_servers(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<commands::McpServerDto>, IpcError> {
+    commands::impl_list_mcp_servers(&state).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn upsert_mcp_server(
+    state: tauri::State<'_, AppState>,
+    input: commands::McpServerInput,
+) -> Result<commands::McpServerDto, IpcError> {
+    commands::impl_upsert_mcp_server(&state, input).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_mcp_server(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<(), IpcError> {
+    commands::impl_delete_mcp_server(&state, id).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn set_mcp_server_enabled(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<(), IpcError> {
+    commands::impl_set_mcp_server_enabled(&state, id, enabled).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn approve_mcp_server(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<(), IpcError> {
+    commands::impl_approve_mcp_server(&state, id).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_mcp_tools(
+    state: tauri::State<'_, AppState>,
+    server_id: String,
+) -> Result<Vec<commands::McpToolDto>, IpcError> {
+    commands::impl_list_mcp_tools(&state, server_id).await
+}

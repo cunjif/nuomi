@@ -126,11 +126,15 @@ pub async fn materialize(
     db_path: impl Into<Arc<str>>,
 ) -> Result<(Vec<(Integration, Arc<dyn OutboundSink>)>, Vec<String>), crate::store::StoreError> {
     let path = db_path.into();
-    let rows = tokio::task::spawn_blocking(
-        move || -> Result<Vec<Integration>, crate::store::StoreError> {
+    let (rows, outbound) = tokio::task::spawn_blocking(
+        move || -> Result<
+            (Vec<Integration>, crate::tools::outbound::OutboundPolicy),
+            crate::store::StoreError,
+        > {
             let db = Db::open(&path)?;
             migrations::run(&db.0)?;
-            repos::integrations::list(&db.0)
+            let policy = crate::tools::outbound::OutboundPolicy::from_conn(&db.0)?;
+            Ok((repos::integrations::list(&db.0)?, policy))
         },
     )
     .await
@@ -143,6 +147,23 @@ pub async fn materialize(
     for integration in rows {
         if !integration.enabled {
             continue;
+        }
+        // ADR-0045 T2.3: the deployment allowlist gates every webhook host
+        // before a sink is materialized. Empty list = no extra restriction.
+        if let Some(url) = integration
+            .config
+            .get("webhook_url")
+            .and_then(|value| value.as_str())
+        {
+            if !outbound.allows_url(url) {
+                warnings.push(format!(
+                    "integration '{}' ({}) skipped: host not in {}",
+                    integration.name,
+                    integration.kind.as_str(),
+                    crate::tools::outbound::HOSTS_KEY
+                ));
+                continue;
+            }
         }
         match build_sink(&integration) {
             Ok(sink) => sinks.push((integration, sink)),

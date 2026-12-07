@@ -6,6 +6,7 @@ import { CliAgentsSection } from "./CliAgentsSection";
 import { EvolutionSettingsPanel } from "./EvolutionSettingsPanel";
 import { IdleProposalSection } from "./IdleProposalSection";
 import { IntegrationsSection } from "./IntegrationsSection";
+import { McpSection } from "./McpSection";
 import { MemorySection } from "./MemorySection";
 import { ProvidersSection } from "./ProvidersSection";
 import { RolesSection } from "./RolesSection";
@@ -24,6 +25,7 @@ const TABS = [
   { key: "roles", labelKey: "settings.roles.heading" },
   { key: "agents", labelKey: "settings.cliAgents.heading" },
   { key: "integrations", labelKey: "settings.integrations.heading" },
+  { key: "mcp", labelKey: "settings.mcp.heading" },
   { key: "memory", labelKey: "settings.memory.heading" },
   { key: "access", labelKey: "settings.tab.evolution" },
   { key: "sandbox", labelKey: "settings.tab.sandbox" },
@@ -42,6 +44,8 @@ function TabPanel({ tab }: { tab: TabKey }): ReactNode {
       return <CliAgentsSection />;
     case "integrations":
       return <IntegrationsSection />;
+    case "mcp":
+      return <McpSection />;
     case "memory":
       return <MemorySection />;
     case "access":

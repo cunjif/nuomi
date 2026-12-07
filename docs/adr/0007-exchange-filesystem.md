@@ -1,6 +1,7 @@
 # ADR 0007: 工具调用 I/O 交换文件系统（Exchange FS）
 
-- 状态：Accepted（用户已在目标指令中明确批准实现——依据 pr.md「重大决策需 ADR + 用户确认」，本 ADR 记录该批准背景；机制参照 prime-agent 的 agent_message 思路并按用户要求做更完善的设计与性能创新）
+- 状态：Superseded by ADR-0045（统一工具平面接管策略/预算/事件；exchange 读写工具已下线）
+- 原状态：Accepted（用户已在目标指令中明确批准实现——依据 pr.md「重大决策需 ADR + 用户确认」，本 ADR 记录该批准背景；机制参照 prime-agent 的 agent_message 思路并按用户要求做更完善的设计与性能创新）
 - 日期：2026-09-06
 
 ## 背景 / Context

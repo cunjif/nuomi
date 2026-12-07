@@ -997,6 +997,34 @@
       "confirmDelete": "确认？",
       "cancel": "取消",
       "deleted": "记忆已删除"
+    },
+    "mcp": {
+      "heading": "MCP 服务器",
+      "hint": "连接 Model Context Protocol 服务器。新增或工具集变化的服务器需审批后才加载；审批在下次启动生效。",
+      "name": "名称",
+      "kind": "传输方式",
+      "program": "程序",
+      "args": "参数（每行一个）",
+      "envs": "环境变量（每行 KEY=value）",
+      "url": "URL",
+      "headers": "请求头（每行 KEY=value）",
+      "add": "添加服务器",
+      "update": "更新服务器",
+      "edit": "编辑",
+      "tools": "工具",
+      "approve": "批准",
+      "approved": "已批准 — 重启后加载",
+      "approveFailed": "批准失败",
+      "saved": "已保存 — 重启后加载",
+      "saveFailed": "保存失败",
+      "deleted": "服务器已删除",
+      "deleteFailed": "删除失败",
+      "deleteConfirm": "确认删除",
+      "empty": "尚未配置 MCP 服务器",
+      "noTools": "尚未发现工具",
+      "stateApproved": "已批准",
+      "statePending": "待审批",
+      "restartHint": "服务器变更与审批需重启糯米后生效。"
     }
   },
   "plugins": {
@@ -1020,7 +1048,7 @@
       "save": "保存改动",
       "saving": "保存中…",
       "unsaved": "有未保存的改动"
-      },
+    },
     "overriddenBy": "被 {{id}} 覆盖",
     "pluginSection": "内核插件",
     "kindBuiltin": "编辑器扩展",

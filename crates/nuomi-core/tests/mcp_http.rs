@@ -61,8 +61,8 @@ async fn http_initialize_list_and_call_roundtrip() {
     client.initialize().await.expect("initialize");
     let tools = client.list_tools().await.expect("list_tools");
     assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].name, "echo");
-    assert_eq!(tools[0].description, "echo tool");
+    assert_eq!(tools[0].def.name, "echo");
+    assert_eq!(tools[0].def.description, "echo tool");
 
     let out = client
         .call_tool("echo", &json!({ "x": 1 }))

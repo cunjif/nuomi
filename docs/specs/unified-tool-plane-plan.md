@@ -17,10 +17,26 @@
 | T0.7 PolicyEngine | ✅ | 注解派生审批、敏感覆盖、授权门、fail-closed |
 | T0.8 ResultBudget | ✅ | 截断/落盘/续读、字符计数 |
 | T0.9 事件面 | ✅（模块级） | call/result/denied/timeout/error；待接统一 loop |
-| T0.10 执行器接入 | ◐ 路径已通 | LoopEngine 增 `with_executor/with_tool_runtime/with_result_budget`；默认关闭；3 个端到端用例（执行/结构化错误/白名单） |
+| T0.10 执行器接入 | ✅ | LoopEngine 增 `with_executor/with_tool_runtime/with_result_budget`；双跑通过后默认开启，`app_settings` 显式 0/false/off 回退 |
 | T0.5 steward 合并 | ✅ | LoopEngine：`with_cache_first` + 代际压缩；steward：9 工具经适配器进统一注册表、dispatch 走 `ToolRegistry::call`（suspend 经 `payload` 保真）。双跑 6 例（无工具/工具成功/suspend/工具错误/hook 拒绝/事件比对）零差异；错误与拒绝文案统一（`error_text/denial_error`）；legacy 补发 `tool.call`（带注解）与 `tool.result`；**剩余差异**仅 unified 额外的 `tool.denied/timeout/error`（超集） |
 | T0.11 离线契约集 | ✅ | 模块级 55 + loop 25（含双跑 6 例）全绿 |
 | T0.12 门禁/文档 | ✅ | clippy 零警告；core/CLI/shell/frontend 门禁绿；principle.md 已补「统一工具平面」；ADR-0045 状态 Accepted + 实现备注 |
+
+## 进度（2026-12-07）：P1–P3
+
+| 任务 | 状态 | 证据 |
+|---|---|---|
+| T1.1 host 文件工具 | ✅ | `tools/host_fs.rs` 8 工具；绑定目录 canonicalize + 符号链接/穿越拦截；越界读写被策略门拦截，headless 无门时边界为硬限制；8 个用例 |
+| T1.2 MCP 注册表 + 管理面 | ✅ | `0053_mcp_servers.sql` + `store/repos/mcp_servers.rs`；6 个 IPC（list/upsert/delete/enable/approve/tools）+ Settings「MCP」页；工具哈希变化回 pending |
+| T1.3 MCP 双模 + 注解 | ✅ | `server/discover` 优先、`initialize` 回退；`_meta` 无状态请求；`annotations` 映射（缺 readOnlyHint 走保守默认） |
+| T1.4 Exchange 下线 | ✅ | `ToolRegistry` 删除 exchange 字段/3 个读取工具/回执；ADR-0007 标 Superseded |
+| T2.1 ToolCatalog + tool_search | ✅ | `tools/catalog.rs` BM25；>30 工具时只发核心集 + tool_search，命中后下一轮加入 |
+| T2.2 代际轮换 | ✅ | 工具集变化 → generation+1 + `set_cache_scope`，同时重置 `sent_len`（工具数组属缓存前缀） |
+| T2.3 注入检测/出站标记 | ✅ | `tools/safety.rs` untrusted 边界 + 注入/PII 标记；`tools/outbound.rs` 域名白名单接线到 MCP HTTP 与 integration webhook（空列表 = 不额外限制，3 用例） |
+| T2.4 bench | ✅ | `nuomi bench tools <suite.json>`：accuracy@1/@k、mean/p95 延迟、缺失期望工具告警；离线无 provider |
+| T3.1 ADR-0046 | ✅ | 用户已批准；`docs/adr/0046-sandbox-tool-bridge.md` Accepted + 实现备注 |
+| T3.2 code mode | ✅ | `tools/codegen.rs` Python 桩 + 扇出判定；`tools/code_mode.rs` 回环桥 + run_code + RegistryDispatcher（3 用例）；`plugins/code_mode_runner.rs` SandboxCodeRunner（submit/poll/超时取消，2 用例），由 `tools.codegen_enabled` 控制（默认 false） |
+| T3.3 Skills | ✅ | `tools/skills.rs` SKILL.md 扫描（深度 4）、frontmatter、元数据常驻、`list_skills`/`load_skill` |
 
 ---
 
@@ -478,8 +494,12 @@ T0.12 ─▶ T1.2 ─┼─▶ T1.3 ─▶ T1.4 ─▶ T2.1 ─▶ T2.2 ─▶ T
 
 | 开关（`app_settings`） | 默认 | 作用 |
 |---|---|---|
-| `tools.annotations_strict` | false（P0 末改 true） | 注解强制校验 |
-| `tools.unified_loop` | false（双跑通过后 true） | 统一执行器切流 |
+| `tools.annotations_strict` | false | 注解强制校验（第三方缺注解会被拒，默认留给部署决定） |
+| `tools.unified_executor` | true | 统一执行器切流（显式 0/false/off 回退） |
+| `tools.host_fs_enabled` | true | host 文件工具注册 |
+| `tools.tool_search_enabled` | false | 延迟加载 + tool_search |
+| `tools.codegen_enabled` | false | code mode（回环桥 + 沙箱 run_code） |
+| `tools.outbound_hosts` | （空） | 出站域名白名单，逗号分隔；空 = 不额外限制 |
 | `tools.policy_enabled` | true | PolicyEngine（false = 全部 Allow，等价现状） |
 | `tools.result_budget_chars` | 8000 | 结果预算阈值（0 = 关闭） |
 | `tools.events_persist` | false | 统一事件是否落库 |

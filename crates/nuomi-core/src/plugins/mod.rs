@@ -23,6 +23,7 @@ pub use loop_engine::{
     DeltaCallback, LoopConfig, LoopEngine, LoopRunResult, TurnHook, TurnOverride,
 };
 pub use memory::{MemoryPlugin, MemoryService};
+pub mod code_mode_runner;
 pub use sandbox::{SandboxPlugin, SandboxService, DEFAULT_POLL_INTERVAL};
 pub use sdk_builtin::BuiltinLanguagePlugin;
 pub use system_prompt::{SystemPromptPlugin, SystemPromptService};

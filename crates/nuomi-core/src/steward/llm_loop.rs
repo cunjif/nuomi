@@ -345,6 +345,7 @@ pub async fn run_with_config(
         bus: bus.clone(),
         budget: task_budget,
         cancel: tokio_util::sync::CancellationToken::new(),
+        authorization_handled: false,
     };
 
     let deadline = Instant::now() + Duration::from_millis(config.llm_timeout_ms);

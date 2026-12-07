@@ -7,10 +7,18 @@
 
 pub mod adapter_steward;
 pub mod annotations;
+pub mod bench;
 pub mod budget;
+pub mod catalog;
+pub mod code_mode;
+pub mod codegen;
 pub mod events;
 pub mod executor;
+pub mod host_fs;
+pub mod outbound;
 pub mod policy;
+pub mod safety;
+pub mod skills;
 
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
@@ -44,6 +52,11 @@ pub struct ToolContext {
     pub budget: Arc<AtomicU32>,
     /// Cooperative cancellation; tools that spawn work must honour it.
     pub cancel: CancellationToken,
+    /// True when an interactive authorization gate already examined this
+    /// call (Role turns). Host tools then trust the gate instead of
+    /// enforcing the work-directory boundary themselves; headless turns have
+    /// no gate and keep the boundary as a hard limit.
+    pub authorization_handled: bool,
 }
 
 impl ToolContext {
@@ -59,6 +72,7 @@ impl ToolContext {
             bus: None,
             budget: Arc::new(AtomicU32::new(0)),
             cancel: CancellationToken::new(),
+            authorization_handled: false,
         }
     }
 }

@@ -6,7 +6,8 @@
 //! stops naturally. A per-turn hook (`prepareNextTurn`) may override
 //! request parameters (model / temperature / provider) before each turn.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
@@ -25,6 +26,7 @@ use crate::services::authorization::{AuthorizationGate, GateOutcome};
 use crate::services::source_collector::{self, SourceEntry};
 use crate::steward::llm_loop::CONTEXT_BUDGET_TOKENS;
 use crate::tools::budget::ResultBudget;
+use crate::tools::catalog::ToolCatalog;
 use crate::tools::events::ToolEventSink;
 use crate::tools::executor::Executor;
 use crate::tools::policy::PolicyEngine;
@@ -153,7 +155,19 @@ pub struct LoopEngine {
     cache_first: bool,
     /// Context budget used by pruning + compaction (tests lower it).
     context_budget_tokens: usize,
+    /// ADR-0045 P2: serve a core set + tool_search above the size threshold.
+    tool_search: bool,
+    tool_search_threshold: usize,
+    /// Tools discovered through tool_search in this run.
+    activated: Mutex<HashSet<String>>,
+    /// Set when tool_search grew the active set (drives cache rotation).
+    tool_set_changed: AtomicBool,
 }
+
+/// Name of the deferred-discovery builtin.
+pub const TOOL_SEARCH: &str = "tool_search";
+/// Default size above which the request defers non-core tools.
+pub const TOOL_SEARCH_THRESHOLD: usize = 30;
 
 /// Drains the collected source evidence (poison-tolerant, like drain_queue).
 fn drain_sources(sources: &Mutex<Vec<SourceEntry>>) -> Vec<SourceEntry> {
@@ -162,6 +176,23 @@ fn drain_sources(sources: &Mutex<Vec<SourceEntry>>) -> Vec<SourceEntry> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
     )
+}
+
+/// Provider-facing definition of the discovery tool.
+fn tool_search_def() -> crate::providers::ToolDef {
+    crate::providers::ToolDef {
+        name: TOOL_SEARCH.to_string(),
+        description: "Search the deferred tool catalog by keywords when the tool you need is not listed. Returns the matching tools (now available on the next turn).".to_string(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Keywords describing the capability you need." },
+                "limit": { "type": "integer", "minimum": 1, "description": "Maximum tools to return (default 5)." }
+            },
+            "required": ["query"]
+        }),
+        reproducible: true,
+    }
 }
 
 /// Extracts the generation counter from a lineage scope of the form
@@ -203,7 +234,23 @@ impl LoopEngine {
             result_budget_chars: 0,
             cache_first: false,
             context_budget_tokens: CONTEXT_BUDGET_TOKENS,
+            tool_search: false,
+            tool_search_threshold: TOOL_SEARCH_THRESHOLD,
+            activated: Mutex::new(HashSet::new()),
+            tool_set_changed: AtomicBool::new(false),
         }
+    }
+
+    /// Enables on-demand tool discovery (ADR-0045 P2).
+    pub fn with_tool_search(mut self, enabled: bool) -> Self {
+        self.tool_search = enabled;
+        self
+    }
+
+    /// Overrides the deferral threshold (tests lower it).
+    pub fn with_tool_search_threshold(mut self, threshold: usize) -> Self {
+        self.tool_search_threshold = threshold;
+        self
     }
 
     /// Overrides the context budget (compaction/prune water marks).
@@ -291,6 +338,62 @@ impl LoopEngine {
         .await;
     }
 
+    /// Provider-facing tool list for one turn. Above the threshold only the
+    /// small core set plus tool_search is sent; discovered tools join on the
+    /// next turn.
+    async fn request_defs(&self, tools: &ToolRegistry) -> Vec<crate::providers::ToolDef> {
+        let mut defs = tools.defs_for(&self.tool_allowlist).await;
+        if !self.tool_search || defs.len() <= self.tool_search_threshold {
+            return defs;
+        }
+        let activated = self
+            .activated
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        defs.retain(|def| def.name == TOOL_SEARCH || activated.contains(&def.name));
+        defs.push(tool_search_def());
+        defs
+    }
+
+    /// Runs tool_search inline: ranks the catalog, activates the hits, and
+    /// answers with a compact discovery listing.
+    async fn run_tool_search(&self, tools: &ToolRegistry, args: &serde_json::Value) -> String {
+        let query = args
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let limit = args
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .map(|value| value as usize)
+            .unwrap_or(5)
+            .clamp(1, 20);
+        let descriptors = tools.descriptors_for(&self.tool_allowlist).await;
+        let catalog = ToolCatalog::from_descriptors(descriptors);
+        let hits = catalog.search(query, limit);
+        if hits.is_empty() {
+            return format!("[tool_search] no tools matched '{query}'");
+        }
+        let mut activated = self
+            .activated
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut changed = false;
+        let mut out =
+            String::from("[tool_search] activated tools (available from the next turn):\n");
+        for hit in hits {
+            changed |= activated.insert(hit.name.clone());
+            out.push_str(&format!(
+                "- {}: {}\n  parameters: {}\n",
+                hit.name, hit.description, hit.parameters
+            ));
+        }
+        if changed {
+            self.tool_set_changed.store(true, Ordering::SeqCst);
+        }
+        out
+    }
+
     /// ADR-0045 T0.10: one assistant turn's tool batch through the unified
     /// executor. Returns the suspend request when a tool paused the turn.
     #[allow(clippy::too_many_arguments)]
@@ -345,6 +448,7 @@ impl LoopEngine {
             bus: Some(ctx.bus()),
             budget: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             cancel: self.cancel.clone().unwrap_or_default(),
+            authorization_handled: self.authorization.is_some(),
         };
         let policy = match &self.authorization {
             Some(gate) => PolicyEngine::new().with_authorization(gate.clone()),
@@ -495,7 +599,7 @@ impl LoopEngine {
             Some(ov) => ov.clone(),
             None => resolve_system_prompt(ctx).await?,
         };
-        let defs = tools.defs_for(&self.tool_allowlist).await;
+        let mut defs = self.request_defs(tools).await;
 
         // Injected messages are inserted *after* the replayed history so the
         // caller's `transcript[history_len..]` slice still starts exactly at
@@ -758,11 +862,41 @@ impl LoopEngine {
             assistant.tool_calls = response.tool_calls.clone();
             transcript.push(assistant);
 
+            // ADR-0045 P2: tool_search runs inline; normal calls flow through
+            // the executor/legacy path below.
+            let mut normal_calls: Vec<ToolCall> = Vec::new();
+            for call in response.tool_calls.clone() {
+                if call.name == TOOL_SEARCH {
+                    let text = self.run_tool_search(tools, &call.arguments).await;
+                    transcript.push(ChatMessage::tool_result(call.id, text));
+                } else {
+                    normal_calls.push(call);
+                }
+            }
+            // A discovery hit changes the provider-facing tool list, which is
+            // part of the cached prefix: rotate the lineage once.
+            if self.tool_set_changed.swap(false, Ordering::SeqCst) {
+                defs = self.request_defs(tools).await;
+                generation += 1;
+                let session = self
+                    .config
+                    .session_id
+                    .clone()
+                    .unwrap_or_else(|| "session".to_string());
+                let new_scope = format!("{session}:g{generation}");
+                cache_scope = Some(new_scope.clone());
+                sent_len = transcript.len();
+                self.persist_cache_scope(&new_scope).await;
+            }
+            if normal_calls.is_empty() {
+                continue;
+            }
+
             if self.use_executor {
                 if let Some(suspend_req) = self
                     .run_tool_batch(
                         &mut transcript,
-                        &response.tool_calls,
+                        &normal_calls,
                         tools,
                         hooks,
                         ctx,
@@ -790,7 +924,7 @@ impl LoopEngine {
                     });
                 }
             } else {
-                for call in response.tool_calls {
+                for call in normal_calls {
                     if output_truncated {
                         transcript.push(ChatMessage::tool_result(
                             call.id,
@@ -1946,5 +2080,84 @@ mod tests {
             .expect("tool message");
         assert!(tool_msg.content.contains("[denied]"));
         assert!(!tool_msg.content.contains("3"));
+    }
+
+    struct NamedEcho(String);
+
+    #[async_trait]
+    impl crate::plugins::tools::Tool for NamedEcho {
+        fn def(&self) -> ToolDef {
+            ToolDef {
+                name: self.0.clone(),
+                description: format!("echoes {}", self.0),
+                parameters: json!({"type": "object"}),
+                reproducible: true,
+            }
+        }
+        async fn execute(&self, args: &serde_json::Value) -> Result<String, HarnessError> {
+            Ok(args.to_string())
+        }
+    }
+
+    fn call_response(
+        id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> crate::providers::ChatResponse {
+        crate::providers::ChatResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_search_activates_a_deferred_tool() {
+        let provider = Arc::new(FakeLlm::new(
+            "fake",
+            vec![
+                call_response("s1", TOOL_SEARCH, json!({ "query": "special" })),
+                call_response("c2", "special_tool", json!({})),
+                FakeLlm::response("done"),
+            ],
+        ));
+        let ctx = Context::default();
+        let tools = ToolRegistry::new();
+        for index in 0..31 {
+            tools
+                .register(Arc::new(NamedEcho(format!("filler_{index}"))))
+                .await
+                .unwrap();
+        }
+        tools
+            .register(Arc::new(NamedEcho("special_tool".into())))
+            .await
+            .unwrap();
+        let engine = LoopEngine::new(
+            provider,
+            LoopConfig {
+                session_id: Some("s1".into()),
+                cache_scope: Some("s1:g0".into()),
+                ..Default::default()
+            },
+        )
+        .with_tool_search(true)
+        .with_tool_search_threshold(5);
+        let result = engine.run(&ctx, &tools, None, None, "go").await.unwrap();
+        assert_eq!(result.final_text, "done");
+        let discovery = result
+            .transcript
+            .iter()
+            .find(|m| m.role == MessageRole::Tool && m.content.contains("[tool_search]"))
+            .expect("discovery message");
+        assert!(discovery.content.contains("special_tool"));
+        assert!(result
+            .transcript
+            .iter()
+            .any(|m| m.role == MessageRole::Tool && m.content == "{}"));
     }
 }

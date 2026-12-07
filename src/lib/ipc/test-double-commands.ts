@@ -40,6 +40,9 @@ import type {
   IsolationViolationDto,
   JsonValue,
   LayoutSnapshotDto,
+  McpServerDto,
+  McpServerInput,
+  McpToolDto,
   OrphanSessionDto,
   PluginInfoDto,
   PluginListResultDto,
@@ -1335,6 +1338,35 @@ export function testDoubleCommands(): CommandSet {
     },
     async listIntegrations() {
       return ok([...tdState.integrations]);
+    },
+    async listMcpServers() {
+      return ok([]);
+    },
+    async upsertMcpServer(input: McpServerInput) {
+      const server: McpServerDto = {
+        id: input.id ?? nextId("mcp"),
+        name: input.name,
+        transport: input.transport,
+        enabled: input.enabled,
+        approvalState: "pending",
+        toolsHash: null,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      return ok(server);
+    },
+    async deleteMcpServer(_id: string) {
+      return ok(null);
+    },
+    async setMcpServerEnabled(_id: string, _enabled: boolean) {
+      return ok(null);
+    },
+    async approveMcpServer(_id: string) {
+      return ok(null);
+    },
+    async listMcpTools(_serverId: string) {
+      const tools: McpToolDto[] = [];
+      return ok(tools);
     },
     async upsertIntegration(input: IntegrationInput) {
       if (!isValidWebhookUrl(input.webhookUrl)) {

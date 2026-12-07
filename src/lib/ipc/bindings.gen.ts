@@ -1046,6 +1046,54 @@ async appSettingSet(key: string, value: string) : Promise<Result<null, IpcError>
     else return { status: "error", error: e  as any };
 }
 },
+async listMcpServers() : Promise<Result<McpServerDto[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_mcp_servers") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async upsertMcpServer(input: McpServerInput) : Promise<Result<McpServerDto, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("upsert_mcp_server", { input }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async deleteMcpServer(id: string) : Promise<Result<null, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_mcp_server", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async setMcpServerEnabled(id: string, enabled: boolean) : Promise<Result<null, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_mcp_server_enabled", { id, enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async approveMcpServer(id: string) : Promise<Result<null, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("approve_mcp_server", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listMcpTools(serverId: string) : Promise<Result<McpToolDto[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_mcp_tools", { serverId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getViewScope(surface: string) : Promise<Result<string, IpcError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_view_scope", { surface }) };
@@ -2555,6 +2603,14 @@ export type LspVirtualOpenDto =
 { outcome: "virtual"; content: string }
 export type LspWsSymbolDto = { name: string; kind: number; location: LspLocationDto; containerName?: string | null }
 export type LspWsSymbolReq = { id: number; query: string }
+export type McpKeyValueDto = { key: string; value: string }
+export type McpServerDto = { id: string; name: string; transport: McpTransportDto; enabled: boolean; approvalState: string; toolsHash: string | null; createdAt: number; updatedAt: number }
+export type McpServerInput = { id: string | null; name: string; transport: McpTransportDto; enabled: boolean }
+export type McpToolDto = { serverId: string; name: string; description: string; approved: boolean }
+/**
+ * Wire shape of the stored transport JSON.
+ */
+export type McpTransportDto = { kind: "stdio"; program: string; args?: string[]; envs?: McpKeyValueDto[] } | { kind: "http"; url: string; headers?: McpKeyValueDto[] }
 export type MemoryCoverageDto = { 
 /**
  * Currently-valid memory rows.

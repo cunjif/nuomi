@@ -12027,6 +12027,325 @@ pub async fn impl_product_read(state: &AppState, product_id: i64) -> Result<Stri
     .map_err(join_err)?
 }
 
+// ---------------------------------------------------------------- ADR 0045 MCP
+
+/// Wire shape of the stored transport JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum McpTransportDto {
+    Stdio {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        envs: Vec<McpKeyValueDto>,
+    },
+    Http {
+        url: String,
+        #[serde(default)]
+        headers: Vec<McpKeyValueDto>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct McpKeyValueDto {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerDto {
+    pub id: String,
+    pub name: String,
+    pub transport: McpTransportDto,
+    pub enabled: bool,
+    pub approval_state: String,
+    pub tools_hash: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub transport: McpTransportDto,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolDto {
+    pub server_id: String,
+    pub name: String,
+    pub description: String,
+    pub approved: bool,
+}
+
+fn pairs_to_object(pairs: &[McpKeyValueDto]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for pair in pairs {
+        if !pair.key.trim().is_empty() {
+            map.insert(
+                pair.key.clone(),
+                serde_json::Value::String(pair.value.clone()),
+            );
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
+fn object_to_pairs(value: Option<&serde_json::Value>) -> Vec<McpKeyValueDto> {
+    match value.and_then(|value| value.as_object()) {
+        Some(map) => map
+            .iter()
+            .map(|(key, value)| McpKeyValueDto {
+                key: key.clone(),
+                value: value.as_str().unwrap_or_default().to_string(),
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+fn transport_to_json(transport: &McpTransportDto) -> serde_json::Value {
+    match transport {
+        McpTransportDto::Stdio {
+            program,
+            args,
+            envs,
+        } => serde_json::json!({
+            "kind": "stdio",
+            "program": program,
+            "args": args,
+            "envs": pairs_to_object(envs),
+        }),
+        McpTransportDto::Http { url, headers } => serde_json::json!({
+            "kind": "http",
+            "url": url,
+            "headers": pairs_to_object(headers),
+        }),
+    }
+}
+
+fn parse_transport(raw: &str) -> McpTransportDto {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return McpTransportDto::Http {
+            url: String::new(),
+            headers: Vec::new(),
+        };
+    };
+    let kind = value.get("kind").and_then(|v| v.as_str()).unwrap_or("http");
+    if kind == "stdio" {
+        McpTransportDto::Stdio {
+            program: value
+                .get("program")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            args: value
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            envs: object_to_pairs(value.get("envs")),
+        }
+    } else {
+        McpTransportDto::Http {
+            url: value
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            headers: object_to_pairs(value.get("headers")),
+        }
+    }
+}
+
+fn server_dto(row: nuomi_core::store::repos::mcp_servers::McpServerEntry) -> McpServerDto {
+    McpServerDto {
+        id: row.id,
+        name: row.name,
+        transport: parse_transport(&row.transport),
+        enabled: row.enabled,
+        approval_state: row.approval_state,
+        tools_hash: row.tools_hash,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn validate_mcp_input(input: &McpServerInput) -> Result<(), IpcError> {
+    if input.name.trim().is_empty() {
+        return Err(IpcError::new(
+            "mcp.invalid_name",
+            "server name must not be empty",
+        ));
+    }
+    match &input.transport {
+        McpTransportDto::Stdio { program, .. } if program.trim().is_empty() => Err(IpcError::new(
+            "mcp.invalid_transport",
+            "stdio server needs a program",
+        )),
+        McpTransportDto::Http { url, .. } if url.trim().is_empty() => Err(IpcError::new(
+            "mcp.invalid_transport",
+            "http server needs a url",
+        )),
+        _ => Ok(()),
+    }
+}
+
+pub async fn impl_list_mcp_servers(state: &AppState) -> Result<Vec<McpServerDto>, IpcError> {
+    let path = state.db_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<Vec<McpServerDto>, IpcError> {
+        let db = Db::open(&path)?;
+        migrations::run(&db.0)?;
+        let rows = repos::mcp_servers::list(&db.0)
+            .map_err(|e| IpcError::new("mcp.list_failed", e.to_string()))?;
+        Ok(rows.into_iter().map(server_dto).collect())
+    })
+    .await
+    .map_err(join_err)?
+}
+
+pub async fn impl_upsert_mcp_server(
+    state: &AppState,
+    input: McpServerInput,
+) -> Result<McpServerDto, IpcError> {
+    validate_mcp_input(&input)?;
+    let path = state.db_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<McpServerDto, IpcError> {
+        let db = Db::open(&path)?;
+        migrations::run(&db.0)?;
+        let now = nuomi_core::domain::now_ms();
+        let transport = transport_to_json(&input.transport).to_string();
+        let existing = match &input.id {
+            Some(id) => repos::mcp_servers::find(&db.0, id)
+                .map_err(|e| IpcError::new("mcp.read_failed", e.to_string()))?,
+            None => None,
+        };
+        let id = input
+            .id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let created_at = existing.as_ref().map(|row| row.created_at).unwrap_or(now);
+        let entry = repos::mcp_servers::McpServerEntry {
+            id: id.clone(),
+            name: input.name.trim().to_string(),
+            transport,
+            enabled: input.enabled,
+            tools_hash: existing.as_ref().and_then(|row| row.tools_hash.clone()),
+            approval_state: existing
+                .as_ref()
+                .map(|row| row.approval_state.clone())
+                .unwrap_or_else(|| repos::mcp_servers::PENDING.to_string()),
+            created_at,
+            updated_at: now,
+        };
+        let transport_changed = existing
+            .as_ref()
+            .map(|row| row.transport != entry.transport)
+            .unwrap_or(true);
+        repos::mcp_servers::upsert(&db.0, &entry)
+            .map_err(|e| IpcError::new("mcp.upsert_failed", e.to_string()))?;
+        if transport_changed {
+            // A new or re-pointed server must be approved again, and its
+            // cached tools no longer count as reviewed.
+            repos::mcp_servers::reset_approval(&db.0, &id)
+                .map_err(|e| IpcError::new("mcp.upsert_failed", e.to_string()))?;
+        }
+        let saved = repos::mcp_servers::find(&db.0, &id)
+            .map_err(|e| IpcError::new("mcp.read_failed", e.to_string()))?
+            .ok_or_else(|| IpcError::new("mcp.read_failed", "server vanished after upsert"))?;
+        Ok(server_dto(saved))
+    })
+    .await
+    .map_err(join_err)?
+}
+
+pub async fn impl_delete_mcp_server(state: &AppState, id: String) -> Result<(), IpcError> {
+    let path = state.db_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), IpcError> {
+        let db = Db::open(&path)?;
+        migrations::run(&db.0)?;
+        repos::mcp_servers::delete(&db.0, &id)
+            .map_err(|e| IpcError::new("mcp.delete_failed", e.to_string()))
+    })
+    .await
+    .map_err(join_err)?
+}
+
+pub async fn impl_set_mcp_server_enabled(
+    state: &AppState,
+    id: String,
+    enabled: bool,
+) -> Result<(), IpcError> {
+    let path = state.db_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), IpcError> {
+        let db = Db::open(&path)?;
+        migrations::run(&db.0)?;
+        repos::mcp_servers::set_enabled(&db.0, &id, enabled)
+            .map_err(|e| IpcError::new("mcp.update_failed", e.to_string()))
+    })
+    .await
+    .map_err(join_err)?
+}
+
+/// Approval covers the cached tool set; takes effect on the next launch.
+pub async fn impl_approve_mcp_server(state: &AppState, id: String) -> Result<(), IpcError> {
+    let path = state.db_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), IpcError> {
+        let db = Db::open(&path)?;
+        migrations::run(&db.0)?;
+        let server = repos::mcp_servers::find(&db.0, &id)
+            .map_err(|e| IpcError::new("mcp.read_failed", e.to_string()))?
+            .ok_or_else(|| IpcError::new("mcp.not_found", format!("server {id} not found")))?;
+        repos::mcp_servers::approve_tools(&db.0, &id)
+            .map_err(|e| IpcError::new("mcp.approve_failed", e.to_string()))?;
+        repos::mcp_servers::set_approval(
+            &db.0,
+            &id,
+            repos::mcp_servers::APPROVED,
+            server.tools_hash.as_deref(),
+        )
+        .map_err(|e| IpcError::new("mcp.approve_failed", e.to_string()))
+    })
+    .await
+    .map_err(join_err)?
+}
+
+pub async fn impl_list_mcp_tools(
+    state: &AppState,
+    server_id: String,
+) -> Result<Vec<McpToolDto>, IpcError> {
+    let path = state.db_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<Vec<McpToolDto>, IpcError> {
+        let db = Db::open(&path)?;
+        migrations::run(&db.0)?;
+        let rows = repos::mcp_servers::list_tools(&db.0, &server_id)
+            .map_err(|e| IpcError::new("mcp.list_tools_failed", e.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| McpToolDto {
+                server_id: row.server_id,
+                name: row.name,
+                description: row.description,
+                approved: row.approved,
+            })
+            .collect())
+    })
+    .await
+    .map_err(join_err)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

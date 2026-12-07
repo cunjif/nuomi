@@ -247,6 +247,14 @@ export const ipc = {
   runTeamSession: (sessionId: string, teamId: string, task: string) =>
     unwrap(current.runTeamSession(sessionId, teamId, task)),
   listIntegrations: () => unwrap(current.listIntegrations()),
+  listMcpServers: () => unwrap(current.listMcpServers()),
+  upsertMcpServer: (input: Parameters<Commands["upsertMcpServer"]>[0]) =>
+    unwrap(current.upsertMcpServer(input)),
+  deleteMcpServer: (id: string) => unwrap(current.deleteMcpServer(id)),
+  setMcpServerEnabled: (id: string, enabled: boolean) =>
+    unwrap(current.setMcpServerEnabled(id, enabled)),
+  approveMcpServer: (id: string) => unwrap(current.approveMcpServer(id)),
+  listMcpTools: (serverId: string) => unwrap(current.listMcpTools(serverId)),
   upsertIntegration: (input: Parameters<Commands["upsertIntegration"]>[0]) =>
     unwrap(current.upsertIntegration(input)),
   deleteIntegration: (integrationId: string) =>

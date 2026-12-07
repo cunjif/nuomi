@@ -307,13 +307,18 @@ impl Executor {
                     artifacts,
                 }) => {
                     let admitted = budget.admit(&call.name, &ann, content);
+                    // ADR-0045 P2: open-world output gets the untrusted
+                    // boundary and injection/PII markers before it can reach
+                    // the model.
+                    let guarded =
+                        crate::tools::safety::guard_result(&call.name, &ann, &admitted.text);
                     sink.result(
                         &call.name,
                         &call.id,
                         true,
                         None,
                         latency_ms,
-                        admitted.text.chars().count(),
+                        guarded.chars().count(),
                         admitted.truncated,
                         &artifacts,
                     );
@@ -324,7 +329,7 @@ impl Executor {
                     return (
                         call.id,
                         ToolResult::Ok {
-                            content: admitted.text,
+                            content: guarded,
                             structured,
                             artifacts: final_artifacts,
                         },

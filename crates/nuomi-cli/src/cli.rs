@@ -25,6 +25,7 @@ USAGE:
   nuomi evolution list [--db <path>]
   nuomi evolution rollback [snapshot-id] [--db <path>]
   nuomi memory reindex [--limit <n>] [--db <path>]
+  nuomi bench tools <suite.json>
 
 REPL commands: /new  /sessions  /resume <session-id>  /exit
 API key is read from the NUOMI_API_KEY environment variable.
@@ -73,6 +74,11 @@ pub enum Command {
     /// not have one (ADR-0044 P3). Explicit: it performs real API calls.
     MemoryReindex {
         opts: CliOptions,
+    },
+    /// `nuomi bench tools <suite.json>` — offline tool-selection benchmark
+    /// (ADR-0045 T2.4). No provider key, no database.
+    BenchTools {
+        suite: PathBuf,
     },
 }
 
@@ -131,6 +137,12 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         }
         "memory" if positionals.first().map(|s| s.as_str()) == Some("reindex") => {
             Ok(Command::MemoryReindex { opts })
+        }
+        "bench" if positionals.first().map(|s| s.as_str()) == Some("tools") => {
+            let suite = positionals.get(1).ok_or_else(|| USAGE.to_string())?;
+            Ok(Command::BenchTools {
+                suite: PathBuf::from(suite),
+            })
         }
         _ => Err(USAGE.to_string()),
     }
@@ -285,7 +297,38 @@ pub async fn execute(cmd: Command) -> anyhow::Result<i32> {
             memory_reindex(&opts).await?;
             Ok(0)
         }
+        Command::BenchTools { suite } => {
+            bench_tools(&suite)?;
+            Ok(0)
+        }
     }
+}
+
+/// `nuomi bench tools <suite.json>`: offline catalog retrieval metrics.
+fn bench_tools(path: &std::path::Path) -> anyhow::Result<()> {
+    use nuomi_core::tools::bench::{run_suite, BenchSuite};
+    let raw = std::fs::read_to_string(path)
+        .map_err(|error| anyhow::anyhow!("read {}: {error}", path.display()))?;
+    let suite: BenchSuite =
+        serde_json::from_str(&raw).map_err(|error| anyhow::anyhow!("parse suite: {error}"))?;
+    let report = run_suite(&suite);
+    println!(
+        "tools {} | cases {} | k {}",
+        report.tool_count, report.case_count, report.k
+    );
+    println!("accuracy@1 {:.1}%", report.accuracy_at_1);
+    println!("accuracy@k {:.1}%", report.accuracy_at_k);
+    println!(
+        "latency mean {:.3} ms | p95 {:.3} ms",
+        report.mean_ms, report.p95_ms
+    );
+    if !report.missing_expected.is_empty() {
+        println!(
+            "warning: expected tools missing from the suite: {}",
+            report.missing_expected.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// `nuomi plugin list` — scans the side-load directories (env / user config /
@@ -820,6 +863,18 @@ mod tests {
             String::from_utf8_lossy(&out2).contains("/resume <id>"),
             "{}",
             String::from_utf8_lossy(&out2)
+        );
+    }
+
+    #[test]
+    fn bench_tools_requires_a_suite_path() {
+        assert!(parse_args(&["bench".into(), "tools".into()]).is_err());
+        let cmd = parse_args(&["bench".into(), "tools".into(), "suite.json".into()]).unwrap();
+        assert_eq!(
+            cmd,
+            Command::BenchTools {
+                suite: PathBuf::from("suite.json")
+            }
         );
     }
 }
