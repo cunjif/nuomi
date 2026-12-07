@@ -294,6 +294,12 @@ pub trait Tool: Send + Sync {
     }
 }
 
+/// Model-facing text for a failed call. Both the legacy loop and the
+/// unified executor use this so a double-run diff is byte-identical.
+pub fn error_text(error: &ToolError) -> String {
+    format!("[tool error] {}", error.to_json())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

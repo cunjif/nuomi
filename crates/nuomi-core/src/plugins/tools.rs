@@ -10,7 +10,7 @@ use crate::exchange::{
 };
 use crate::providers::ToolDef;
 
-use super::super::harness::{Event, HarnessError};
+use super::super::harness::HarnessError;
 
 /// Default run id used by [`ToolRegistry::execute`] when the caller does not
 /// provide run context (exchange records remain grouped and readable).
@@ -283,14 +283,6 @@ impl ToolRegistry {
     /// tools (ADR-0030 agent task dispatch) on top of the shared set.
     pub async fn snapshot_tools(&self) -> Vec<Arc<dyn Tool>> {
         self.tools.read().await.values().cloned().collect()
-    }
-
-    /// Publishes a `tool.call` event for observability (bus is injected).
-    pub(crate) fn event(name: &str, args: &serde_json::Value) -> Event {
-        Event::new(
-            "tool.call",
-            serde_json::json!({ "tool": name, "arguments": args }),
-        )
     }
 }
 

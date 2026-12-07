@@ -96,10 +96,16 @@ describe("EvolutionSettingsPanel — four-dimension config", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
     await waitFor(() => expect(setSettings).toHaveBeenCalledTimes(1));
-    const saved = setSettings.mock.calls[0][0] as {
-      memoryPolicy: { embeddingProviderId: string | null; embeddingModel: string | null };
-    };
-    expect(saved.memoryPolicy.embeddingProviderId).toBe("local");
-    expect(saved.memoryPolicy.embeddingModel).toBe("fake-embed");
+    const saved = setSettings.mock.calls[0]?.[0] as
+      | {
+          memoryPolicy: {
+            embeddingProviderId: string | null;
+            embeddingModel: string | null;
+          };
+        }
+      | undefined;
+    expect(saved).toBeDefined();
+    expect(saved?.memoryPolicy.embeddingProviderId).toBe("local");
+    expect(saved?.memoryPolicy.embeddingModel).toBe("fake-embed");
   });
 });

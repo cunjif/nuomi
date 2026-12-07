@@ -50,7 +50,8 @@ pub struct ExecutionPlan {
     /// Groups run in order; calls inside a group run concurrently.
     pub groups: Vec<Vec<ToolCall>>,
     /// Calls beyond `max_per_turn`, answered with a structured error.
-    pub rejected: Vec<(String, ToolError)>,
+    pub rejected: Vec<(String, String, ToolError)>,
+    // (tool_call_id, tool name, error)
     /// Per-call annotations resolved at planning time.
     pub annotations: HashMap<String, ToolAnnotations>,
 }
@@ -97,6 +98,7 @@ impl Executor {
             if accepted >= self.config.max_per_turn {
                 rejected.push((
                     call.id,
+                    call.name,
                     ToolError::new(
                         ToolErrorCode::Unavailable,
                         format!(
@@ -147,8 +149,8 @@ impl Executor {
         hooks: Option<&HookRegistry>,
     ) -> Vec<(String, ToolResult)> {
         let mut results: Vec<(String, ToolResult)> = Vec::new();
-        for (call_id, error) in &plan.rejected {
-            sink.result("", call_id, false, Some(error.code), 0, 0, false, &[]);
+        for (call_id, tool, error) in &plan.rejected {
+            sink.result(tool, call_id, false, Some(error.code), 0, 0, false, &[]);
             results.push((call_id.clone(), ToolResult::Err(error.clone())));
         }
         for group in plan.groups {
@@ -214,8 +216,7 @@ impl Executor {
             ));
             if let HookDecision::Deny(reason) = decision {
                 sink.denied(&call.name, &call.id, &reason, DenySource::Hook);
-                let error = ToolError::permission_denied(reason)
-                    .with_hint("the PreToolCall hook blocked this call");
+                let error = crate::tools::policy::denial_error(&reason, DenySource::Hook);
                 sink.result(
                     &call.name,
                     &call.id,
@@ -252,12 +253,7 @@ impl Executor {
             }
             PolicyDecision::Deny { reason, source } => {
                 sink.denied(&call.name, &call.id, &reason, source);
-                let error = ToolError::permission_denied(reason.clone()).with_hint(match source {
-                    DenySource::Hook => "the hook policy blocked this call",
-                    DenySource::Authorization => "ask the user for access to this path first",
-                    DenySource::User => "the user declined this action",
-                    DenySource::Policy => "the policy engine refused the call",
-                });
+                let error = crate::tools::policy::denial_error(&reason, source);
                 sink.result(
                     &call.name,
                     &call.id,

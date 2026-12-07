@@ -8,10 +8,20 @@
 use std::sync::Arc;
 
 use crate::services::authorization::{AuthorizationGate, GateOutcome};
-use crate::tools::ToolAnnotations;
+use crate::tools::{ToolAnnotations, ToolError};
 
 /// Why a call was refused (single definition shared with the event sink).
 pub use crate::tools::events::DenySource;
+
+/// Shared denial → error mapping (hints are part of the contract).
+pub fn denial_error(reason: &str, source: DenySource) -> ToolError {
+    ToolError::permission_denied(reason.to_string()).with_hint(match source {
+        DenySource::Hook => "the PreToolCall hook blocked this call",
+        DenySource::Authorization => "ask the user for access to this path first",
+        DenySource::User => "the user declined this action",
+        DenySource::Policy => "the policy engine refused the call",
+    })
+}
 
 /// What the executor should do with one call.
 #[derive(Debug, Clone, PartialEq)]

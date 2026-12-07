@@ -28,7 +28,7 @@ use crate::tools::budget::ResultBudget;
 use crate::tools::events::ToolEventSink;
 use crate::tools::executor::Executor;
 use crate::tools::policy::PolicyEngine;
-use crate::tools::{SuspendRequest, ToolContext, ToolResult};
+use crate::tools::{SuspendRequest, ToolContext, ToolErrorCode, ToolResult};
 use async_trait::async_trait;
 
 use super::hooks::{HookDecision, HookPoint, HookRegistry};
@@ -384,7 +384,7 @@ impl LoopEngine {
                 ToolResult::Err(error) => {
                     transcript.push(ChatMessage::tool_result(
                         call_id,
-                        format!("[tool error] {}", error.to_json()),
+                        crate::tools::error_text(&error),
                     ));
                 }
                 ToolResult::Suspend(request) => {
@@ -553,6 +553,9 @@ impl LoopEngine {
             ..MeterConfig::default()
         });
         let mut previous_summary: Option<String> = None;
+        // Event sink for the legacy per-call path: it must publish the same
+        // `tool.*` schema the unified executor does (ADR-0045).
+        let sink = ToolEventSink::new(Some(ctx.bus()));
         while steps < self.config.max_steps {
             if self.cancelled() {
                 // Session-scoped payload: the shell bridge drops session
@@ -797,7 +800,7 @@ impl LoopEngine {
                     }
                     let payload =
                         serde_json::json!({ "tool": call.name, "arguments": call.arguments });
-                    let mut denied: Option<String> = None;
+                    let mut denied: Option<(String, crate::tools::events::DenySource)> = None;
                     if let Some(hook_reg) = hooks {
                         let decision = hook_reg.run(HookPoint::PreToolCall, &payload).await;
                         ctx.publish(HookRegistry::audit_event(
@@ -806,13 +809,14 @@ impl LoopEngine {
                             &decision,
                         ));
                         if let HookDecision::Deny(reason) = decision {
-                            denied = Some(reason);
+                            denied = Some((reason, crate::tools::events::DenySource::Hook));
                         }
                     }
-                    ctx.publish(super::tools::ToolRegistry::event(
-                        &call.name,
-                        &call.arguments,
-                    ));
+                    let annotations = tools
+                        .annotations_for(&call.name)
+                        .await
+                        .unwrap_or_else(crate::tools::ToolAnnotations::undeclared);
+                    sink.call(&call.name, &call.arguments, &annotations, false);
 
                     // Authorization gate (chat_rich_bind 5.4, D4): HOST write/
                     // delete tools (and out-of-bound reads, D7) pause on a
@@ -822,31 +826,67 @@ impl LoopEngine {
                             match gate.authorize(&call.name, &call.arguments).await {
                                 Ok(GateOutcome::Allow) | Ok(GateOutcome::Grant) => {}
                                 Ok(GateOutcome::Deny { reason }) => {
-                                    denied = Some(reason);
+                                    denied = Some((
+                                        reason,
+                                        crate::tools::events::DenySource::Authorization,
+                                    ));
                                 }
                                 Err(authz_error) => {
                                     // Authorization infrastructure failure: deny
                                     // closed (fail-safe — never execute ungated).
-                                    denied =
-                                        Some(format!("[authorization unavailable] {authz_error}"));
+                                    denied = Some((
+                                        format!("[authorization unavailable] {authz_error}"),
+                                        crate::tools::events::DenySource::Policy,
+                                    ));
                                 }
                             }
                         }
                     }
 
+                    let started = std::time::Instant::now();
+                    let mut error_code: Option<ToolErrorCode> = None;
                     let result = match denied {
-                        Some(ref reason) => format!("[denied by hook] {reason}"),
+                        Some((ref reason, source)) => {
+                            error_code = Some(ToolErrorCode::PermissionDenied);
+                            crate::tools::error_text(&crate::tools::policy::denial_error(
+                                reason, source,
+                            ))
+                        }
                         None => match tools.execute(&call.name, &call.arguments).await {
                             Ok(out) => out,
-                            Err(e) => format!("[tool error] {e}"),
+                            Err(e) => {
+                                error_code = Some(ToolErrorCode::Internal);
+                                crate::tools::error_text(&crate::tools::ToolError::internal(
+                                    e.to_string(),
+                                ))
+                            }
                         },
                     };
+                    let suspend_tool = tools.is_suspend_tool(&call.name).await;
+                    sink.result(
+                        &call.name,
+                        &call.id,
+                        error_code.is_none(),
+                        error_code,
+                        if error_code.is_some() {
+                            0
+                        } else {
+                            started.elapsed().as_millis() as u64
+                        },
+                        if suspend_tool || error_code.is_some() {
+                            0
+                        } else {
+                            result.chars().count()
+                        },
+                        false,
+                        &[],
+                    );
 
                     // ADR-0030: Suspend-type tools pause the loop after
                     // execution. The tool's execute() has already completed
                     // its side effects (e.g. writing a proposal); its return
                     // value is a JSON-serialized SuspendRequest.
-                    if denied.is_none() && tools.is_suspend_tool(&call.name).await {
+                    if denied.is_none() && suspend_tool {
                         if let Ok(suspend_req) =
                             serde_json::from_str::<super::tools::SuspendRequest>(&result)
                         {
@@ -1069,10 +1109,9 @@ mod tests {
             .run(&ctx, &tools, Some(&hooks), None, "compute")
             .await
             .unwrap();
-        assert!(result
-            .transcript
-            .iter()
-            .any(|m| m.role == MessageRole::Tool && m.content.contains("denied by hook")));
+        assert!(result.transcript.iter().any(|m| m.role == MessageRole::Tool
+            && m.content.contains("permission_denied")
+            && m.content.contains("hook")));
     }
 
     #[tokio::test]
@@ -1570,6 +1609,166 @@ mod tests {
         .await
         .unwrap();
         (legacy, unified)
+    }
+
+    struct BoomTool;
+
+    #[async_trait]
+    impl crate::plugins::tools::Tool for BoomTool {
+        fn def(&self) -> ToolDef {
+            ToolDef {
+                name: "add".into(),
+                description: "fails".into(),
+                parameters: json!({}),
+                reproducible: false,
+            }
+        }
+        async fn execute(&self, _args: &serde_json::Value) -> Result<String, HarnessError> {
+            Err(HarnessError::PluginFailed {
+                plugin: "test".into(),
+                phase: "call",
+                message: "boom".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn double_run_tool_error_matches() {
+        let (legacy, unified) = run_two(
+            || vec![tool_call_response()],
+            || vec![Arc::new(BoomTool) as Arc<dyn crate::plugins::tools::Tool>],
+        )
+        .await;
+        assert_same_run(&legacy, &unified, "tool error");
+        let text = legacy
+            .transcript
+            .iter()
+            .find(|message| message.role == MessageRole::Tool)
+            .expect("tool message")
+            .content
+            .clone();
+        assert!(text.contains("\"code\":\"internal\""));
+    }
+
+    async fn install_deny_hook(hooks: &HookRegistry) {
+        hooks
+            .add(HookPoint::PreToolCall, 0, |payload| {
+                Box::pin(async move {
+                    if payload["tool"] == "add" {
+                        HookDecision::Deny("not allowed in test".into())
+                    } else {
+                        HookDecision::Allow
+                    }
+                })
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn double_run_denial_matches() {
+        let ctx = Context::default();
+        let legacy_hooks = HookRegistry::new();
+        install_deny_hook(&legacy_hooks).await;
+        let legacy_tools = ToolRegistry::new();
+        legacy_tools.register(Arc::new(AddTool)).await.unwrap();
+        let legacy = LoopEngine::new(
+            Arc::new(FakeLlm::new(
+                "fake",
+                vec![tool_call_response(), FakeLlm::response("denied")],
+            )),
+            LoopConfig::default(),
+        )
+        .run(&ctx, &legacy_tools, Some(&legacy_hooks), None, "task")
+        .await
+        .unwrap();
+
+        let unified_hooks = HookRegistry::new();
+        install_deny_hook(&unified_hooks).await;
+        let unified_tools = ToolRegistry::new();
+        unified_tools.register(Arc::new(AddTool)).await.unwrap();
+        let unified = LoopEngine::new(
+            Arc::new(FakeLlm::new(
+                "fake",
+                vec![tool_call_response(), FakeLlm::response("denied")],
+            )),
+            LoopConfig::default(),
+        )
+        .with_executor(true)
+        .with_cache_first(true)
+        .run(&ctx, &unified_tools, Some(&unified_hooks), None, "task")
+        .await
+        .unwrap();
+
+        assert_same_run(&legacy, &unified, "denial");
+        let text = legacy
+            .transcript
+            .iter()
+            .find(|message| message.role == MessageRole::Tool)
+            .expect("tool message")
+            .content
+            .clone();
+        assert!(text.contains("permission_denied"));
+    }
+
+    fn tool_events(
+        ctx: &Context,
+        mut rx: tokio::sync::broadcast::Receiver<Event>,
+    ) -> Vec<(String, bool, Option<String>)> {
+        let _ = ctx;
+        let mut collected = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if event.topic == "tool.result" {
+                collected.push((
+                    event.payload["tool"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    event.payload["ok"].as_bool().unwrap_or(false),
+                    event.payload["code"].as_str().map(str::to_string),
+                ));
+            }
+        }
+        collected
+    }
+
+    #[tokio::test]
+    async fn double_run_tool_events_match() {
+        let ctx = Context::default();
+        let legacy_rx = ctx.bus().subscribe();
+        let legacy_tools = ToolRegistry::new();
+        legacy_tools.register(Arc::new(AddTool)).await.unwrap();
+        LoopEngine::new(
+            Arc::new(FakeLlm::new(
+                "fake",
+                vec![tool_call_response(), FakeLlm::response("done")],
+            )),
+            LoopConfig::default(),
+        )
+        .run(&ctx, &legacy_tools, None, None, "task")
+        .await
+        .unwrap();
+        let legacy_events = tool_events(&ctx, legacy_rx);
+
+        let unified_rx = ctx.bus().subscribe();
+        let unified_tools = ToolRegistry::new();
+        unified_tools.register(Arc::new(AddTool)).await.unwrap();
+        LoopEngine::new(
+            Arc::new(FakeLlm::new(
+                "fake",
+                vec![tool_call_response(), FakeLlm::response("done")],
+            )),
+            LoopConfig::default(),
+        )
+        .with_executor(true)
+        .with_cache_first(true)
+        .run(&ctx, &unified_tools, None, None, "task")
+        .await
+        .unwrap();
+        let unified_events = tool_events(&ctx, unified_rx);
+
+        assert_eq!(legacy_events, unified_events, "tool.result events differ");
+        assert_eq!(legacy_events.len(), 1);
+        assert!(legacy_events[0].1);
     }
 
     #[tokio::test]
