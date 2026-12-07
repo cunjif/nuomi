@@ -1511,6 +1511,144 @@ mod tests {
             .ends_with(":g1"));
     }
 
+    // --- ADR-0045 double-run comparison (T0.5) ----------------------------
+
+    fn assert_same_run(legacy: &LoopRunResult, unified: &LoopRunResult, label: &str) {
+        assert_eq!(legacy.final_text, unified.final_text, "{label}: final text");
+        assert_eq!(legacy.steps, unified.steps, "{label}: steps");
+        assert_eq!(legacy.truncated, unified.truncated, "{label}: truncated");
+        assert_eq!(legacy.suspended, unified.suspended, "{label}: suspended");
+        assert_eq!(
+            legacy.transcript.len(),
+            unified.transcript.len(),
+            "{label}: transcript length"
+        );
+        for (index, (old, new)) in legacy
+            .transcript
+            .iter()
+            .zip(unified.transcript.iter())
+            .enumerate()
+        {
+            assert_eq!(old.role, new.role, "{label}: role at {index}");
+            assert_eq!(old.content, new.content, "{label}: content at {index}");
+            assert_eq!(
+                old.tool_calls.len(),
+                new.tool_calls.len(),
+                "{label}: tool_calls at {index}"
+            );
+        }
+    }
+
+    async fn run_two(
+        script: impl Fn() -> Vec<crate::providers::ChatResponse> + Copy,
+        tools: impl Fn() -> Vec<Arc<dyn crate::plugins::tools::Tool>>,
+    ) -> (LoopRunResult, LoopRunResult) {
+        let ctx = Context::default();
+        let legacy_tools = ToolRegistry::new();
+        for tool in tools() {
+            legacy_tools.register(tool).await.unwrap();
+        }
+        let legacy = LoopEngine::new(
+            Arc::new(FakeLlm::new("fake", script())),
+            LoopConfig::default(),
+        )
+        .run(&ctx, &legacy_tools, None, None, "task")
+        .await
+        .unwrap();
+
+        let unified_tools = ToolRegistry::new();
+        for tool in tools() {
+            unified_tools.register(tool).await.unwrap();
+        }
+        let unified = LoopEngine::new(
+            Arc::new(FakeLlm::new("fake", script())),
+            LoopConfig::default(),
+        )
+        .with_executor(true)
+        .with_cache_first(true)
+        .run(&ctx, &unified_tools, None, None, "task")
+        .await
+        .unwrap();
+        (legacy, unified)
+    }
+
+    #[tokio::test]
+    async fn double_run_plain_answer_matches() {
+        let (legacy, unified) = run_two(
+            || vec![FakeLlm::response("hello")],
+            Vec::<Arc<dyn crate::plugins::tools::Tool>>::new,
+        )
+        .await;
+        assert_same_run(&legacy, &unified, "plain");
+    }
+
+    #[tokio::test]
+    async fn double_run_tool_success_matches() {
+        let (legacy, unified) = run_two(
+            || vec![tool_call_response(), FakeLlm::response("done")],
+            || vec![Arc::new(AddTool) as Arc<dyn crate::plugins::tools::Tool>],
+        )
+        .await;
+        assert_same_run(&legacy, &unified, "tool success");
+    }
+
+    struct SuspendTool;
+
+    #[async_trait]
+    impl crate::plugins::tools::Tool for SuspendTool {
+        fn def(&self) -> ToolDef {
+            ToolDef {
+                name: "propose".into(),
+                description: "propose".into(),
+                parameters: json!({}),
+                reproducible: false,
+            }
+        }
+        fn suspend_on_call(&self) -> bool {
+            true
+        }
+        async fn execute(&self, _args: &serde_json::Value) -> Result<String, HarnessError> {
+            Ok(serde_json::json!({
+                "confirm_handle": "resolve_proposal",
+                "summary": "pending",
+                "entity_id": "p1"
+            })
+            .to_string())
+        }
+        async fn call(
+            &self,
+            _ctx: &crate::tools::ToolContext,
+            _args: &serde_json::Value,
+        ) -> crate::tools::ToolResult {
+            crate::tools::ToolResult::Suspend(crate::tools::SuspendRequest::new(
+                "resolve_proposal",
+                "pending",
+                Some("p1".into()),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn double_run_suspend_matches() {
+        let suspend_script = || {
+            vec![crate::providers::ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "propose".into(),
+                    arguments: json!({}),
+                }],
+                ..Default::default()
+            }]
+        };
+        let (legacy, unified) = run_two(suspend_script, || {
+            vec![Arc::new(SuspendTool) as Arc<dyn crate::plugins::tools::Tool>]
+        })
+        .await;
+        assert_same_run(&legacy, &unified, "suspend");
+        assert_eq!(legacy.suspend_handle, unified.suspend_handle);
+    }
+
     #[tokio::test]
     async fn executor_path_executes_tool_then_answers() {
         let provider = Arc::new(FakeLlm::new(
