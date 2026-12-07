@@ -14,7 +14,12 @@ use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::harness::{Context, Event, HarnessError, Plugin};
+use crate::providers::compact::{
+    compact_surface, CompactTemplate, SurfaceCompactRequest, DEFAULT_PROTECT_HEAD,
+    DEFAULT_TAIL_RATIO,
+};
 use crate::providers::context::prune_view_frozen;
+use crate::providers::token_meter::{MeterConfig, QuerySource, TokenMeter};
 use crate::providers::{ChatMessage, ChatRequest, LlmProvider, SecretStore, StreamEvent, ToolCall};
 use crate::services::authorization::{AuthorizationGate, GateOutcome};
 use crate::services::source_collector::{self, SourceEntry};
@@ -146,6 +151,8 @@ pub struct LoopEngine {
     /// ADR-0043/0045: freeze the already-sent prefix and prune only the
     /// tail, so the provider's prompt cache keeps hitting.
     cache_first: bool,
+    /// Context budget used by pruning + compaction (tests lower it).
+    context_budget_tokens: usize,
 }
 
 /// Drains the collected source evidence (poison-tolerant, like drain_queue).
@@ -155,6 +162,15 @@ fn drain_sources(sources: &Mutex<Vec<SourceEntry>>) -> Vec<SourceEntry> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
     )
+}
+
+/// Extracts the generation counter from a lineage scope of the form
+/// `{session_id}:gN`; unset / legacy scopes start at generation 0.
+fn generation_of(scope: Option<&str>) -> u32 {
+    scope
+        .and_then(|scope| scope.rsplit_once(":g"))
+        .and_then(|(_, generation)| generation.parse().ok())
+        .unwrap_or(0)
 }
 
 /// Recovers the queue even if a panicking writer poisoned the mutex.
@@ -186,7 +202,14 @@ impl LoopEngine {
             use_executor: false,
             result_budget_chars: 0,
             cache_first: false,
+            context_budget_tokens: CONTEXT_BUDGET_TOKENS,
         }
+    }
+
+    /// Overrides the context budget (compaction/prune water marks).
+    pub fn with_context_budget(mut self, tokens: usize) -> Self {
+        self.context_budget_tokens = tokens;
+        self
     }
 
     /// Enables prefix freezing + tail-only pruning (ADR-0043 discipline).
@@ -246,6 +269,26 @@ impl LoopEngine {
             .as_ref()
             .map(|t| t.is_cancelled())
             .unwrap_or(false)
+    }
+
+    /// Persists the rotated lineage when a database is available, so the
+    /// next run starts on the new generation (ADR-0043).
+    async fn persist_cache_scope(&self, scope: &str) {
+        let Some((db_path, _)) = &self.tool_runtime else {
+            return;
+        };
+        let Some(session_id) = &self.config.session_id else {
+            return;
+        };
+        let path = db_path.clone();
+        let session_id = session_id.clone();
+        let scope = scope.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            let db = crate::store::Db::open(&path)?;
+            crate::store::repos::sessions::set_cache_scope(&db.0, &session_id, &scope)?;
+            Ok::<_, crate::store::StoreError>(())
+        })
+        .await;
     }
 
     /// ADR-0045 T0.10: one assistant turn's tool batch through the unified
@@ -503,6 +546,13 @@ impl LoopEngine {
         // ADR-0043/0045: messages sent so far stay byte-identical; only the
         // tail may be pruned. `sent_len` is a message count into `transcript`.
         let mut sent_len = transcript.len();
+        let mut cache_scope = self.config.cache_scope.clone();
+        let mut generation = generation_of(cache_scope.as_deref());
+        let mut meter = TokenMeter::new(MeterConfig {
+            window_tokens: self.context_budget_tokens,
+            ..MeterConfig::default()
+        });
+        let mut previous_summary: Option<String> = None;
         while steps < self.config.max_steps {
             if self.cancelled() {
                 // Session-scoped payload: the shell bridge drops session
@@ -532,7 +582,66 @@ impl LoopEngine {
                 .unwrap_or_default();
             let provider = turn_override.provider.as_ref().unwrap_or(&self.provider);
             let request_messages = if self.cache_first {
-                let pruned = prune_view_frozen(&transcript, sent_len, CONTEXT_BUDGET_TOKENS);
+                // Generational compaction: only at the BodyAfterPrefix water
+                // mark, and always followed by a lineage rotation so the cache
+                // rebuild is paid exactly once (ADR-0043).
+                if sent_len > 0 && meter.should_compact(&transcript, QuerySource::Normal) {
+                    let session = self
+                        .config
+                        .session_id
+                        .clone()
+                        .unwrap_or_else(|| "session".to_string());
+                    let request = SurfaceCompactRequest {
+                        surface: &transcript,
+                        budget_tokens: meter.effective_budget(),
+                        tool_defs: &defs,
+                        session_id: &session,
+                        generation,
+                        template: CompactTemplate::NineSection,
+                        previous_summary: previous_summary.as_deref(),
+                        protect_head: DEFAULT_PROTECT_HEAD,
+                        tail_ratio: DEFAULT_TAIL_RATIO,
+                    };
+                    match compact_surface(&request) {
+                        Ok(result) => {
+                            generation += 1;
+                            let new_scope = format!("{session}:g{generation}");
+                            cache_scope = Some(new_scope.clone());
+                            transcript = result.surface.clone();
+                            sent_len = transcript.len();
+                            if !result.summary.is_empty() {
+                                previous_summary = Some(result.summary.clone());
+                            }
+                            meter.record_success();
+                            meter.snip_freed = result.freed_tokens;
+                            ctx.publish(Event::new(
+                                "loop.compaction",
+                                serde_json::json!({
+                                    "phase": "committed",
+                                    "generation": generation,
+                                    "cache_scope": new_scope,
+                                    "shadowed_start": result.shadowed.0,
+                                    "shadowed_end": result.shadowed.1,
+                                    "freed_tokens": result.freed_tokens,
+                                    "summary_chars": result.summary.len(),
+                                }),
+                            ));
+                            self.persist_cache_scope(&new_scope).await;
+                        }
+                        Err(rejection) => {
+                            meter.record_failure();
+                            ctx.publish(Event::new(
+                                "loop.compaction",
+                                serde_json::json!({
+                                    "phase": "rejected",
+                                    "generation": generation,
+                                    "reason": rejection.to_string(),
+                                }),
+                            ));
+                        }
+                    }
+                }
+                let pruned = prune_view_frozen(&transcript, sent_len, self.context_budget_tokens);
                 transcript = pruned.messages.clone();
                 sent_len = pruned.messages.len();
                 pruned.messages
@@ -551,7 +660,7 @@ impl LoopEngine {
                 // ADR-0043: ask the effective endpoint (a turn hook may
                 // hot-swap it) instead of hardcoding None.
                 cache_retention: provider.cache_capability().retention(),
-                cache_scope: self.config.cache_scope.clone(),
+                cache_scope: cache_scope.clone(),
                 external_session_id: self.config.external_session_id.clone(),
             };
             // Mid-stream cancel: race the provider stream against the cancel
@@ -592,6 +701,14 @@ impl LoopEngine {
             // A length-capped response means emitted tool arguments were cut
             // mid-JSON; executing them would act on corrupt input.
             let output_truncated = response.finish_reason.as_deref() == Some("length");
+
+            // Real usage (when the provider reports it) drives the compaction
+            // water mark; CLI agents report nothing and fall back to chars/4.
+            if self.cache_first {
+                if let Some(usage) = response.usage.as_ref() {
+                    meter.observe(Some(usage));
+                }
+            }
 
             if response.tool_calls.is_empty() {
                 // Skip persisting an empty assistant message (e.g. model
@@ -1301,6 +1418,97 @@ mod tests {
 
     fn executor_engine(provider: Arc<FakeLlm>) -> crate::plugins::loop_engine::LoopEngine {
         LoopEngine::new(provider, LoopConfig::default()).with_executor(true)
+    }
+
+    struct BigTool;
+
+    #[async_trait]
+    impl crate::plugins::tools::Tool for BigTool {
+        fn def(&self) -> ToolDef {
+            ToolDef {
+                name: "big".into(),
+                description: "big".into(),
+                parameters: json!({}),
+                reproducible: true,
+            }
+        }
+        async fn execute(&self, _args: &serde_json::Value) -> Result<String, HarnessError> {
+            Ok("B".repeat(40_000))
+        }
+    }
+
+    fn big_tool_call_response() -> crate::providers::ChatResponse {
+        crate::providers::ChatResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "big".into(),
+                arguments: json!({}),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_first_compacts_and_rotates_the_generation() {
+        let provider = Arc::new(FakeLlm::new(
+            "fake",
+            vec![big_tool_call_response(), FakeLlm::response("done")],
+        ));
+        let ctx = Context::default();
+        let mut events = ctx.bus().subscribe();
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(BigTool)).await.unwrap();
+        let engine = LoopEngine::new(
+            provider.clone(),
+            LoopConfig {
+                session_id: Some("s1".into()),
+                ..LoopConfig::default()
+            },
+        )
+        .with_cache_first(true)
+        .with_context_budget(20_000);
+        let history: Vec<ChatMessage> = (0..60)
+            .map(|i| {
+                if i % 2 == 0 {
+                    ChatMessage::user("u".repeat(400))
+                } else {
+                    ChatMessage::assistant("a".repeat(400))
+                }
+            })
+            .collect();
+        engine
+            .run_with_history(&ctx, &tools, None, None, history, "big")
+            .await
+            .unwrap();
+
+        let mut committed = false;
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.topic == "loop.compaction" {
+                seen.push(event.payload.clone());
+                if event.payload["phase"] == "committed" {
+                    committed = true;
+                }
+            }
+        }
+        let reqs = provider.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "events: {seen:?}");
+        assert!(committed, "compaction commit event missing; saw {seen:?}");
+        assert_eq!(seen[0]["generation"], 1);
+        assert!(
+            reqs[1]
+                .messages
+                .iter()
+                .any(|message| message.content.contains("[Context compacted")),
+            "messages: {:?}",
+            reqs[1].messages
+        );
+        assert!(reqs[1]
+            .cache_scope
+            .as_deref()
+            .unwrap_or_default()
+            .ends_with(":g1"));
     }
 
     #[tokio::test]
