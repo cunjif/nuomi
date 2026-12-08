@@ -11,7 +11,7 @@
 |---|---|---|
 | T0.1 契约类型 | ✅ | `tools/{annotations,mod}.rs`，descriptor 与 wire def 双向兼容 |
 | T0.2 trait 迁移 + 注册校验 | ✅ | `Tool::call/annotations/descriptor` 默认实现；`ToolRegistry::set_annotations_strict` |
-| T0.3 注解清单 | ✅（NPP/MCP 待 P1） | steward 表 + agent_task 2 个 + manifest `ToolAnnotationsSpec` |
+| T0.3 注解清单 | ✅ | steward 表 + agent_task 2 个 + manifest `ToolAnnotationsSpec`；MCP hints 映射；NPP 缺失时返回可见的 `Undeclared` 保守默认 |
 | T0.4 StewardToolAdapter | ✅ | 9 工具适配、suspend 映射、错误分类 |
 | T0.6 Executor | ✅ | 分组/上限/超时/取消/幂等重试 |
 | T0.7 PolicyEngine | ✅ | 注解派生审批、敏感覆盖、授权门、fail-closed |
@@ -494,7 +494,7 @@ T0.12 ─▶ T1.2 ─┼─▶ T1.3 ─▶ T1.4 ─▶ T2.1 ─▶ T2.2 ─▶ T
 
 | 开关（`app_settings`） | 默认 | 作用 |
 |---|---|---|
-| `tools.annotations_strict` | false | 注解强制校验（第三方缺注解会被拒，默认留给部署决定） |
+| `tools.annotations_strict` | true | 注解强制校验；缺失即注册失败，第三方走可见的 `Undeclared` 保守默认 |
 | `tools.unified_executor` | true | 统一执行器切流（显式 0/false/off 回退） |
 | `tools.host_fs_enabled` | true | host 文件工具注册 |
 | `tools.tool_search_enabled` | false | 延迟加载 + tool_search |

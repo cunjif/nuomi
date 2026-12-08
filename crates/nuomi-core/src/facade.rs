@@ -206,7 +206,7 @@ impl Default for ToolSwitches {
             unified_executor: true,
             cache_first: true,
             host_fs: true,
-            annotations_strict: false,
+            annotations_strict: true,
             tool_search: false,
             codegen: false,
         }
@@ -255,7 +255,7 @@ async fn tool_switches(db_path: &Arc<str>) -> ToolSwitches {
             unified_executor: read("tools.unified_executor", true),
             cache_first: read("tools.cache_first", true),
             host_fs: read("tools.host_fs_enabled", true),
-            annotations_strict: read("tools.annotations_strict", false),
+            annotations_strict: read("tools.annotations_strict", true),
             tool_search: read("tools.tool_search_enabled", false),
             codegen: read("tools.codegen_enabled", false),
         }
@@ -485,7 +485,13 @@ impl NuomiKernel {
             Arc::new(crate::harness::ConfigBridgeRegistry::new()),
         )
         .await?;
-        kernel.register(Arc::new(ToolsPlugin::default()))?;
+        // ADR-0045 Q8: strict annotation enforcement is on by default. The
+        // registry is created here (not by the plugin) so third-party tools
+        // are validated during kernel.boot, not after it.
+        let tool_registry = Arc::new(ToolRegistry::new());
+        tool_registry
+            .set_annotations_strict(tool_flag(&db_path, "tools.annotations_strict", true).await);
+        kernel.register(Arc::new(ToolsPlugin::new(tool_registry)))?;
         kernel.register(Arc::new(HooksPlugin::new(Arc::new(HookRegistry::new()))))?;
         kernel.register(Arc::new(SystemPromptPlugin::new(
             SystemPromptService::with_store(db_path.clone(), DEFAULT_SYSTEM_PROMPT),

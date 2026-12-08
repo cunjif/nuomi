@@ -231,4 +231,49 @@ mod tests {
         assert_eq!(reg.defs_for(&["other".to_string()]).await.len(), 0);
         assert_eq!(reg.defs_for(&["echo".to_string()]).await.len(), 1);
     }
+
+    struct Bare;
+
+    #[async_trait]
+    impl Tool for Bare {
+        fn def(&self) -> ToolDef {
+            ToolDef {
+                name: "bare".into(),
+                description: "no annotations".into(),
+                parameters: json!({}),
+                reproducible: false,
+            }
+        }
+        async fn execute(&self, _args: &serde_json::Value) -> Result<String, HarnessError> {
+            Ok(String::new())
+        }
+    }
+
+    struct Conservative;
+
+    #[async_trait]
+    impl Tool for Conservative {
+        fn def(&self) -> ToolDef {
+            ToolDef {
+                name: "conservative".into(),
+                description: "visible default".into(),
+                parameters: json!({}),
+                reproducible: false,
+            }
+        }
+        fn annotations(&self) -> Option<ToolAnnotations> {
+            Some(ToolAnnotations::undeclared())
+        }
+        async fn execute(&self, _args: &serde_json::Value) -> Result<String, HarnessError> {
+            Ok(String::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_annotations_reject_undeclared_and_accept_the_visible_default() {
+        let reg = ToolRegistry::new();
+        reg.set_annotations_strict(true);
+        assert!(reg.register(Arc::new(Bare)).await.is_err());
+        assert!(reg.register(Arc::new(Conservative)).await.is_ok());
+    }
 }

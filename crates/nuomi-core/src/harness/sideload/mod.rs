@@ -283,7 +283,14 @@ struct NppTool {
 #[async_trait]
 impl Tool for NppTool {
     fn annotations(&self) -> Option<crate::tools::ToolAnnotations> {
-        self.annotations.clone()
+        // ADR-0045 Q8: third-party tools without manifest annotations get the
+        // visible conservative default instead of being rejected by strict
+        // mode. `Undeclared` keeps the omission observable.
+        Some(
+            self.annotations
+                .clone()
+                .unwrap_or_else(crate::tools::ToolAnnotations::undeclared),
+        )
     }
 
     fn def(&self) -> ToolDef {
