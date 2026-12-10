@@ -264,6 +264,19 @@ export function Shell(): ReactNode {
     placeholderData: readCachedWorkspace() ?? undefined,
   });
 
+  // When the kernel-ready event was missed, the workspace query above is the
+  // fallback readiness signal. Mirror the backend's open workspace into the UI
+  // store on that path too — otherwise activeWorkspaceId stays null for the
+  // whole session and workspace-scoped views (chat tabs, workbench, area nav)
+  // have no workspace to render. Only fill an empty pointer so a user's later
+  // switch is never overwritten.
+  useEffect(() => {
+    if (!workspaceQuery.isSuccess) return;
+    if (useUiStore.getState().activeWorkspaceId === null) {
+      void useUiStore.getState().syncOpenWorkspace();
+    }
+  }, [workspaceQuery.isSuccess]);
+
   // ADR-0037 completion: the editor language / LSP set follows the SDK plugin
   // registry. `sdkListConfigs` is available once the kernel is ready; the
   // static fallback covers the first paint.

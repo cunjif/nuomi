@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Dialog } from "../../../components/ui/Dialog";
@@ -33,8 +33,10 @@ export function NewConversationDialog({ kind, onClose }: NewConversationDialogPr
   const [title, setTitle] = useState("");
   const [selectedRoleIds, setSelectedRoleIds] = useState<Set<string>>(new Set());
   const [creating, setCreating] = useState(false);
-  const activeWorkspaceId = useUiStore((s) => s.activeWorkspaceId);
-  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(activeWorkspaceId);
+  // No implicit default: with a single registered workspace, auto-select it
+  // (the unambiguous choice). With zero or several, the user must pick one —
+  // and the selector shows nothing checked until they do.
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   /** Optional work-directory binding (chat_rich_bind 6.2): null = unbound. */
   const [selectedDirectoryId, setSelectedDirectoryId] = useState<string | null>(null);
 
@@ -49,6 +51,20 @@ export function NewConversationDialog({ kind, onClose }: NewConversationDialogPr
     queryFn: () => ipc.listWorkspaces(),
     staleTime: 30_000,
   });
+
+  // Auto-select only when there is exactly one workspace — the only case
+  // where "no choice made" and "this choice" coincide. Never guess among
+  // several: a silent default can bind the conversation to the wrong
+  // workspace, and a visual-only fallback would make the directory list look
+  // broken instead of honestly showing that nothing is selected yet.
+  useEffect(() => {
+    if (selectedWorkspaceId !== null) return;
+    const workspaces = workspacesQuery.data ?? [];
+    if (workspaces.length === 1) {
+      setSelectedWorkspaceId(workspaces[0]!.id);
+    }
+  }, [selectedWorkspaceId, workspacesQuery.data]);
+
   /** Mounted directories of the selected workspace (binding candidates). */
   const mountedDirectories = (workspacesQuery.data ?? [])
     .find((ws) => ws.id === selectedWorkspaceId)
