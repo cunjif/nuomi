@@ -585,6 +585,9 @@ async fn cli_agent_profile_joins_pipeline_as_team_member() {
         updated_at: 1,
         model_id: None,
         resume_args: None,
+        resume_prefix_args: None,
+        btw_args: None,
+        btw_env: None,
     };
 
     {
@@ -858,6 +861,9 @@ async fn run_team_persists_cli_member_session_handle_and_replaces_stale_binding(
         updated_at: 1,
         model_id: None,
         resume_args: None,
+        resume_prefix_args: None,
+        btw_args: None,
+        btw_env: None,
     };
 
     {

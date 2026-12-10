@@ -38,6 +38,9 @@ fn cli_profile(flavor: CliFlavor, env: serde_json::Value) -> AgentProfile {
         updated_at: 0,
         model_id: None,
         resume_args: None,
+        resume_prefix_args: None,
+        btw_args: None,
+        btw_env: None,
     }
 }
 

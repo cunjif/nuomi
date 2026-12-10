@@ -600,6 +600,15 @@ describe("ChatView — WeChat-style bubble toolbar (气泡工具栏)", () => {
     await waitFor(() => expect(submitSpy).toHaveBeenCalledWith("bt3", "追问", 2));
   });
 
+  it("opens a BTW panel anchored at the clicked bubble", async () => {
+    await setupHistory("bt-btw");
+    fireEvent.click(bubbleOf(AI_TEXT));
+    fireEvent.click(
+      within(screen.getByTestId("bubble-toolbar")).getByRole("button", { name: "顺便问" }),
+    );
+    expect(await screen.findByText(/基于这条消息/)).toBeTruthy();
+  });
+
   it("offers 回退到此处 only on user bubbles and opens the confirm dialog", async () => {
     await setupHistory("bt4");
     fireEvent.click(bubbleOf(USER_TEXT));
@@ -618,6 +627,31 @@ describe("ChatView — WeChat-style bubble toolbar (气泡工具栏)", () => {
 
     fireEvent.mouseDown(document.body);
     expect(screen.queryByTestId("bubble-toolbar")).toBeNull();
+  });
+
+  it("steers a running turn on Ctrl+Enter and reports a degraded queue", async () => {
+    // A non-empty queue means the agent is busy (ADR 0015) — mock before
+    // the first fetch so the query never resolves empty.
+    vi.spyOn(ipc, "listMessageQueue").mockResolvedValue([
+      { id: "q1", text: "queued", seq: 1, createdAt: 1 },
+    ]);
+    await setupHistory("bt-steer");
+    const steerSpy = vi.spyOn(ipc, "steerSession").mockResolvedValue({
+      disposition: "queued",
+      reason: "no_active_turn",
+      turnId: null,
+    });
+
+    const input = screen.getByPlaceholderText("输入消息，Enter 发送（Shift+Enter 换行）");
+    fireEvent.change(input, { target: { value: "换个方向" } });
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+
+    await waitFor(() => expect(steerSpy).toHaveBeenCalledWith("bt-steer", "换个方向", null));
+    await waitFor(() =>
+      expect(
+        useToastStore.getState().toasts.some((t) => t.message.includes("已改为排队")),
+      ).toBe(true),
+    );
   });
 
   it("copies the message text via the clipboard API", async () => {

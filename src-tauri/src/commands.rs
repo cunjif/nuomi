@@ -322,7 +322,21 @@ pub async fn run_conversation_turn(
             // (append-only), no further rounds run. A finished executor
             // still wins over a simultaneous cancellation (same rule as
             // spawn_team_run).
-            let outcome = tokio::select! {
+            // ADR-0047 P2: only the group-chat executor has a round boundary
+            // to drain steering into. Pipeline/router teams would accept the
+            // text and never read it, so their steer falls back to the
+            // message queue (push returns false when nothing is registered).
+            let drains_steering = matches!(
+                team_topology(state, team_id).await,
+                Some(nuomi_core::domain::TeamTopology::GroupChat)
+            );
+            if drains_steering {
+                nuomi_core::services::group_steering::register(session_id);
+            }
+            let outcome: Result<
+                nuomi_core::services::team_runner::TeamRunOutcome,
+                nuomi_core::orchestrator::OrchestratorError,
+            > = tokio::select! {
                 biased;
                 r = core_run_team(
                     db_path,
@@ -333,19 +347,23 @@ pub async fn run_conversation_turn(
                     secrets,
                     cwd,
                     ws_id,
-                ) => {
-                    r.map_err(|e| IpcError::new("team.run_failed", e.to_string()))?
-                }
+                ) => r,
                 _ = token.cancelled() => {
                     tracing::info!(session_id, "team chat turn cancelled by user");
-                    nuomi_core::services::team_runner::TeamRunOutcome {
+                    Ok(nuomi_core::services::team_runner::TeamRunOutcome {
                         final_output: String::new(),
                         converged: false,
                         rounds: 0,
                         cli_handles: Vec::new(),
-                    }
+                    })
                 }
             };
+            // Deregister on every path (including a failed run): a leaked
+            // queue would swallow later steers that nobody drains.
+            if drains_steering {
+                nuomi_core::services::group_steering::deregister(session_id);
+            }
+            let outcome = outcome.map_err(|e| IpcError::new("team.run_failed", e.to_string()))?;
             LoopRunResult {
                 final_text: outcome.final_output,
                 steps: outcome.rounds,
@@ -967,6 +985,219 @@ async fn process_queue(app_handle: tauri::AppHandle, session_id: String) {
             }
         }
     }
+}
+
+// ------------------------------------------------- ADR-0047: BTW side question
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SideQuestionUsageDto {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SideQuestionDto {
+    pub id: String,
+    pub session_id: String,
+    pub answer: String,
+    pub steps: usize,
+    pub truncated: bool,
+    pub tool_calls: Vec<String>,
+    pub usage: Option<SideQuestionUsageDto>,
+    pub cli_session_id: Option<String>,
+}
+
+/// Answers a BTW side question (ADR-0047). Read-only, no history write, and
+/// never enqueued: the audit row is a `btw` / `steward.btw` event.
+pub async fn impl_ask_side_question(
+    state: &AppState,
+    session_id: String,
+    question: String,
+    member_role_id: Option<String>,
+    context_seq: Option<i64>,
+) -> Result<SideQuestionDto, IpcError> {
+    if question.trim().is_empty() {
+        return Err(IpcError::new("btw.empty_question", "旁问内容不能为空"));
+    }
+    let answer = state
+        .kernel
+        .ask_side_question(&session_id, &question, member_role_id, context_seq)
+        .await
+        .map_err(map_side_question_error)?;
+    Ok(SideQuestionDto {
+        id: answer.id,
+        session_id,
+        answer: answer.answer,
+        steps: answer.steps,
+        truncated: answer.truncated,
+        tool_calls: answer.tool_calls,
+        usage: answer.usage.map(|u| SideQuestionUsageDto {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            cache_read_tokens: u.cache_read_tokens,
+            cache_write_tokens: u.cache_write_tokens,
+        }),
+        cli_session_id: answer.cli_session_id,
+    })
+}
+
+/// Topology of a team, or None when it cannot be read (deleted team,
+/// unreachable db). Callers treat None as "no steering boundary".
+async fn team_topology(
+    state: &AppState,
+    team_id: &str,
+) -> Option<nuomi_core::domain::TeamTopology> {
+    let path = state.db_path.clone();
+    let tid = team_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        Db::open(&path)
+            .ok()
+            .and_then(|db| repos::teams::get(&db.0, &tid).ok())
+            .map(|team| team.topology)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Persists a group-chat interjection as a user message (ADR-0047 D10) so it
+/// enters the transcript with the same `source` badge as a single-turn steer.
+async fn persist_steer_message(state: &AppState, session_id: &str, text: &str) {
+    let path = state.db_path.clone();
+    let sid = session_id.to_string();
+    let text = text.to_string();
+    let _ = tokio::task::spawn_blocking(move || -> Result<(), IpcError> {
+        let db = Db::open(&path)?;
+        repos::events::append(
+            &db.0,
+            "session",
+            &sid,
+            "message",
+            &serde_json::json!({ "role": "user", "content": text, "source": "steer" }),
+            nuomi_core::domain::now_ms(),
+        )?;
+        Ok(())
+    })
+    .await;
+}
+
+fn map_side_question_error(
+    error: nuomi_core::services::side_question::SideQuestionError,
+) -> IpcError {
+    use nuomi_core::services::side_question::SideQuestionError as E;
+    match error {
+        E::Disabled => IpcError::new("btw.disabled", "BTW 旁问已在设置中关闭"),
+        E::Cancelled => IpcError::new("btw.cancelled", "旁问已取消"),
+        E::TimedOut => IpcError::new("btw.timeout", "旁问超时，请重试"),
+        E::StewardUnbound => IpcError::new("btw.steward_unbound", "管家尚未绑定模型"),
+        E::MemberRequired => IpcError::new("btw.member_required", "群聊旁问需要先选择回答成员"),
+        E::MemberNotFound(id) => IpcError::new("btw.member_not_found", format!("旁问成员不存在：{id}")),
+        E::ContextInvalid(seq) => IpcError::new(
+            "btw.context_invalid",
+            format!("旁问锚点消息不存在（seq={seq}），可能已被回退或删除"),
+        ),
+        E::Refused(reason) => IpcError::new("btw.refused", reason),
+        E::Store(message) => IpcError::new("btw.failed", message),
+        E::Provider(message) => IpcError::new("btw.provider_failed", message),
+    }
+}
+
+// ------------------------------------------------------ ADR-0047: steer
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerResultDto {
+    /// `steered` (injected into the running turn) or `queued` (degraded).
+    pub disposition: String,
+    /// Degrade reason: no_active_turn / turn_id_mismatch / cli_role / group_chat.
+    pub reason: Option<String>,
+    pub turn_id: Option<String>,
+}
+
+/// Mid-turn interjection (ADR-0047 D9).
+///
+/// Native single-role turns take the text on the loop's steering queue (it is
+/// drained after the current tool batch settles, never between
+/// `tool_use`/`tool_result`). Every unsupported surface — CLI-bound roles,
+/// group/team turns, no active turn, stale `expectedTurnId` — degrades to the
+/// message queue so nothing is lost.
+pub async fn impl_steer_session(
+    app_handle: tauri::AppHandle,
+    state: &AppState,
+    session_id: String,
+    text: String,
+    expected_turn_id: Option<String>,
+) -> Result<SteerResultDto, IpcError> {
+    if text.trim().is_empty() {
+        return Err(IpcError::new("steer.empty", "插话内容不能为空"));
+    }
+
+    let queued = |reason: &str| SteerResultDto {
+        disposition: "queued".to_string(),
+        reason: Some(reason.to_string()),
+        turn_id: None,
+    };
+
+    let path = state.db_path.clone();
+    let sid = session_id.clone();
+    let (is_team, is_group) = tokio::task::spawn_blocking(move || -> Result<(bool, bool), IpcError> {
+        let db = Db::open(&path)?;
+        let session = repos::sessions::get(&db.0, &sid)
+            .map_err(|_| IpcError::new("session.not_found", "session not found"))?;
+        let participants =
+            nuomi_core::services::resolve_participants(&db.0, &sid).unwrap_or_default();
+        Ok((session.team_id.is_some(), participants.len() > 1))
+    })
+    .await
+    .map_err(join_err)??;
+
+    if is_team || is_group {
+        // A running team turn registered a round-boundary queue: inject there
+        // and persist the text so the transcript shows what was said (and the
+        // UI can badge it as a steer). Otherwise fall back to the queue.
+        if nuomi_core::services::group_steering::push(&session_id, text.clone()) {
+            persist_steer_message(state, &session_id, &text).await;
+            return Ok(SteerResultDto {
+                disposition: "steered".to_string(),
+                reason: Some("group_chat".to_string()),
+                turn_id: None,
+            });
+        }
+        let _ = impl_enqueue_message(app_handle, state, session_id.clone(), text).await;
+        return Ok(queued("group_chat"));
+    }
+
+    let Some(handle) = state.kernel.turns().get(&session_id) else {
+        let _ = impl_enqueue_message(app_handle, state, session_id.clone(), text).await;
+        return Ok(queued("no_active_turn"));
+    };
+
+    if handle.cli_bound {
+        let _ = impl_enqueue_message(app_handle, state, session_id.clone(), text).await;
+        return Ok(queued("cli_role"));
+    }
+
+    if let Some(expected) = expected_turn_id.as_deref() {
+        if expected != handle.turn_id {
+            let _ = impl_enqueue_message(app_handle, state, session_id.clone(), text).await;
+            return Ok(queued("turn_id_mismatch"));
+        }
+    }
+
+    handle
+        .steering
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push_back(text);
+    Ok(SteerResultDto {
+        disposition: "steered".to_string(),
+        reason: None,
+        turn_id: Some(handle.turn_id),
+    })
 }
 
 pub async fn impl_list_message_queue(
@@ -3720,6 +3951,15 @@ pub struct AgentProfileDto {
     /// CLI 会话保持参数模板（ADR 0012 D6）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_args: Option<String>,
+    /// 续传前缀参数（ADR-0047 P2）：插在 `{prompt}` 之前的 token。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_prefix_args: Option<String>,
+    /// BTW 旁问只读 argv（ADR-0047 D8）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btw_args: Option<String>,
+    /// BTW 旁问环境变量（JSON object 文本，ADR-0047 D8）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btw_env: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -3740,6 +3980,9 @@ impl TryFrom<AgentProfile> for AgentProfileDto {
             enabled: p.enabled,
             model_id: p.model_id,
             resume_args: p.resume_args,
+            resume_prefix_args: p.resume_prefix_args,
+            btw_args: p.btw_args,
+            btw_env: p.btw_env,
             created_at: p.created_at,
             updated_at: p.updated_at,
         })
@@ -3779,6 +4022,15 @@ pub struct AgentProfileInput {
     /// CLI 会话保持参数模板（ADR 0012 D6）。如 `--resume {session_id}`。
     #[serde(default)]
     pub resume_args: Option<String>,
+    /// 续传前缀参数（ADR-0047 P2）：插在 `{prompt}` 之前（子命令之后）。
+    #[serde(default)]
+    pub resume_prefix_args: Option<String>,
+    /// BTW 旁问只读 argv（ADR-0047 D8）。
+    #[serde(default)]
+    pub btw_args: Option<String>,
+    /// BTW 旁问环境变量（JSON object 文本，ADR-0047 D8）。
+    #[serde(default)]
+    pub btw_env: Option<String>,
 }
 
 impl AgentProfileInput {
@@ -3811,6 +4063,9 @@ impl AgentProfileInput {
             enabled: self.enabled,
             model_id: self.model_id,
             resume_args: self.resume_args,
+            resume_prefix_args: self.resume_prefix_args,
+            btw_args: self.btw_args,
+            btw_env: self.btw_env,
             created_at,
             updated_at,
         }
@@ -3948,6 +4203,9 @@ pub async fn impl_upsert_agent_profile(
                 prev.enabled = profile.enabled;
                 prev.model_id = profile.model_id;
                 prev.resume_args = profile.resume_args;
+                prev.resume_prefix_args = profile.resume_prefix_args;
+                prev.btw_args = profile.btw_args;
+                prev.btw_env = profile.btw_env;
                 prev.updated_at = now;
                 repos::agent_profiles::update(&db.0, &prev)?;
                 Ok(prev)
@@ -9368,6 +9626,8 @@ pub enum StewardMessageRoleDto {
 #[serde(rename_all = "camelCase")]
 pub struct StewardMessageDto {
     pub id: String,
+    /// Event seq — the BTW anchor for this bubble.
+    pub seq: i64,
     pub role: StewardMessageRoleDto,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9380,6 +9640,7 @@ impl From<nuomi_core::steward::kernel::StewardMessage> for StewardMessageDto {
         use nuomi_core::steward::kernel::StewardMessageRole as R;
         Self {
             id: m.id,
+            seq: m.seq,
             role: match m.role {
                 R::User => StewardMessageRoleDto::User,
                 R::Steward => StewardMessageRoleDto::Steward,

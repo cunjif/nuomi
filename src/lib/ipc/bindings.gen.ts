@@ -62,6 +62,22 @@ async submitTask(sessionId: string, input: string, quotedEventSeq: number | null
     else return { status: "error", error: e  as any };
 }
 },
+async askSideQuestion(sessionId: string, question: string, memberRoleId: string | null, contextSeq: number | null) : Promise<Result<SideQuestionDto, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("ask_side_question", { sessionId, question, memberRoleId, contextSeq }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async steerSession(sessionId: string, text: string, expectedTurnId: string | null) : Promise<Result<SteerResultDto, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("steer_session", { sessionId, text, expectedTurnId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async enqueueMessage(sessionId: string, input: string) : Promise<Result<MessageQueueItemDto, IpcError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("enqueue_message", { sessionId, input }) };
@@ -2262,12 +2278,36 @@ export type AgentProfileDto = { id: string; name: string; adapter: string; flavo
 /**
  * CLI 会话保持参数模板（ADR 0012 D6）。
  */
-resumeArgs?: string | null; createdAt: number; updatedAt: number }
+resumeArgs?: string | null; 
+/**
+ * 续传前缀参数（ADR-0047 P2）：插在 `{prompt}` 之前的 token。
+ */
+resumePrefixArgs?: string | null; 
+/**
+ * BTW 旁问只读 argv（ADR-0047 D8）。
+ */
+btwArgs?: string | null; 
+/**
+ * BTW 旁问环境变量（JSON object 文本，ADR-0047 D8）。
+ */
+btwEnv?: string | null; createdAt: number; updatedAt: number }
 export type AgentProfileInput = { name: string; flavor: CliFlavorDto; command: string; args: string[]; env: Partial<{ [key in string]: string }>; workingDir: string | null; enabled: boolean; modelId?: string | null; 
 /**
  * CLI 会话保持参数模板（ADR 0012 D6）。如 `--resume {session_id}`。
  */
-resumeArgs?: string | null }
+resumeArgs?: string | null; 
+/**
+ * 续传前缀参数（ADR-0047 P2）：插在 `{prompt}` 之前（子命令之后）。
+ */
+resumePrefixArgs?: string | null; 
+/**
+ * BTW 旁问只读 argv（ADR-0047 D8）。
+ */
+btwArgs?: string | null; 
+/**
+ * BTW 旁问环境变量（JSON object 文本，ADR-0047 D8）。
+ */
+btwEnv?: string | null }
 export type AgentProfileSummaryDto = { id: string; name: string; kind: string }
 export type AgentRefDto = { kind: string; id: string; name: string }
 export type AgentRefInput = { kind: string; id: string }
@@ -2878,6 +2918,8 @@ export type SdkSourceDto = "builtin" | { sideloaded: string }
 export type SeedRolesDto = { inserted: number; updated: number; skipped: number }
 export type SessionDto = { id: string; title: string; createdAt: number; updatedAt: number }
 export type SessionSummaryDto = { id: string; title: string; kind: string }
+export type SideQuestionDto = { id: string; sessionId: string; answer: string; steps: number; truncated: boolean; toolCalls: string[]; usage: SideQuestionUsageDto | null; cliSessionId: string | null }
+export type SideQuestionUsageDto = { promptTokens: number; completionTokens: number; cacheReadTokens: number | null; cacheWriteTokens: number | null }
 export type SkillCreationConfigDto = { enabled: boolean; format: SkillFormatDto }
 export type SkillFormatDto = "skill_md"
 export type SoulConfigDto = { content: string | null; maxLength: number }
@@ -2886,6 +2928,15 @@ export type SourceProbeResultDto = {
  * `workspace_file` | `external_file` | `web_url` | `unavailable`.
  */
 kind: string; workspaceId: string | null; directoryId: string | null; relativePath: string | null; normalizedTarget: string | null; available: boolean }
+export type SteerResultDto = { 
+/**
+ * `steered` (injected into the running turn) or `queued` (degraded).
+ */
+disposition: string; 
+/**
+ * Degrade reason: no_active_turn / turn_id_mismatch / cli_role / group_chat.
+ */
+reason: string | null; turnId: string | null }
 export type StewardAttachmentDto = { id: string; sessionId: string; seq: number | null; kind: string; name: string; mime: string; relPath: string; sizeBytes: number; sha256: string; createdAt: number }
 export type StewardContextUsageDto = { sections: StewardContextUsageSectionDto[]; totalTokens: number; budgetTokens: number; pruneRecords: StewardPruneRecordDto[]; 
 /**
@@ -2903,7 +2954,11 @@ export type StewardIntentDto = { kind: "config_change"; target?: string | null; 
 /**
  * A persisted steward message for history recovery.
  */
-export type StewardMessageDto = { id: string; role: StewardMessageRoleDto; text: string; reply?: StewardReplyDto | null; createdAt: number }
+export type StewardMessageDto = { id: string; 
+/**
+ * Event seq — the BTW anchor for this bubble.
+ */
+seq: number; role: StewardMessageRoleDto; text: string; reply?: StewardReplyDto | null; createdAt: number }
 /**
  * Steward message role — "user" or "steward".
  */

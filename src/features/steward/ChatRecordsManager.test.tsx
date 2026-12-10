@@ -11,9 +11,9 @@ const emptyStats: MessageStatsDto = { total: 0, clearedAt: null };
 const statsWithMessages: MessageStatsDto = { total: 3, clearedAt: null };
 
 const sampleMessages: StewardMessageDto[] = [
-  { id: "evt-1", role: "user", text: "Hello", createdAt: 1000 },
-  { id: "evt-2", role: "steward", text: "Hi there", createdAt: 2000 },
-  { id: "evt-3", role: "user", text: "How are you?", createdAt: 3000 },
+  { id: "evt-1", seq: 1, role: "user", text: "Hello", createdAt: 1000 },
+  { id: "evt-2", seq: 2, role: "steward", text: "Hi there", createdAt: 2000 },
+  { id: "evt-3", seq: 3, role: "user", text: "How are you?", createdAt: 3000 },
 ];
 
 describe("ChatRecordsManager — chat records management", () => {

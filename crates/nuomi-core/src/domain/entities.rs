@@ -980,6 +980,18 @@ pub struct AgentProfile {
     /// 非空时覆盖方言默认；`{session_id}` 占位符运行时替换。
     #[serde(default)]
     pub resume_args: Option<String>,
+    /// 续传参数前缀模板（ADR-0047 P2）：token 插在 `{prompt}` 之前（子命令
+    /// 之后），供 Codex 这类 `exec resume <id>` 顺序敏感的 CLI 使用。
+    #[serde(default)]
+    pub resume_prefix_args: Option<String>,
+    /// BTW 旁问专用 argv 模板（ADR-0047 D8）：支持 `{session_id}` / `{prompt}`
+    /// 占位符；非空时覆盖方言默认（只读/禁写参数）。
+    #[serde(default)]
+    pub btw_args: Option<String>,
+    /// BTW 旁问专用环境变量（JSON object，值为字符串），例如 opencode 的
+    /// `OPENCODE_PERMISSION`。非空时与进程环境合并（profile 值优先）。
+    #[serde(default)]
+    pub btw_env: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -989,6 +1001,19 @@ pub struct AgentProfile {
 /// each hold an independent handle, even if bound to the same CLI Agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionCliHandle {
+    pub session_id: String,
+    pub role_agent_id: String,
+    pub agent_profile_id: String,
+    pub cli_session_id: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Per (session, role_agent) CLI session handle used by **BTW 旁问**
+/// (ADR-0047 D8). Deliberately a separate table from `session_cli_handles`:
+/// a side question may fork or create its own CLI session, and that id must
+/// never overwrite the main conversation's resume handle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionBtwCliHandle {
     pub session_id: String,
     pub role_agent_id: String,
     pub agent_profile_id: String,

@@ -52,6 +52,15 @@ export const QUOTE_ICON = (
   </svg>
 );
 
+/** BTW = a small speech bubble with a question mark (side question). */
+export const BTW_ICON = (
+  <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M3 2.5h10a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 13 10.5H7l-3 2.5v-2.5H3A1.5 1.5 0 0 1 1.5 9V4A1.5 1.5 0 0 1 3 2.5Z" />
+    <path d="M8 5v2.2" />
+    <path d="M8 9.1v.1" />
+  </svg>
+);
+
 export const ROLLBACK_ICON = (
   <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
     <path d="M3 3v3.5h3.5" />

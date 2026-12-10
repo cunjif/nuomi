@@ -58,6 +58,11 @@ pub struct ChatMessage {
     /// byte-identical with the pre-multimodal format.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_parts: Vec<ChatImagePart>,
+    /// Provenance of a user message (ADR-0047 D10): `Some("steer")` marks a
+    /// mid-turn interjection so the UI can badge it. Absent for everything
+    /// else, keeping existing payloads byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl ChatMessage {
@@ -70,6 +75,7 @@ impl ChatMessage {
             quoted_event_seq: None,
             quoted_excerpt: None,
             image_parts: Vec::new(),
+            source: None,
         }
     }
     pub fn user(content: impl Into<String>) -> Self {
@@ -81,6 +87,7 @@ impl ChatMessage {
             quoted_event_seq: None,
             quoted_excerpt: None,
             image_parts: Vec::new(),
+            source: None,
         }
     }
     /// User message with attached images (multimodal input, task 4.1).
@@ -93,6 +100,7 @@ impl ChatMessage {
             quoted_event_seq: None,
             quoted_excerpt: None,
             image_parts,
+            source: None,
         }
     }
     pub fn user_with_quote(
@@ -108,6 +116,7 @@ impl ChatMessage {
             quoted_event_seq: Some(quoted_event_seq),
             quoted_excerpt: Some(quoted_excerpt.into()),
             image_parts: Vec::new(),
+            source: None,
         }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
@@ -119,6 +128,7 @@ impl ChatMessage {
             quoted_event_seq: None,
             quoted_excerpt: None,
             image_parts: Vec::new(),
+            source: None,
         }
     }
     pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
@@ -130,6 +140,7 @@ impl ChatMessage {
             quoted_event_seq: None,
             quoted_excerpt: None,
             image_parts: Vec::new(),
+            source: None,
         }
     }
 }

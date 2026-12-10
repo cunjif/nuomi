@@ -14,12 +14,14 @@ import { sessionCommands } from "./sessionCommands";
 import { agentCommands } from "./agentCommands";
 import { contextCommands } from "./contextCommands";
 import { taskCommands } from "./taskCommands";
+import { btwCommands } from "./btwCommands";
 
 const BUILTIN_COMMANDS: SlashCommand[] = [
   ...sessionCommands,
   ...agentCommands,
   ...contextCommands,
   ...taskCommands,
+  ...btwCommands,
   {
     name: "help",
     category: "view",

@@ -199,6 +199,7 @@ mod tests {
                 quoted_event_seq: None,
                 quoted_excerpt: None,
                 image_parts: vec![],
+                source: None,
             }],
             tools: vec![],
             temperature: None,

@@ -187,6 +187,85 @@ struct SessionState {
 /// them into the transcript before the next loop iteration.
 pub type SessionInjectionQueue = Arc<StdMutex<HashMap<String, VecDeque<String>>>>;
 
+/// One running conversation turn, exposed to the shell (ADR-0047 D3/D9).
+///
+/// - `live_transcript` is mirrored by the loop at step boundaries, so a side
+///   question can see this turn's tool rounds before they are persisted.
+/// - `steering` / `follow_ups` are the loop's own queues: a `steerSession`
+///   call pushes into them and the loop drains them at its safe points.
+/// - the provider/model/prompt/cache fields let a side question reuse the
+///   exact request shape, which keeps the prompt-cache prefix warm.
+#[derive(Clone)]
+pub struct TurnHandle {
+    pub turn_id: String,
+    pub steering: Arc<StdMutex<VecDeque<String>>>,
+    pub follow_ups: Arc<StdMutex<VecDeque<String>>>,
+    pub live_transcript: Arc<StdMutex<Vec<ChatMessage>>>,
+    pub provider: Arc<dyn LlmProvider>,
+    pub model: String,
+    pub system_prompt: Option<String>,
+    pub temperature: Option<f64>,
+    pub cache_scope: Option<String>,
+    /// True when the turn runs on a CLI agent adapter (cannot be steered).
+    pub cli_bound: bool,
+    pub started_at: i64,
+}
+
+/// `session_id -> running turn` (ADR-0047). One turn per session: the shell
+/// already serialises turns through `sessions.agent_busy`.
+#[derive(Default, Clone)]
+pub struct SessionTurnRegistry {
+    inner: Arc<StdMutex<HashMap<String, TurnHandle>>>,
+}
+
+impl SessionTurnRegistry {
+    pub fn register(&self, session_id: &str, handle: TurnHandle) {
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(session_id.to_string(), handle);
+    }
+
+    /// Removes the entry only when it is still the turn that registered it
+    /// (a newer turn must never be evicted by a late cleaner).
+    pub fn deregister(&self, session_id: &str, turn_id: &str) {
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map
+            .get(session_id)
+            .is_some_and(|handle| handle.turn_id == turn_id)
+        {
+            map.remove(session_id);
+        }
+    }
+
+    pub fn get(&self, session_id: &str) -> Option<TurnHandle> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .cloned()
+    }
+
+    /// Snapshot of the in-flight transcript, when a turn is running.
+    pub fn live_transcript(&self, session_id: &str) -> Option<Vec<ChatMessage>> {
+        let map = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(session_id).map(|handle| {
+            handle
+                .live_transcript
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        })
+    }
+}
+
 /// ADR-0045 rollout switches read from `app_settings` once per run. The
 /// unified executor and cache-first paths default to **true** now that the
 /// double-run comparison passes; an explicit `0/false/off` row opts out.
@@ -395,6 +474,8 @@ pub struct NuomiKernel {
     /// SDK registry (ADR-0035): language runtime/build/LSP configs,
     /// contributed by BuiltinSdkPlugin + sideloaded plugins.
     sdk_registry: Arc<SdkRegistry>,
+    /// Running turns by session (ADR-0047 D3/D9).
+    turns: SessionTurnRegistry,
 }
 
 impl NuomiKernel {
@@ -673,6 +754,7 @@ impl NuomiKernel {
             secrets: Mutex::new(None),
             injections: Arc::new(StdMutex::new(HashMap::new())),
             sdk_registry,
+            turns: SessionTurnRegistry::default(),
         })
     }
 
@@ -707,6 +789,41 @@ impl NuomiKernel {
     /// language runtime/build/LSP entries and detection strategies.
     pub fn sdk_registry(&self) -> Arc<SdkRegistry> {
         Arc::clone(&self.sdk_registry)
+    }
+
+    /// Answers a BTW side question for any session surface (ADR-0047):
+    /// steward sessions delegate to the steward sidecar; ordinary sessions
+    /// materialize the answerer (or the explicitly picked group member).
+    pub async fn ask_side_question(
+        &self,
+        session_id: &str,
+        question: &str,
+        member_role_id: Option<String>,
+        context_seq: Option<i64>,
+    ) -> Result<
+        crate::services::side_question::SideAnswer,
+        crate::services::side_question::SideQuestionError,
+    > {
+        crate::services::side_question::ask_for_session(
+            &self.db_path,
+            self.secrets_or_default().await,
+            &self.tools,
+            &self.turns,
+            Some(self.ctx.bus()),
+            self.provider.clone(),
+            self.model.clone(),
+            session_id,
+            question,
+            member_role_id,
+            context_seq,
+        )
+        .await
+    }
+
+    /// Running-turn registry (ADR-0047): the shell uses it to answer side
+    /// questions from the in-flight transcript and to inject steering.
+    pub fn turns(&self) -> &SessionTurnRegistry {
+        &self.turns
     }
 
     /// Pushes a message into a session's pending injection queue (ADR-0030).
@@ -959,6 +1076,11 @@ impl NuomiKernel {
 
         let effective_provider = provider.unwrap_or_else(|| self.provider.clone());
         let effective_model = model.unwrap_or_else(|| self.model.clone());
+        // ADR-0047: keep a handle to this turn's provider + a live transcript
+        // mirror so side questions and steer can reach the running turn.
+        let provider_for_turn = Arc::clone(&effective_provider);
+        let cli_bound = provider_for_turn.is_cli_agent();
+        let live_transcript = Arc::new(StdMutex::new(Vec::<ChatMessage>::new()));
         let overlay_role_id = overlay.as_ref().and_then(|ov| ov.role_id.clone());
         let overlay_memory_config = overlay.as_ref().and_then(|ov| ov.memory_config.clone());
         // ADR-0043: scope the prompt cache to this session's lineage root
@@ -977,11 +1099,12 @@ impl NuomiKernel {
         let engine = LoopEngine::new(
             effective_provider,
             LoopConfig {
-                model: effective_model,
+                model: effective_model.clone(),
                 external_session_id: external_session_id.clone(),
                 role_id: overlay_role_id.clone(),
                 session_id: Some(session_id.to_string()),
-                cache_scope,
+                cache_scope: cache_scope.clone(),
+                live_transcript: Some(Arc::clone(&live_transcript)),
                 ..LoopConfig::default()
             },
         )
@@ -1098,7 +1221,25 @@ impl NuomiKernel {
             history.push(crate::providers::ChatMessage::user(msg));
         }
 
-        let result = engine
+        let turn_id = crate::domain::new_id();
+        self.turns.register(
+            session_id,
+            TurnHandle {
+                turn_id: turn_id.clone(),
+                steering: engine.steering_handle(),
+                follow_ups: engine.follow_up_handle(),
+                live_transcript: Arc::clone(&live_transcript),
+                provider: provider_for_turn,
+                model: effective_model.clone(),
+                system_prompt: overlay.as_ref().and_then(|ov| ov.system_prompt.clone()),
+                temperature: overlay.as_ref().and_then(|ov| ov.temperature),
+                cache_scope: cache_scope.clone(),
+                cli_bound,
+                started_at: crate::domain::now_ms(),
+            },
+        );
+
+        let run = engine
             .run_with_history(
                 &self.ctx,
                 &session_tools,
@@ -1107,7 +1248,9 @@ impl NuomiKernel {
                 history,
                 task,
             )
-            .await?;
+            .await;
+        self.turns.deregister(session_id, &turn_id);
+        let result = run?;
 
         // Persist only the new messages — replayed history is already in the
         // append-only log (and injected memory digests are prepended after
@@ -1389,6 +1532,11 @@ impl NuomiKernel {
                 match m.role {
                     MessageRole::User => {
                         let mut payload = json!({ "role": "user", "content": m.content });
+                        // ADR-0047 D10: a mid-turn interjection is still a
+                        // user message, but the UI badges it as a steer.
+                        if let Some(source) = m.source.as_deref() {
+                            payload["source"] = json!(source);
+                        }
                         if let Some(seq) = m.quoted_event_seq {
                             payload["quoted_event_seq"] = json!(seq);
                             if let Some(excerpt) = &m.quoted_excerpt {
@@ -1664,7 +1812,7 @@ fn is_stopword(word: &str) -> bool {
 /// Rebuilds a `ChatMessage` sequence from persisted session events
 /// (message/tool_result kinds; tool_call details are folded into the
 /// assistant message on the wire, so replay keeps ordering only).
-fn rebuild_history(events: &[EventRecord]) -> Vec<ChatMessage> {
+pub(crate) fn rebuild_history(events: &[EventRecord]) -> Vec<ChatMessage> {
     events
         .iter()
         .filter_map(|e| match e.kind.as_str() {

@@ -71,6 +71,8 @@ pub enum StewardMessageRole {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StewardMessage {
     pub id: String,
+    /// Per-aggregate event seq — the anchor a BTW side question quotes.
+    pub seq: i64,
     pub role: StewardMessageRole,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,7 +260,7 @@ async fn steward_history(
     // ADR-0043 P2: replay tool rounds too, so a new run sees the same prefix
     // the previous run actually sent (text-only history made the prefix fork
     // at the first tool call and killed the cache hit beyond it).
-    steward_timeline(db_path, session_id, HISTORY_LIMIT).await
+    steward_timeline(db_path, session_id, HISTORY_LIMIT, None).await
 }
 
 /// Model-facing timeline: text messages plus `tool_call`/`tool_result`
@@ -271,6 +273,7 @@ pub(crate) async fn steward_timeline(
     db_path: Arc<str>,
     session_id: &str,
     limit: u32,
+    until_seq: Option<i64>,
 ) -> Result<Vec<ChatMessage>, StewardError> {
     let session_id = session_id.to_string();
     spawn_blocking(move || {
@@ -300,10 +303,16 @@ pub(crate) async fn steward_timeline(
                               'steward.tool_call','steward.tool_result')
                AND e.created_at > ?2
                AND d.event_id IS NULL
+               AND e.seq <= ?4
              ORDER BY e.created_at ASC, e.id ASC LIMIT ?3",
         )?;
         let rows = stmt.query_map(
-            rusqlite::params![&session_id, cleared_filter, limit],
+            rusqlite::params![
+                &session_id,
+                cleared_filter,
+                limit,
+                until_seq.unwrap_or(i64::MAX)
+            ],
             |row| {
                 let kind: String = row.get(0)?;
                 let payload_str: String = row.get(1)?;
@@ -836,7 +845,7 @@ pub async fn list_session_messages(
         let cleared_filter = cleared_at.unwrap_or(i64::MIN);
 
         let mut stmt = conn.prepare(
-            "SELECT e.id, e.kind, e.payload, e.created_at FROM events e
+            "SELECT e.id, e.kind, e.payload, e.created_at, e.seq FROM events e
              LEFT JOIN steward_deleted_events d
                ON d.session_id = ?1 AND d.event_id = CAST(e.id AS TEXT)
              WHERE e.aggregate_type = 'steward' AND e.aggregate_id = ?1
@@ -852,13 +861,14 @@ pub async fn list_session_messages(
                 let kind: String = row.get(1)?;
                 let payload_str: String = row.get(2)?;
                 let created_at: i64 = row.get(3)?;
-                Ok((id, kind, payload_str, created_at))
+                let seq: i64 = row.get(4)?;
+                Ok((id, kind, payload_str, created_at, seq))
             },
         )?;
 
         let mut messages = Vec::new();
         for row in rows {
-            let (id, kind, payload_str, created_at) = row?;
+            let (id, kind, payload_str, created_at, seq) = row?;
             let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap_or_default();
 
             if kind == "steward.message_received" {
@@ -869,6 +879,7 @@ pub async fn list_session_messages(
                     .to_string();
                 messages.push(StewardMessage {
                     id: format!("evt-{id}"),
+                    seq,
                     role: StewardMessageRole::User,
                     text,
                     reply: None,
@@ -885,6 +896,7 @@ pub async fn list_session_messages(
                     .and_then(|v| serde_json::from_value(v.clone()).ok());
                 messages.push(StewardMessage {
                     id: format!("evt-{id}"),
+                    seq,
                     role: StewardMessageRole::Steward,
                     text,
                     reply,
@@ -1386,6 +1398,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn steward_timeline_stops_at_the_anchor_seq() {
+        let dbp = db_path().await;
+        let session = create_steward_session(dbp.clone(), "anchor", "ws1")
+            .await
+            .unwrap();
+        {
+            let db = Db::open(&dbp).unwrap();
+            for (seq, kind, text) in [
+                (1, "steward.message_received", "first"),
+                (2, "steward.message_sent", "answer"),
+                (3, "steward.message_received", "later"),
+            ] {
+                crate::store::repos::events::append(
+                    &db.0,
+                    "steward",
+                    &session.id,
+                    kind,
+                    &serde_json::json!({ "text": text }),
+                    seq,
+                )
+                .unwrap();
+            }
+        }
+
+        let full = steward_timeline(dbp.clone(), &session.id, 100, None)
+            .await
+            .unwrap();
+        assert_eq!(full.len(), 3);
+
+        let anchored = steward_timeline(dbp, &session.id, 100, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(anchored.len(), 2);
+        assert_eq!(anchored[1].content, "answer");
+    }
+
+    #[tokio::test]
     async fn list_session_messages_returns_history_ascending() {
         let dbp = db_path().await;
         let secrets: Arc<dyn SecretStore> =
@@ -1583,7 +1632,7 @@ mod tests {
             )
             .unwrap();
         }
-        let timeline = steward_timeline(dbp, &ss.id, 100).await.unwrap();
+        let timeline = steward_timeline(dbp, &ss.id, 100, None).await.unwrap();
         assert_eq!(timeline.len(), 4);
         assert_eq!(timeline[0].role, MessageRole::User);
         assert_eq!(timeline[1].role, MessageRole::Assistant);
@@ -1625,7 +1674,7 @@ mod tests {
                 );
             }
         }
-        let timeline = steward_timeline(dbp, &ss.id, 100).await.unwrap();
+        let timeline = steward_timeline(dbp, &ss.id, 100, None).await.unwrap();
         assert_eq!(timeline.len(), 3, "one assistant call batch + two results");
         assert_eq!(timeline[0].role, MessageRole::Assistant);
         assert_eq!(timeline[0].tool_calls.len(), 2);

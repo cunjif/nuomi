@@ -23,6 +23,9 @@ export interface ChatEntry {
   content?: string;
   quotedEventSeq?: number;
   quotedExcerpt?: string;
+  /** Provenance of a user message (ADR-0047): "steer" for a mid-turn
+   *  interjection. Absent on ordinary messages. */
+  source?: string;
   /** Source evidence riding the assistant message payload (spec 5.2). */
   sources?: SourceEntryDto[];
 }
@@ -66,6 +69,7 @@ export function toEntries(events: EventDto[]): ChatEntry[] {
         text: asString(p.content),
         quotedEventSeq,
         quotedExcerpt: quotedEventSeq !== undefined ? asString(p.quoted_excerpt) || undefined : undefined,
+        source: asString(p.source) || undefined,
         sources: asSources(p.sources),
       });
     } else if (e.kind === "tool_call") {

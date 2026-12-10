@@ -56,6 +56,10 @@ pub struct LoopConfig {
     /// so the shell bridge can route it onto `event://session/{id}`
     /// (ADR-0002 session topics require a `sessionId` in the payload).
     pub session_id: Option<String>,
+    /// Live transcript mirror (ADR-0047 D3). When set, the loop copies its
+    /// transcript into this slot at step boundaries, so a side question can
+    /// read this turn's tool rounds before they are persisted.
+    pub live_transcript: Option<Arc<Mutex<Vec<ChatMessage>>>>,
 }
 
 impl Default for LoopConfig {
@@ -68,6 +72,7 @@ impl Default for LoopConfig {
             cache_scope: None,
             external_session_id: None,
             session_id: None,
+            live_transcript: None,
         }
     }
 }
@@ -525,6 +530,25 @@ impl LoopEngine {
 
     /// Queues a follow-up; when the agent stops naturally and this queue
     /// is non-empty, the messages are sent and the run continues.
+    /// Shared steering queue (ADR-0047 D9). The shell registers this handle
+    /// while a turn runs so a `steerSession` call can reach the loop.
+    pub fn steering_handle(&self) -> Arc<Mutex<VecDeque<String>>> {
+        Arc::clone(&self.steering)
+    }
+
+    /// Shared follow-up queue handle (see `steering_handle`).
+    pub fn follow_up_handle(&self) -> Arc<Mutex<VecDeque<String>>> {
+        Arc::clone(&self.follow_ups)
+    }
+
+    /// Copies the in-flight transcript into the shared mirror (ADR-0047 D3).
+    fn mirror(&self, transcript: &[ChatMessage]) {
+        if let Some(sink) = &self.config.live_transcript {
+            let mut slot = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = transcript.to_vec();
+        }
+    }
+
     pub fn push_follow_up(&self, msg: impl Into<String>) {
         self.follow_ups
             .lock()
@@ -608,6 +632,7 @@ impl LoopEngine {
         let history_len = history.len();
         let mut transcript = history;
         transcript.push(ChatMessage::user(user_task.to_string()));
+        self.mirror(&transcript);
 
         // Memory injection: recall by tag / first words of the task.
         if let Some(mem) = memory {
@@ -835,7 +860,11 @@ impl LoopEngine {
                             "message.injected",
                             serde_json::json!({ "kind": kind, "content": msg }),
                         ));
-                        transcript.push(ChatMessage::user(msg));
+                        let mut injected_msg = ChatMessage::user(msg);
+                        if kind == "steering" {
+                            injected_msg.source = Some("steer".to_string());
+                        }
+                        transcript.push(injected_msg);
                         injected = true;
                     }
                 }
@@ -1080,6 +1109,9 @@ impl LoopEngine {
                     transcript.push(ChatMessage::tool_result(call.id, result));
                 }
             }
+            // Step boundary: the tool batch is settled, so a side question may
+            // read an internally consistent transcript (ADR-0047 D3).
+            self.mirror(&transcript);
 
             if self.cache_first {
                 // Everything produced this turn (assistant + tool results) is
@@ -1094,7 +1126,9 @@ impl LoopEngine {
                     "message.injected",
                     serde_json::json!({ "kind": "steering", "content": msg }),
                 ));
-                transcript.push(ChatMessage::user(msg));
+                let mut injected_msg = ChatMessage::user(msg);
+                injected_msg.source = Some("steer".to_string());
+                transcript.push(injected_msg);
             }
         }
 
@@ -1267,6 +1301,7 @@ mod tests {
                 cache_scope: None,
                 external_session_id: None,
                 session_id: None,
+                live_transcript: None,
             },
         );
         let result = engine
@@ -1407,6 +1442,63 @@ mod tests {
         let fresh = &result.transcript[2..];
         assert!(fresh.iter().any(|m| m.role == MessageRole::System));
         assert_eq!(fresh.last().unwrap().content, "ok");
+    }
+
+    #[tokio::test]
+    async fn steering_message_carries_the_steer_source() {
+        let provider = Arc::new(FakeLlm::new(
+            "fake",
+            vec![FakeLlm::response("first"), FakeLlm::response("second")],
+        ));
+        let engine = LoopEngine::new(provider, LoopConfig::default());
+        engine.push_steering("please adjust");
+        let ctx = Context::default();
+        let tools = ToolRegistry::new();
+
+        let result = engine.run(&ctx, &tools, None, None, "start").await.unwrap();
+        assert_eq!(result.final_text, "second");
+        let steered = result
+            .transcript
+            .iter()
+            .find(|m| m.content == "please adjust")
+            .expect("steering message entered the transcript");
+        assert_eq!(steered.source.as_deref(), Some("steer"));
+        // Ordinary user messages stay untagged.
+        assert!(result
+            .transcript
+            .iter()
+            .filter(|m| m.content != "please adjust")
+            .all(|m| m.source.is_none()));
+    }
+
+    #[tokio::test]
+    async fn live_transcript_mirror_tracks_step_boundaries() {
+        let provider = Arc::new(FakeLlm::new(
+            "fake",
+            vec![tool_call_response(), FakeLlm::response("answer")],
+        ));
+        let mirror = Arc::new(Mutex::new(Vec::new()));
+        let engine = LoopEngine::new(
+            provider,
+            LoopConfig {
+                live_transcript: Some(Arc::clone(&mirror)),
+                ..LoopConfig::default()
+            },
+        );
+        let ctx = Context::default();
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(AddTool)).await.unwrap();
+
+        let result = engine.run(&ctx, &tools, None, None, "compute 1+2").await.unwrap();
+        assert_eq!(result.final_text, "answer");
+
+        let mirrored = mirror
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(mirrored.len(), 3, "user + assistant(call) + tool result");
+        assert_eq!(mirrored[0].content, "compute 1+2");
+        assert!(mirrored[2].tool_call_id.is_some());
     }
 
     #[tokio::test]

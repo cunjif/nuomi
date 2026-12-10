@@ -241,7 +241,11 @@
       "voided": "Voided",
       "timeoutReminder": "Request timed out, still awaiting action…",
       "resolveFailed": "Failed to resolve, please retry"
-    }
+    },
+    "steerQueued": "This surface cannot be steered mid-turn — queued instead",
+    "steerBadge": "Steered",
+    "btw": "By the way",
+    "steerInjected": "Injected — takes effect from the next round"
   },
   "commands": {
     "panelLabel": "Command completions",
@@ -304,7 +308,10 @@
     "stopped": "Stopped",
     "backgroundRequired": "Please provide a task title",
     "backgroundCreated": "Background task created: {{title}}",
-    "noMatch": "No matching commands"
+    "noMatch": "No matching commands",
+    "btw": {
+      "description": "Ask a side question (read-only, does not touch the chat)"
+    }
   },
   "composer": {
     "mentionPanelLabel": "Mention completions",
@@ -703,7 +710,14 @@
       "deleted": "CLI agent deleted",
       "deleteFailed": "Failed to delete CLI agent",
       "empty": "No CLI agents yet — fill in the form above to add one.",
-      "envIgnoredWarning": "{{count}} environment line(s) missing '=' were ignored"
+      "envIgnoredWarning": "{{count}} environment line(s) missing '=' were ignored",
+      "resumePrefixArgs": "Resume prefix args (optional)",
+      "resumePrefixArgsPlaceholder": "resume {session_id}",
+      "btwArgs": "BTW args (optional)",
+      "btwArgsPlaceholder": "--agent plan",
+      "btwEnv": "BTW environment",
+      "btwEnvPlaceholder": "OPENCODE_PERMISSION=deny",
+      "btwHint": "Side questions are read-only: leave blank for the flavor default; disable write tools explicitly for custom CLIs."
     },
     "roles": {
       "heading": "Roles",
@@ -1158,12 +1172,15 @@
     "capImage": "Image",
     "capVoice": "Voice",
     "capVideo": "Video",
-    "deleteConfirm": "Delete this provider?",
+    "deleteConfirmTitle": "Delete provider",
+    "deleteConfirmBody": "Delete “{{name}}”? This cannot be undone.",
+    "deleteReferencedTitle": "Provider is still in use",
+    "deleteReferencedBody": "“{{name}}” is referenced by {{count}} Role(s). Deleting it leaves those Roles unbound and they will need a new provider.",
+    "deleteAndUnbind": "Delete and unbind",
     "deleted": "Provider deleted",
     "deleteFailed": "Failed to delete provider",
     "saved": "Provider saved",
     "saveFailed": "Failed to save provider",
-    "deleteConflict": "This provider is still referenced by a Role/Team — unbind it first",
     "fetchModels": "Fetch models",
     "fetchingModels": "Fetching…",
     "fetchModelsHint": "Empty key reuses the stored secret",
@@ -1581,5 +1598,26 @@
       "on": "Enabled",
       "off": "Disabled"
     }
+  },
+  "btw": {
+    "title": "By the way",
+    "readOnlyHint": "Read-only side question: never written to history, never changes state",
+    "close": "Close",
+    "placeholder": "What do you want to ask?",
+    "send": "Ask",
+    "thinking": "Thinking…",
+    "failed": "Side question failed",
+    "emptyQuestion": "(no question yet)",
+    "memberLabel": "Answered by",
+    "memberPlaceholder": "Pick a member",
+    "submitHint": "Ctrl+Enter to send",
+    "unavailable": "This surface does not support side questions",
+    "open": "By the way",
+    "contextHint": "The answer uses this message and the conversation before it (nothing after)",
+    "contextFrom": "Based on this message",
+    "promote": "Send as message",
+    "dispatchTask": "Create background task",
+    "promoted": "Sent as a real message",
+    "taskCreated": "Backlog task created"
   }
 }

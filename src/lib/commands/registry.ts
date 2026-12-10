@@ -27,6 +27,9 @@ export interface CommandContext {
   navigate: (view: View) => void;
   selectSession: (sessionId: string) => void;
   toggleTheme: () => void;
+  /** Opens the BTW side-question panel (ADR-0047). Absent on surfaces that
+   *  have no panel host, where `/btw` throws a localized error. */
+  openBtw?: (question: string) => void;
   toast: typeof toast;
   t: TFunction;
 }

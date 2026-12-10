@@ -19,7 +19,7 @@ pub use entities::{
     MemoryPolicy, MessageQueueEntry, ModelEntry, OnlineLearningConfig, PromptStatus, PromptVersion,
     Proposal, ProposalStatus, ProviderConfig, ProviderProtocol, QueueStatus, RefineConfig,
     RefineStrategy, RetrievalStrategy, Role, RoleMemoryConfig, RouteMode, Run, Schedule,
-    ScheduleSessionMode, ScheduleTargetKind, Session, SessionCliHandle, SkillCreationConfig,
+    ScheduleSessionMode, ScheduleTargetKind, Session, SessionBtwCliHandle, SessionCliHandle, SkillCreationConfig,
     SkillFormat, Task, TaskStatus, Team, TeamTopology, TodoItem, WhiteBoardNote,
     WhiteboardRouteMode,
 };

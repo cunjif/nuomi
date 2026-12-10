@@ -117,6 +117,14 @@ export const ipc = {
     unwrap(current.listRollbackPoints(sessionId)),
   submitTask: (sessionId: string, input: string, quotedEventSeq?: number | null) =>
     unwrap(current.submitTask(sessionId, input, quotedEventSeq ?? null)),
+  askSideQuestion: (
+    sessionId: string,
+    question: string,
+    memberRoleId?: string | null,
+    contextSeq?: number | null,
+  ) => unwrap(current.askSideQuestion(sessionId, question, memberRoleId ?? null, contextSeq ?? null)),
+  steerSession: (sessionId: string, text: string, expectedTurnId?: string | null) =>
+    unwrap(current.steerSession(sessionId, text, expectedTurnId ?? null)),
   enqueueMessage: (sessionId: string, input: string) =>
     unwrap(current.enqueueMessage(sessionId, input)),
   listMessageQueue: (sessionId: string) =>

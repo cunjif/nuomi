@@ -9,8 +9,8 @@ use crate::store::StoreError;
 pub fn insert(conn: &Connection, p: &AgentProfile) -> Result<(), StoreError> {
     conn.execute(
         "INSERT INTO agent_profiles
-         (id, name, adapter, flavor, command, args, env, working_dir, enabled, model_id, resume_args, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+         (id, name, adapter, flavor, command, args, env, working_dir, enabled, model_id, resume_args, resume_prefix_args, btw_args, btw_env, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             p.id,
             p.name,
@@ -23,6 +23,9 @@ pub fn insert(conn: &Connection, p: &AgentProfile) -> Result<(), StoreError> {
             p.enabled as i64,
             p.model_id,
             p.resume_args,
+            p.resume_prefix_args,
+            p.btw_args,
+            p.btw_env,
             p.created_at,
             p.updated_at
         ],
@@ -32,7 +35,7 @@ pub fn insert(conn: &Connection, p: &AgentProfile) -> Result<(), StoreError> {
 
 pub fn get(conn: &Connection, id: &str) -> Result<AgentProfile, StoreError> {
     conn.query_row(
-        "SELECT id, name, adapter, flavor, command, args, env, working_dir, enabled, model_id, resume_args, created_at, updated_at
+        "SELECT id, name, adapter, flavor, command, args, env, working_dir, enabled, model_id, resume_args, resume_prefix_args, btw_args, btw_env, created_at, updated_at
          FROM agent_profiles WHERE id = ?1",
         params![id],
         row_to_profile,
@@ -48,7 +51,8 @@ pub fn get(conn: &Connection, id: &str) -> Result<AgentProfile, StoreError> {
 pub fn update(conn: &Connection, p: &AgentProfile) -> Result<(), StoreError> {
     let n = conn.execute(
         "UPDATE agent_profiles SET name = ?2, adapter = ?3, flavor = ?4, command = ?5,
-         args = ?6, env = ?7, working_dir = ?8, enabled = ?9, model_id = ?10, resume_args = ?11, updated_at = ?12
+         args = ?6, env = ?7, working_dir = ?8, enabled = ?9, model_id = ?10, resume_args = ?11,
+         resume_prefix_args = ?12, btw_args = ?13, btw_env = ?14, updated_at = ?15
          WHERE id = ?1",
         params![
             p.id,
@@ -62,6 +66,9 @@ pub fn update(conn: &Connection, p: &AgentProfile) -> Result<(), StoreError> {
             p.enabled as i64,
             p.model_id,
             p.resume_args,
+            p.resume_prefix_args,
+            p.btw_args,
+            p.btw_env,
             p.updated_at
         ],
     )?;
@@ -76,7 +83,7 @@ pub fn update(conn: &Connection, p: &AgentProfile) -> Result<(), StoreError> {
 
 pub fn list(conn: &Connection) -> Result<Vec<AgentProfile>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, adapter, flavor, command, args, env, working_dir, enabled, model_id, resume_args, created_at, updated_at
+        "SELECT id, name, adapter, flavor, command, args, env, working_dir, enabled, model_id, resume_args, resume_prefix_args, btw_args, btw_env, created_at, updated_at
          FROM agent_profiles ORDER BY created_at ASC",
     )?;
     let rows = stmt.query_map([], row_to_profile)?;
@@ -121,8 +128,11 @@ fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentProfile> {
         enabled: row.get::<_, i64>(8)? != 0,
         model_id: row.get(9)?,
         resume_args: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        resume_prefix_args: row.get(11)?,
+        btw_args: row.get(12)?,
+        btw_env: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
     })
 }
 
@@ -153,6 +163,9 @@ mod tests {
             enabled: true,
             model_id: None,
             resume_args: None,
+            resume_prefix_args: None,
+            btw_args: None,
+            btw_env: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -170,6 +183,9 @@ mod tests {
         assert_eq!(a.enabled, b.enabled);
         assert_eq!(a.model_id, b.model_id);
         assert_eq!(a.resume_args, b.resume_args);
+        assert_eq!(a.resume_prefix_args, b.resume_prefix_args);
+        assert_eq!(a.btw_args, b.btw_args);
+        assert_eq!(a.btw_env, b.btw_env);
         assert_eq!(a.created_at, b.created_at);
         assert_eq!(a.updated_at, b.updated_at);
     }
@@ -277,5 +293,36 @@ mod tests {
                 [],
             )
             .is_err());
+    }
+
+    #[test]
+    fn resume_prefix_args_roundtrip() {
+        let (_dir, conn) = db();
+        let mut p = profile("a1", "codex");
+        p.flavor = CliFlavor::Codex;
+        p.resume_prefix_args = Some("resume {session_id}".into());
+        insert(&conn, &p).unwrap();
+        assert_eq!(
+            get(&conn, "a1").unwrap().resume_prefix_args.as_deref(),
+            Some("resume {session_id}")
+        );
+    }
+
+    #[test]
+    fn btw_columns_roundtrip() {
+        let (_dir, conn) = db();
+        let mut p = profile("a1", "claude");
+        p.btw_args = Some("--permission-mode plan --disallowedTools Bash,Write,Edit".into());
+        p.btw_env = Some("{\"OPENCODE_PERMISSION\":\"deny\"}".into());
+        insert(&conn, &p).unwrap();
+        let got = get(&conn, "a1").unwrap();
+        assert_eq!(
+            got.btw_args.as_deref(),
+            Some("--permission-mode plan --disallowedTools Bash,Write,Edit")
+        );
+        assert_eq!(
+            got.btw_env.as_deref(),
+            Some("{\"OPENCODE_PERMISSION\":\"deny\"}")
+        );
     }
 }

@@ -425,6 +425,22 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
             "/../../migrations/0053_mcp_servers.sql"
         )),
     ),
+    (
+        54,
+        "0054_btw_side_question",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../migrations/0054_btw_side_question.sql"
+        )),
+    ),
+    (
+        55,
+        "0055_agent_resume_prefix",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../migrations/0055_agent_resume_prefix.sql"
+        )),
+    ),
 ];
 
 /// Applies all pending migrations inside transactions, updating `user_version`.

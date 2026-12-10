@@ -252,6 +252,21 @@ export function testDoubleCommands(): CommandSet {
       tdState.events.set(sessionId, events);
       return ok({ finalText: "", steps: 0, truncated: false, sessionId, suspended: false, suspendHandle: null });
     },
+    async askSideQuestion(sessionId, question, _memberRoleId, _contextSeq) {
+      return ok({
+        id: nextId("btw"),
+        sessionId,
+        answer: `旁问：${question}`,
+        steps: 1,
+        truncated: false,
+        toolCalls: [],
+        usage: null,
+        cliSessionId: null,
+      });
+    },
+    async steerSession(_sessionId, _text, _expectedTurnId) {
+      return ok({ disposition: "queued", reason: "no_active_turn", turnId: null });
+    },
     async enqueueMessage(_sessionId, input) {
       return ok({ id: nextId("q"), text: input, seq: 1, createdAt: Date.now() });
     },

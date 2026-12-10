@@ -241,7 +241,11 @@
       "voided": "已作废",
       "timeoutReminder": "请求已超时，等待处理中…",
       "resolveFailed": "处理失败，请重试"
-    }
+    },
+    "steerQueued": "当前场景不支持中途转向，已改为排队",
+    "steerBadge": "插话",
+    "btw": "顺便问",
+    "steerInjected": "已插话，将在下一轮讨论中生效"
   },
   "commands": {
     "panelLabel": "命令补全",
@@ -304,7 +308,10 @@
     "stopped": "已停止",
     "backgroundRequired": "请提供任务标题",
     "backgroundCreated": "已创建后台任务：{{title}}",
-    "noMatch": "无匹配命令"
+    "noMatch": "无匹配命令",
+    "btw": {
+      "description": "顺便问一句（只读旁问，不改动对话）"
+    }
   },
   "composer": {
     "mentionPanelLabel": "提及补全",
@@ -703,7 +710,14 @@
       "deleted": "CLI Agent 已删除",
       "deleteFailed": "删除 CLI Agent 失败",
       "empty": "还没有 CLI Agent，填写上方表单添加一个。",
-      "envIgnoredWarning": "{{count}} 行环境变量缺少等号，已忽略"
+      "envIgnoredWarning": "{{count}} 行环境变量缺少等号，已忽略",
+      "resumePrefixArgs": "续传前缀参数（可选）",
+      "resumePrefixArgsPlaceholder": "resume {session_id}",
+      "btwArgs": "BTW 旁问参数（可选）",
+      "btwArgsPlaceholder": "--agent plan",
+      "btwEnv": "BTW 旁问环境变量",
+      "btwEnvPlaceholder": "OPENCODE_PERMISSION=deny",
+      "btwHint": "旁问只读：留空使用方言默认；自定义 CLI 请显式禁用写工具。"
     },
     "roles": {
       "heading": "Roles",
@@ -1158,12 +1172,15 @@
     "capImage": "图像",
     "capVoice": "语音",
     "capVideo": "视频",
-    "deleteConfirm": "确认删除该 Provider？",
+    "deleteConfirmTitle": "删除 Provider",
+    "deleteConfirmBody": "确定删除「{{name}}」？此操作不可撤销。",
+    "deleteReferencedTitle": "该 Provider 仍被角色使用",
+    "deleteReferencedBody": "「{{name}}」正被 {{count}} 个 Role 引用。删除后这些 Role 将变为未绑定状态，需要重新指定模型提供方。",
+    "deleteAndUnbind": "删除并解除绑定",
     "deleted": "Provider 已删除",
     "deleteFailed": "删除 Provider 失败",
     "saved": "Provider 已保存",
     "saveFailed": "保存 Provider 失败",
-    "deleteConflict": "该 Provider 仍被 Role/Team 引用，请先解除绑定",
     "fetchModels": "拉取模型列表",
     "fetchingModels": "拉取中…",
     "fetchModelsHint": "密钥留空时复用已保存的密钥",
@@ -1581,5 +1598,26 @@
       "on": "已启用",
       "off": "已关闭"
     }
+  },
+  "btw": {
+    "title": "顺便问",
+    "readOnlyHint": "只读旁问：不写入对话历史，也不修改任何状态",
+    "close": "关闭",
+    "placeholder": "想问什么？",
+    "send": "提问",
+    "thinking": "正在想…",
+    "failed": "旁问失败",
+    "emptyQuestion": "（尚未输入问题）",
+    "memberLabel": "由谁回答",
+    "memberPlaceholder": "选择成员",
+    "submitHint": "Ctrl+Enter 发送",
+    "unavailable": "当前界面不支持旁问",
+    "open": "顺便问",
+    "contextHint": "回答将基于该消息及其之前的对话（不包含之后的对话）",
+    "contextFrom": "基于这条消息",
+    "promote": "转为正式消息",
+    "dispatchTask": "派为后台任务",
+    "promoted": "已转为正式消息",
+    "taskCreated": "已创建后台任务（看板 backlog）"
   }
 }

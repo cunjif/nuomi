@@ -74,6 +74,9 @@ async fn seed_fixture_profile(state: &AppState, name: &str) -> commands::AgentPr
             enabled: true,
             model_id: None,
             resume_args: None,
+            resume_prefix_args: None,
+            btw_args: None,
+            btw_env: None,
         },
     )
     .await
@@ -351,6 +354,9 @@ async fn cancel_team_run_transitions_to_cancelled() {
             enabled: true,
             model_id: None,
             resume_args: None,
+            resume_prefix_args: None,
+            btw_args: None,
+            btw_env: None,
         },
     )
     .await

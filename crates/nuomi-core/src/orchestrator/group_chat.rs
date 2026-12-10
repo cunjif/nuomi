@@ -143,6 +143,13 @@ impl GroupChatExecutor {
         let mut cli_handles = Vec::new();
 
         while rounds < config.max_rounds {
+            // Round boundary (ADR-0047 P2): fold any user interjection into
+            // the discussion before the next speaker is picked, so a steer
+            // lands without splitting a turn.
+            for text in crate::services::group_steering::drain(&input.session_id) {
+                state.push_interjection(text);
+            }
+
             // ---- pick the next speaker ------------------------------------
             let speaker = match pending_handoff.take() {
                 Some(target) => target, // explicit handoff wins over the selector
@@ -363,6 +370,9 @@ impl GroupChatExecutor {
                 "- {}: {}\n",
                 state.members[turn.speaker].name, turn.text
             ));
+        }
+        for text in &state.interjections {
+            convo.push_str(&format!("- 用户(插话): {text}\n"));
         }
         if state.turns.is_empty() {
             convo.push_str("(you speak first)\n");

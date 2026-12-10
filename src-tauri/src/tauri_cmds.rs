@@ -140,6 +140,31 @@ pub async fn submit_task(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn steer_session(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    text: String,
+    expected_turn_id: Option<String>,
+) -> Result<commands::SteerResultDto, IpcError> {
+    commands::impl_steer_session(app_handle, &state, session_id, text, expected_turn_id).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn ask_side_question(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    question: String,
+    member_role_id: Option<String>,
+    context_seq: Option<i64>,
+) -> Result<commands::SideQuestionDto, IpcError> {
+    commands::impl_ask_side_question(&state, session_id, question, member_role_id, context_seq)
+        .await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn enqueue_message(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppState>,

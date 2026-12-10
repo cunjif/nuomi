@@ -116,6 +116,9 @@ fn cli_profile_fixture() -> AgentProfile {
         updated_at: 1,
         model_id: None,
         resume_args: None,
+        resume_prefix_args: None,
+        btw_args: None,
+        btw_env: None,
     }
 }
 

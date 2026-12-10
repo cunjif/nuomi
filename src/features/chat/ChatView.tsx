@@ -12,6 +12,7 @@ import { useUiStore } from "../../lib/store/uiStore";
 import { Composer } from "../conversation/composer/Composer";
 import { QuotePreviewBar } from "../conversation/composer/QuotePreviewBar";
 import { QueueList } from "../conversation/composer/QueueList";
+import { BtwPanel } from "../btw/BtwPanel";
 import { MessageList } from "./MessageList";
 import { SpeakerAside } from "./SpeakerAside";
 import { STREAM_ENTRY_ID, useSessionStream, type ChatEntry } from "./useSessionStream";
@@ -42,6 +43,13 @@ export function ChatView(): ReactNode {
   // 5.8.3-1/3): stopped / failed / interrupted.
   const [turnNotice, setTurnNotice] = useState<TurnNoticeState | null>(null);
   const [turnStopped, setTurnStopped] = useState(false);
+  // ADR-0047: BTW side question (panel state; never enters the transcript).
+  // `contextSeq` anchors the question at one bubble (history stops there).
+  const [btwRequest, setBtwRequest] = useState<{
+    question: string;
+    contextSeq?: number;
+    contextText?: string;
+  } | null>(null);
   const stoppedRef = useRef(false);
   const lastInputRef = useRef("");
 
@@ -57,12 +65,24 @@ export function ChatView(): ReactNode {
     setQuotedEventSeq(null);
     setQuotedExcerpt(null);
     setRollbackTargetSeq(null);
+    setBtwRequest(null);
     stoppedRef.current = false;
   }, [sessionId]);
 
   const activeWorkspaceId = useUiStore((s) => s.activeWorkspaceId);
   const commandContext = useMemo<CommandContext>(
-    () => ({ sessionId, activeWorkspaceId, ipc, queryClient: qc, navigate, selectSession, toggleTheme: cycleTheme, toast, t }),
+    () => ({
+      sessionId,
+      activeWorkspaceId,
+      ipc,
+      queryClient: qc,
+      navigate,
+      selectSession,
+      toggleTheme: cycleTheme,
+      toast,
+      t,
+      openBtw: (question: string) => setBtwRequest({ question }),
+    }),
     [sessionId, activeWorkspaceId, qc, navigate, selectSession, cycleTheme, t],
   );
 
@@ -286,6 +306,14 @@ export function ChatView(): ReactNode {
               el?.scrollIntoView({ behavior: "smooth", block: "center" });
             }}
             onRollback={(seq) => setRollbackTargetSeq(seq)}
+            onBtw={(seq) => {
+              const entry = entries.find((e) => e.id === `m${seq}`);
+              setBtwRequest({
+                question: "",
+                contextSeq: seq,
+                contextText: entry?.text,
+              });
+            }}
           />
         </AsyncBoundary>
       </div>
@@ -309,7 +337,26 @@ export function ChatView(): ReactNode {
             <QueueList sessionId={sessionId} />
           </>
         }
-        onSubmit={async (input) => {
+        onSubmit={async (input, options) => {
+          if (isAgentBusy && options?.steer === true) {
+            // ADR-0047 D9: Ctrl+Enter steers the running turn; surfaces
+            // without an injection point answer "queued" instead.
+            const result = await ipc.steerSession(sessionId, input, null);
+            if (result.disposition === "steered") {
+              if (result.reason === "group_chat") {
+                toast.success(t("chat.steerInjected"));
+                void qc.invalidateQueries({ queryKey: ["sessionEvents", sessionId] });
+              }
+              return;
+            }
+            if (result.disposition === "queued") {
+              toast.success(t("chat.steerQueued"));
+              if (sessionId !== null) {
+                void qc.invalidateQueries({ queryKey: ["messageQueue", sessionId] });
+              }
+            }
+            return;
+          }
           if (isAgentBusy) {
             await enqueueMut.mutateAsync(input);
           } else {
@@ -333,6 +380,33 @@ export function ChatView(): ReactNode {
           }
         }}
       />
+      {btwRequest !== null && (
+        <BtwPanel
+          sessionId={sessionId}
+          members={(convQuery.data?.participantAgents ?? []).map((a) => ({
+            id: a.id,
+            name: a.name || a.id,
+          }))}
+          initialQuestion={btwRequest.question}
+          contextSeq={btwRequest.contextSeq}
+          contextText={btwRequest.contextText}
+          onPromote={async ({ question }) => {
+            if (isAgentBusy) {
+              await ipc.enqueueMessage(sessionId, question);
+              void qc.invalidateQueries({ queryKey: ["messageQueue", sessionId] });
+            } else {
+              await submitMut.mutateAsync(question);
+              void qc.invalidateQueries({ queryKey: ["conversations"] });
+            }
+          }}
+          onDispatchTask={async ({ question, answer }) => {
+            const title = question.replace(/\s+/g, " ").trim().slice(0, 60) || "BTW";
+            await ipc.createTask(title, `${question}\n\n---\n${answer}`);
+            void qc.invalidateQueries({ queryKey: ["tasks"] });
+          }}
+          onClose={() => setBtwRequest(null)}
+        />
+      )}
       {rollbackTargetSeq !== null && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-surface-scrim p-4"

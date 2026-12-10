@@ -100,7 +100,7 @@ describe("CliAgentsSection (SPEC cli-agents-m1 C5)", () => {
     fireEvent.change(screen.getByLabelText(/arguments/i), {
       target: { value: "--full-auto\n\n--model o4" },
     });
-    fireEvent.change(screen.getByLabelText(/environment/i), {
+    fireEvent.change(screen.getByLabelText(/environment \(one KEY=VALUE per line\)/i), {
       target: { value: "API_KEY=x\nBROKEN\nOTHER=y=2" },
     });
     fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
@@ -116,6 +116,9 @@ describe("CliAgentsSection (SPEC cli-agents-m1 C5)", () => {
         enabled: true,
         modelId: null,
         resumeArgs: null,
+        resumePrefixArgs: null,
+        btwArgs: null,
+        btwEnv: null,
       })
     );
     // Invalidate triggers the second list fetch; the new profile shows up.

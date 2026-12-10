@@ -19,6 +19,13 @@ pub trait LlmProvider: Send + Sync {
         CacheCapability::None
     }
 
+    /// True for adapters that shell out to an external CLI agent (ADR-0047
+    /// D9): a running CLI turn cannot be steered mid-flight, so `steerSession`
+    /// degrades to the message queue for these providers.
+    fn is_cli_agent(&self) -> bool {
+        false
+    }
+
     /// One-shot completion.
     async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError>;
 

@@ -34,6 +34,8 @@ interface MessageListProps {
   onQuoteClick?: (seq: number) => void;
   /** Called when the user clicks "rollback to here" on a user message. */
   onRollback?: (seq: number) => void;
+  /** BTW side question anchored at a message (ADR-0047). */
+  onBtw?: (seq: number) => void;
   /** Authorization requests rendered in the flow after the messages
    * (chat_rich_bind 5.4.1-3a — in-bubble authorization). */
   authorizations?: AuthorizationRequest[];
@@ -61,7 +63,7 @@ function opensRoleGap(entries: ChatEntry[], index: number): boolean {
   return isUserSide(prev) !== isUserSide(entry);
 }
 
-export function MessageList({ entries, streamingId, footer, footerKey, agentName, agentSeed, onQuote, onQuoteClick, onRollback, authorizations, authorizationNow, onAuthorizationResolved }: MessageListProps): ReactNode {
+export function MessageList({ entries, streamingId, footer, footerKey, agentName, agentSeed, onQuote, onQuoteClick, onRollback, onBtw, authorizations, authorizationNow, onAuthorizationResolved }: MessageListProps): ReactNode {
   const virtualized = entries.length > VIRTUALIZE_THRESHOLD;
   const { scrollRef, scrollToBottomIfStuck } = useStickToBottom({ rebindKey: virtualized });
 
@@ -109,6 +111,7 @@ export function MessageList({ entries, streamingId, footer, footerKey, agentName
               onQuote={onQuote}
               onQuoteClick={onQuoteClick}
               onRollback={onRollback}
+              onBtw={onBtw}
               toolbarOpen={toolbarEntryId === entry.id}
               onToolbarToggle={() => setToolbarEntryId((prev) => (prev === entry.id ? null : entry.id))}
               onToolbarClose={() => setToolbarEntryId(null)}
@@ -151,6 +154,7 @@ export function MessageList({ entries, streamingId, footer, footerKey, agentName
               onQuote={onQuote}
               onQuoteClick={onQuoteClick}
               onRollback={onRollback}
+              onBtw={onBtw}
               toolbarOpen={entries[item.index] !== undefined && toolbarEntryId === entries[item.index]?.id}
               onToolbarToggle={() => {
                 const id = entries[item.index]?.id;

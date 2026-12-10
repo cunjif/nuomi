@@ -632,6 +632,7 @@ pub async fn run_with_config(
             quoted_event_seq: None,
             quoted_excerpt: None,
             image_parts: Vec::new(),
+            source: None,
         });
 
         for call in &response.tool_calls {

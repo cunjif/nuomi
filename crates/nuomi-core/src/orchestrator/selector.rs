@@ -34,6 +34,10 @@ pub struct GroupState {
     pub last_speaker: Option<usize>,
     /// How many times in a row `last_speaker` has spoken.
     pub consecutive_count: usize,
+    /// Mid-run interjections from the user (ADR-0047 P2), oldest first.
+    /// Rendered as "用户: …" lines in the discussion context; they never
+    /// count as a speaker turn.
+    pub interjections: Vec<String>,
 }
 
 impl GroupState {
@@ -44,16 +48,20 @@ impl GroupState {
             round: 0,
             last_speaker: None,
             consecutive_count: 0,
+            interjections: Vec::new(),
         }
     }
 
     /// The discussion topic so far (task + all utterances), for relevance scoring.
     pub fn topic_text(&self) -> String {
-        self.turns
-            .iter()
-            .map(|t| t.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut parts: Vec<&str> = self.turns.iter().map(|t| t.text.as_str()).collect();
+        parts.extend(self.interjections.iter().map(String::as_str));
+        parts.join("\n")
+    }
+
+    /// Records a user interjection (no speaker, no consecutive count).
+    pub fn push_interjection(&mut self, text: String) {
+        self.interjections.push(text);
     }
 
     pub fn push_turn(&mut self, speaker: usize, text: String) {

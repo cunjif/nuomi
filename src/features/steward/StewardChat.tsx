@@ -4,15 +4,19 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useStickToBottom } from "../../components/ui/useStickToBottom";
 import { ipc } from "../../lib/ipc/client";
 import { toast } from "../../lib/store/toastStore";
+import { useTranslation } from "react-i18next";
 import { Icon } from "../../components/ui/Icon/Icon";
 import type { StewardReplyDto } from "../../lib/ipc/bindings.gen";
 import { StewardSettingsPanel } from "./StewardSettingsPanel";
 import { StewardComposer } from "./StewardComposer";
+import { BtwPanel } from "../btw/BtwPanel";
 import { useStewardStream } from "./useStewardStream";
 import type { StewardLiveTurn } from "./useStewardStream";
 
 interface ChatMessage {
   role: "user" | "steward";
+  /** Persisted event seq (BTW anchor); absent on optimistic/live rows. */
+  seq?: number;
   text: string;
   reply?: StewardReplyDto;
   /** Degrade (steward.llm_failed) or IPC error — offers one-click resend. */
@@ -22,13 +26,30 @@ interface ChatMessage {
 }
 
 export function StewardChat(): ReactNode {
+  const { t } = useTranslation();
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [ensureError, setEnsureError] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
+  // ADR-0047: BTW side question panel (read-only, never persisted as a turn).
+  // An anchor pins the question to one bubble; empty object = global ask.
+  const [btw, setBtw] = useState<{ contextSeq?: number; contextText?: string } | null>(null);
   const qc = useQueryClient();
   const { live, beginTurn, endTurn } = useStewardStream(currentSessionId);
   const { scrollRef, scrollToBottomIfStuck } = useStickToBottom();
+
+  /** Reloads persisted messages (gives fresh turns their event seqs). */
+  const reloadMessages = useCallback(async (sessionId: string): Promise<void> => {
+    const rows = await ipc.stewardListSessionMessages(sessionId, 200);
+    setMessages(
+      rows.map((row) => ({
+        role: row.role,
+        seq: row.seq,
+        text: row.text,
+        reply: row.reply ?? undefined,
+      })),
+    );
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -43,6 +64,7 @@ export function StewardChat(): ReactNode {
         setMessages(
           history.map((msg) => ({
             role: msg.role,
+            seq: msg.seq,
             text: msg.text,
             reply: msg.reply ?? undefined,
           })),
@@ -90,6 +112,22 @@ export function StewardChat(): ReactNode {
             resendText: (turn?.failed ?? false) ? vars.text : undefined,
           },
         ]);
+        // Reload persisted messages so the fresh turn gets its event seqs —
+        // without them the new bubble has no BTW anchor until the next visit.
+        if (!(turn?.failed ?? false)) {
+          void ipc.stewardListSessionMessages(vars.sessionId, 200).then((rows) => {
+            if (rows.length > 0) {
+              setMessages(
+                rows.map((row) => ({
+                  role: row.role,
+                  seq: row.seq,
+                  text: row.text,
+                  reply: row.reply ?? undefined,
+                })),
+              );
+            }
+          });
+        }
         // Refresh the context usage indicator after the turn.
         void qc.invalidateQueries({ queryKey: ["contextUsage"] });
       });
@@ -192,6 +230,11 @@ export function StewardChat(): ReactNode {
                   sessionId={currentSessionId}
                   onResend={handleResend}
                   busy={sendMut.isPending}
+                  onBtw={
+                    msg.seq !== undefined
+                      ? () => setBtw({ contextSeq: msg.seq, contextText: msg.text })
+                      : undefined
+                  }
                 />
               ))}
               {live !== null && (
@@ -203,11 +246,37 @@ export function StewardChat(): ReactNode {
             </div>
           )}
         </div>
+        <div className="flex items-center justify-end px-3 pt-1">
+          <button
+            type="button"
+            onClick={() => setBtw({})}
+            className="rounded px-2 py-0.5 text-xs text-ink-muted hover:bg-surface-overlay"
+          >
+            {t("btw.open")}
+          </button>
+        </div>
         <StewardComposer
           sessionId={currentSessionId}
           disabled={sendMut.isPending}
           onSend={sendText}
         />
+        {btw !== null && currentSessionId !== null && (
+          <BtwPanel
+            sessionId={currentSessionId}
+            contextSeq={btw.contextSeq}
+            contextText={btw.contextText}
+            onPromote={async ({ question }) => {
+              await ipc.stewardSendMessage(currentSessionId, question);
+              await reloadMessages(currentSessionId);
+            }}
+            onDispatchTask={async ({ question, answer }) => {
+              const title = question.replace(/\s+/g, " ").trim().slice(0, 60) || "BTW";
+              await ipc.createTask(title, `${question}\n\n---\n${answer}`);
+              void qc.invalidateQueries({ queryKey: ["tasks"] });
+            }}
+            onClose={() => setBtw(null)}
+          />
+        )}
       </div>
       {currentSessionId && (
         <StewardSettingsPanel
@@ -244,17 +313,32 @@ function MessageBubble({
   sessionId,
   onResend,
   busy,
+  onBtw,
 }: {
   msg: ChatMessage;
   sessionId?: string;
   onResend?: (text: string) => void;
   busy?: boolean;
+  /** Opens the side-question panel anchored at this message (ADR-0047). */
+  onBtw?: () => void;
 }): ReactNode {
+  const { t } = useTranslation();
   if (msg.role === "user") {
     return (
       <div className="flex justify-end">
         <div className="max-w-[80%] rounded bg-surface-overlay px-3 py-2 text-sm text-ink">
           {msg.text}
+          {onBtw !== undefined && (
+            <div className="mt-1 text-right">
+              <button
+                type="button"
+                className="rounded px-1 py-0.5 text-[11px] text-ink-muted hover:bg-surface"
+                onClick={onBtw}
+              >
+                {t("chat.btw")}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -276,6 +360,17 @@ function MessageBubble({
         }`}
       >
         {msg.text}
+        {onBtw !== undefined && (
+          <div className="mt-1 text-right">
+            <button
+              type="button"
+              className="rounded px-1 py-0.5 text-[11px] text-ink-muted hover:bg-surface"
+              onClick={onBtw}
+            >
+              {t("chat.btw")}
+            </button>
+          </div>
+        )}
         {msg.failed === true && msg.resendText !== undefined && onResend !== undefined && (
           <div className="mt-2">
             <button

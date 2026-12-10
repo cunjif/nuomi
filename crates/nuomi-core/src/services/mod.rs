@@ -4,12 +4,14 @@
 
 pub mod ai_commit_service;
 pub mod authorization;
+pub mod btw_settings;
 pub mod capability_router;
 pub mod codebase_memory_migrator;
 pub mod conversation_service;
 pub mod cross_workspace;
 pub mod debug_event_publisher;
 pub mod git_service;
+pub mod group_steering;
 pub mod idle_proposal;
 pub mod nuomi_dir;
 pub mod presets;
@@ -19,6 +21,7 @@ pub mod role_director;
 pub mod scheduler_service;
 pub mod session_context;
 pub mod shadow_team;
+pub mod side_question;
 pub mod single_role_materializer;
 pub mod source_collector;
 pub mod source_probe;
@@ -42,6 +45,7 @@ pub use ai_commit_service::{
     set_default_agent as ai_commit_set_default_agent, AiCommitError, AiCommitResult,
     CommitAgentOption, AI_COMMIT_DEFAULT_AGENT_KEY, AI_COMMIT_DIFF_LIMIT, AI_COMMIT_TIMEOUT_MS,
 };
+pub use btw_settings::{BtwSettings, DEFAULT_MAX_SNAPSHOT_TOKENS, DEFAULT_MAX_STEPS, DEFAULT_TIMEOUT_MS};
 pub use capability_router::{
     cleanup_expired_temps, cleanup_temp, load_routing_rules, route, save_routing_rules,
     RouteOutcome, RouteRequest, RoutingError, RoutingRules, ROUTING_RULES_KEY,

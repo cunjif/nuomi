@@ -38,8 +38,11 @@ export interface ComposerProps {
   pending: boolean;
   /** Services slash commands use; built by parent from existing state. */
   commandContext: CommandContext;
-  /** Resolves on success; rejects keep the draft so user input is preserved. */
-  onSubmit: (input: string) => Promise<void>;
+  /**
+   * Resolves on success; rejects keep the draft so user input is preserved.
+   * `options.steer` marks a Ctrl+Enter interjection (ADR-0047 D9).
+   */
+  onSubmit: (input: string, options?: { steer?: boolean }) => Promise<void>;
   /** Optional node rendered left of the send button (AgentChip). */
   leftSlot?: ReactNode;
   /** Optional node rendered above the textarea (AttachmentShelf). */
@@ -271,7 +274,7 @@ export function Composer({
     }
   };
 
-  const submit = (): void => {
+  const submit = (options?: { steer?: boolean }): void => {
     const trimmed = value.trim();
     if (trimmed.length === 0 || pending || executingRef.current) return;
     const parsed = parseInput(trimmed);
@@ -282,7 +285,7 @@ export function Composer({
       });
       return;
     }
-    void onSubmit(trimmed)
+    void onSubmit(trimmed, options)
       .then(() => setValue(""))
       .catch(() => {
         /* failure toast is raised by the parent; draft stays */
@@ -402,7 +405,9 @@ export function Composer({
                   return;
                 }
                 e.preventDefault();
-                submit();
+                // Ctrl/Cmd+Enter = steer (mid-turn interjection); plain
+                // Enter keeps the established queue/submit behaviour.
+                submit({ steer: e.ctrlKey || e.metaKey });
               }
             }}
             rows={4}

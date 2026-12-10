@@ -33,6 +33,21 @@ export function parseEnv(text: string): { env: Record<string, string>; ignored: 
   return { env, ignored };
 }
 
+/** JSON object text (stored form) → KEY=VALUE lines for the editor. */
+function jsonToEnvText(raw: string | null | undefined): string {
+  if (raw === null || raw === undefined || raw.trim() === "") return "";
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof obj !== "object" || obj === null) return "";
+    return Object.entries(obj)
+      .filter(([, value]) => typeof value === "string")
+      .map(([key, value]) => `${key}=${String(value)}`)
+      .join("\n");
+  } catch {
+    return "";
+  }
+}
+
 /** Serialize an env record back into the KEY=VALUE textarea format. */
 function stringifyEnv(env: Record<string, string | undefined>): string {
   return Object.entries(env)
@@ -68,6 +83,9 @@ export function CliAgentForm({
   const [envText, setEnvText] = useState(initial ? stringifyEnv(initial.env) : "");
   const [workingDir, setWorkingDir] = useState(initial?.workingDir ?? "");
   const [resumeArgs, setResumeArgs] = useState(initial?.resumeArgs ?? "");
+  const [resumePrefixArgs, setResumePrefixArgs] = useState(initial?.resumePrefixArgs ?? "");
+  const [btwArgs, setBtwArgs] = useState(initial?.btwArgs ?? "");
+  const [btwEnvText, setBtwEnvText] = useState(jsonToEnvText(initial?.btwEnv));
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
   const [envIgnored, setEnvIgnored] = useState(0);
   const isEditing = initial !== null;
@@ -81,6 +99,9 @@ export function CliAgentForm({
     setEnvText("");
     setWorkingDir("");
     setResumeArgs("");
+    setResumePrefixArgs("");
+    setBtwArgs("");
+    setBtwEnvText("");
     setEnabled(true);
   };
 
@@ -110,7 +131,8 @@ export function CliAgentForm({
         e.preventDefault();
         if (!name.trim() || !command.trim() || saveMut.isPending) return;
         const parsed = parseEnv(envText);
-        setEnvIgnored(parsed.ignored);
+        const btwEnvParsed = parseEnv(btwEnvText);
+        setEnvIgnored(parsed.ignored + btwEnvParsed.ignored);
         saveMut.mutate({
           name: name.trim(),
           flavor,
@@ -121,6 +143,13 @@ export function CliAgentForm({
           enabled,
           modelId: modelId.trim().length > 0 ? modelId.trim() : null,
           resumeArgs: resumeArgs.trim().length > 0 ? resumeArgs.trim() : null,
+          resumePrefixArgs:
+            resumePrefixArgs.trim().length > 0 ? resumePrefixArgs.trim() : null,
+          btwArgs: btwArgs.trim().length > 0 ? btwArgs.trim() : null,
+          btwEnv:
+            Object.keys(btwEnvParsed.env).length > 0
+              ? JSON.stringify(btwEnvParsed.env)
+              : null,
         });
       }}
     >
@@ -184,6 +213,15 @@ export function CliAgentForm({
             className={`${field} bg-surface text-sm w-56 font-mono`}
           />
         </label>
+        <label className="flex flex-col gap-0.5 text-xs text-ink-muted">
+          {t("settings.cliAgents.resumePrefixArgs")}
+          <input
+            value={resumePrefixArgs}
+            onChange={(e) => setResumePrefixArgs(e.target.value)}
+            placeholder={t("settings.cliAgents.resumePrefixArgsPlaceholder")}
+            className={`${field} bg-surface text-sm w-56 font-mono`}
+          />
+        </label>
       </div>
       <div className="mt-2 flex flex-wrap gap-2">
         <label className="flex min-w-48 flex-1 flex-col gap-0.5 text-xs text-ink-muted">
@@ -215,6 +253,32 @@ export function CliAgentForm({
           )}
         </label>
       </div>
+      <div className="mt-2 flex flex-wrap gap-2">
+        <label className="flex min-w-48 flex-1 flex-col gap-0.5 text-xs text-ink-muted">
+          {t("settings.cliAgents.btwArgs")}
+          <input
+            value={btwArgs}
+            onChange={(e) => setBtwArgs(e.target.value)}
+            placeholder={t("settings.cliAgents.btwArgsPlaceholder")}
+            className={`${field} bg-surface text-sm font-mono`}
+          />
+        </label>
+        <label className="flex min-w-48 flex-1 flex-col gap-0.5 text-xs text-ink-muted">
+          {t("settings.cliAgents.btwEnv")}
+          <textarea
+            value={btwEnvText}
+            onChange={(e) => {
+              setBtwEnvText(e.target.value);
+              setEnvIgnored(0);
+            }}
+            rows={2}
+            spellCheck={false}
+            placeholder={t("settings.cliAgents.btwEnvPlaceholder")}
+            className={`${field} bg-surface text-sm font-mono`}
+          />
+        </label>
+      </div>
+      <p className="mt-1 text-[10px] text-ink-muted">{t("settings.cliAgents.btwHint")}</p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <button
           type="submit"

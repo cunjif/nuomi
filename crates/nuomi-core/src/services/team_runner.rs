@@ -750,6 +750,9 @@ mod tests {
             enabled: true,
             model_id: None,
             resume_args: None,
+            resume_prefix_args: None,
+            btw_args: None,
+            btw_env: None,
             created_at: now_ms(),
             updated_at: now_ms(),
         };

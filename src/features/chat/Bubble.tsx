@@ -6,7 +6,7 @@ import { SpeakerAside } from "./SpeakerAside";
 import { MarkdownView } from "./MarkdownView";
 import { HtmlPreviewEntry } from "./HtmlPreviewEntry";
 import { SourceEvidence } from "./SourceEvidence";
-import { BubbleToolbar, QUOTE_ICON, ROLLBACK_ICON, makeCopyAction, type BubbleToolbarAction } from "./BubbleToolbar";
+import { BubbleToolbar, BTW_ICON, QUOTE_ICON, ROLLBACK_ICON, makeCopyAction, type BubbleToolbarAction } from "./BubbleToolbar";
 import { seqFromId, type ChatEntry } from "./useSessionStream";
 
 interface BubbleProps {
@@ -23,6 +23,8 @@ interface BubbleProps {
   onQuoteClick?: (seq: number) => void;
   /** Called when the user clicks "rollback to here" on a user message. */
   onRollback?: (seq: number) => void;
+  /** Called when the user asks a BTW anchored at this message (ADR-0047). */
+  onBtw?: (seq: number) => void;
   /** Whether the click-to-open action toolbar is open for this bubble. */
   toolbarOpen?: boolean;
   /** Clicking the bubble body toggles the toolbar (WeChat-style). */
@@ -39,7 +41,7 @@ interface BubbleProps {
  *  utterances). Assistant bubbles carry a hairline border; clicking a
  *  bubble body pops a WeChat-style action bar (quote / rollback / copy)
  *  above it. */
-export function Bubble({ entry, streaming = false, agentName = null, agentSeed = null, onQuote, onQuoteClick, onRollback, toolbarOpen = false, onToolbarToggle, onToolbarClose, roleGap = false }: BubbleProps): ReactNode {
+export function Bubble({ entry, streaming = false, agentName = null, agentSeed = null, onQuote, onQuoteClick, onRollback, onBtw, toolbarOpen = false, onToolbarToggle, onToolbarClose, roleGap = false }: BubbleProps): ReactNode {
   const { t } = useTranslation();
   if (entry.kind === "tool_call") {
     return <ToolCard label={t("chat.toolCall")} tool={entry.tool ?? ""} body={entry.argsJson ?? "{}"} />;
@@ -50,6 +52,9 @@ export function Bubble({ entry, streaming = false, agentName = null, agentSeed =
   const isUser = entry.role === "user";
   const speaker = entry.roleName ?? agentName ?? entry.role ?? "assistant";
   const seq = seqFromId(entry.id);
+  // Only a persisted message has a real events.seq; a live-stream entry's
+  // ordinal belongs to the delta counter and is not a valid BTW anchor.
+  const persistedSeq = /^m\d+$/.test(entry.id) ? seq : null;
   const canReply = onQuote !== undefined && seq !== null;
   const canRollback = onRollback !== undefined && seq !== null && isUser;
   const closeToolbar = onToolbarClose ?? (() => {});
@@ -75,6 +80,17 @@ export function Bubble({ entry, streaming = false, agentName = null, agentSeed =
       onClick: () => {
         closeToolbar();
         onRollback!(seq!);
+      },
+    });
+  }
+  if (onBtw !== undefined && persistedSeq !== null) {
+    actions.push({
+      key: "btw",
+      label: t("chat.btw"),
+      icon: BTW_ICON,
+      onClick: () => {
+        closeToolbar();
+        onBtw(persistedSeq);
       },
     });
   }
@@ -105,6 +121,11 @@ export function Bubble({ entry, streaming = false, agentName = null, agentSeed =
       >
         {toolbarOpen && (
           <BubbleToolbar actions={actions} align={isUser ? "right" : "left"} />
+        )}
+        {isUser && entry.source === "steer" && (
+          <span className="mb-1 mr-1 inline-block rounded bg-surface-overlay/80 px-1.5 py-0.5 text-[10px] text-ink-muted">
+            {t("chat.steerBadge")}
+          </span>
         )}
         {entry.quotedEventSeq !== undefined && entry.quotedExcerpt !== undefined && (
           <QuoteBlock

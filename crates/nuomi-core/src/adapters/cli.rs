@@ -128,6 +128,9 @@ pub struct CliAgentClient {
     /// Lowercased executable basenames accepted at spawn time.
     allowlist: Vec<String>,
     default_cwd: Option<PathBuf>,
+    /// BTW side-question mode (ADR-0047 D8): read-only argv + `btw_env`,
+    /// and a forked (never appended) CLI session.
+    btw: bool,
 }
 
 impl CliAgentClient {
@@ -145,6 +148,7 @@ impl CliAgentClient {
             profile,
             allowlist: allowlist.iter().map(|a| a.trim().to_lowercase()).collect(),
             default_cwd: None,
+            btw: false,
         })
     }
 
@@ -159,9 +163,26 @@ impl CliAgentClient {
         &self.profile
     }
 
+    /// Switches the client into BTW side-question mode (ADR-0047 D8):
+    /// `btw_args`/`btw_env` replace the normal args/env, and the resume
+    /// tokens are fork-only where the flavor supports it.
+    pub fn with_btw(mut self, enabled: bool) -> Self {
+        self.btw = enabled;
+        self
+    }
+
+    pub fn is_btw(&self) -> bool {
+        self.btw
+    }
+
     /// Resolves everything needed to spawn synchronously so configuration
     /// errors surface deterministically before any stream polling.
-    fn prepare(&self, prompt: &str, dynamic_args: &[String]) -> Result<Prepared, AdapterError> {
+    fn prepare(
+        &self,
+        prompt: &str,
+        dynamic_args: &[String],
+        prefix_args: &[String],
+    ) -> Result<Prepared, AdapterError> {
         let profile = &self.profile;
         // Defense in depth: re-check even though `new` already validated.
         if !is_allowlisted(&profile.command, &self.allowlist) {
@@ -170,7 +191,7 @@ impl CliAgentClient {
             });
         }
         let (args, has_placeholder) =
-            resolve_args(&profile.args, prompt, dynamic_args).map_err(|message| {
+            resolve_args(&profile.args, prompt, dynamic_args, prefix_args).map_err(|message| {
                 AdapterError::Protocol {
                     agent: profile.name.clone(),
                     message,
@@ -183,6 +204,22 @@ impl CliAgentClient {
         // Full-inheritance spawn policy: collect parent + profile env first,
         // then subtract ENV_BLOCK_LIST so the child gets a closed, sanitized
         // set (installed via env_clear + envs at spawn time).
+        let mut profile_env = profile_env;
+        if self.btw {
+            if let Some(raw) = profile.btw_env.as_deref().filter(|s| !s.trim().is_empty()) {
+                let extra: serde_json::Value =
+                    serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}));
+                match resolve_env(&extra) {
+                    Ok(pairs) => profile_env.extend(pairs),
+                    Err(message) => {
+                        return Err(AdapterError::Protocol {
+                            agent: profile.name.clone(),
+                            message,
+                        })
+                    }
+                }
+            }
+        }
         let envs = sanitized_env(std::env::vars(), &profile_env);
         Ok(Prepared {
             agent: profile.name.clone(),
@@ -236,6 +273,10 @@ impl LlmProvider for CliAgentClient {
         &self.profile.id
     }
 
+    fn is_cli_agent(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
         let mut stream = self.stream(request);
         while let Some(event) = stream.next().await {
@@ -256,12 +297,32 @@ impl LlmProvider for CliAgentClient {
     ) -> BoxStream<'static, Result<StreamEvent, ProviderError>> {
         let prompt = compose_prompt(request);
         let agent = self.profile.name.clone();
-        let dynamic_args = build_resume_args(
-            self.profile.flavor,
-            self.profile.resume_args.as_deref(),
-            request.external_session_id.as_deref(),
-        );
-        match self.prepare(&prompt, &dynamic_args) {
+        let (dynamic_args, prefix_args) = if self.btw {
+            (
+                build_btw_args(
+                    self.profile.flavor,
+                    self.profile.btw_args.as_deref(),
+                    request.external_session_id.as_deref(),
+                ),
+                Vec::new(),
+            )
+        } else {
+            let sid = request.external_session_id.as_deref();
+            let append = build_resume_args(
+                self.profile.flavor,
+                self.profile.resume_args.as_deref(),
+                sid,
+            );
+            let prefix = build_prefix_args(
+                self.profile
+                    .resume_prefix_args
+                    .as_deref()
+                    .or_else(|| default_prefix_template(self.profile.flavor)),
+                sid,
+            );
+            (append, prefix)
+        };
+        match self.prepare(&prompt, &dynamic_args, &prefix_args) {
             Err(error) => {
                 tracing::warn!(
                     agent = %agent,
@@ -522,6 +583,31 @@ fn compose_prompt(request: &ChatRequest) -> String {
 /// Default resume-args template per CLI flavor (ADR 0012 D6).
 /// Returns `None` when the flavor has no known resume mechanism —
 /// the user must configure `AgentProfile.resume_args` explicitly.
+/// Prefix-placement resume template (ADR-0047 P2): tokens go **before** the
+/// `{prompt}` placeholder, i.e. right after the subcommand. Codex needs
+/// `exec resume <id> <prompt>`; appending would put the resume tokens last.
+fn default_prefix_template(flavor: CliFlavor) -> Option<&'static str> {
+    match flavor {
+        CliFlavor::Codex => Some("resume {session_id}"),
+        CliFlavor::ClaudeCode | CliFlavor::Plain => None,
+    }
+}
+
+/// Resolves a prefix template into argv tokens (`{session_id}` substituted).
+fn build_prefix_args(template: Option<&str>, session_id: Option<&str>) -> Vec<String> {
+    let Some(template) = template.filter(|s| !s.trim().is_empty()) else {
+        return Vec::new();
+    };
+    let sid = session_id.filter(|s| !s.is_empty());
+    template
+        .split_whitespace()
+        .map(|tok| match sid {
+            Some(id) => tok.replace("{session_id}", id),
+            None => tok.to_string(),
+        })
+        .collect()
+}
+
 fn default_resume_template(flavor: CliFlavor) -> Option<&'static str> {
     match flavor {
         CliFlavor::ClaudeCode => Some("--resume {session_id}"),
@@ -554,6 +640,57 @@ fn build_resume_args(
         .collect()
 }
 
+/// Default BTW argv per CLI flavor (ADR-0047 D8): read-only, no writes.
+fn default_btw_template(flavor: CliFlavor) -> &'static str {
+    match flavor {
+        CliFlavor::ClaudeCode => {
+            "--permission-mode plan --allowedTools Read,Glob,Grep --disallowedTools Bash,Write,Edit"
+        }
+        CliFlavor::Codex => "-s read-only -a never",
+        CliFlavor::Plain => "",
+    }
+}
+
+/// Builds the BTW argv (ADR-0047 D8).
+///
+/// Base tokens come from `btw_args` when set, otherwise the flavor default.
+/// `{session_id}` is substituted when present. Forking:
+/// - Claude Code appends `--resume <id> --fork-session` (a copy, so the main
+///   CLI session is never appended to);
+/// - Codex has no fork, so the id is dropped — a fresh session plus the
+///   snapshot prompt is the safe degradation;
+/// - Plain only resumes when the template itself asked for it.
+fn build_btw_args(
+    flavor: CliFlavor,
+    btw_args_override: Option<&str>,
+    session_id: Option<&str>,
+) -> Vec<String> {
+    let template = btw_args_override
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_btw_template(flavor));
+    let sid = session_id.filter(|s| !s.is_empty());
+    let mut args: Vec<String> = template
+        .split_whitespace()
+        .map(|tok| match sid {
+            Some(id) => tok.replace("{session_id}", id),
+            None => tok.to_string(),
+        })
+        .collect();
+
+    if let Some(id) = sid {
+        if flavor == CliFlavor::ClaudeCode {
+            if !args.iter().any(|a| a == "--resume") {
+                args.push("--resume".to_string());
+                args.push(id.to_string());
+            }
+            if !args.iter().any(|a| a == "--fork-session") {
+                args.push("--fork-session".to_string());
+            }
+        }
+    }
+    args
+}
+
 /// Substitutes `{prompt}` inside each arg-template string.
 ///
 /// Returns the resolved argv plus whether the placeholder appeared at all
@@ -566,22 +703,38 @@ fn resolve_args(
     args_json: &serde_json::Value,
     prompt: &str,
     dynamic_args: &[String],
+    prefix_args: &[String],
 ) -> Result<(Vec<String>, bool), String> {
     let items = args_json
         .as_array()
         .ok_or_else(|| "args template must be a JSON array of strings".to_string())?;
-    let mut resolved = Vec::with_capacity(items.len() + dynamic_args.len());
+    let mut resolved = Vec::with_capacity(items.len() + dynamic_args.len() + prefix_args.len());
     let mut has_placeholder = false;
+    let mut insert_at: Option<usize> = None;
     for item in items {
         let raw = item
             .as_str()
             .ok_or_else(|| "args template entries must be strings".to_string())?;
         if raw.contains("{prompt}") {
+            if insert_at.is_none() {
+                insert_at = Some(resolved.len());
+            }
             has_placeholder = true;
             resolved.push(raw.replace("{prompt}", prompt));
         } else {
             resolved.push(raw.to_string());
         }
+    }
+    // Prefix tokens sit right before the prompt placeholder (after the
+    // subcommand). Templates without a placeholder get them appended, so a
+    // stdin-delivered prompt still resumes correctly.
+    match insert_at {
+        Some(index) => {
+            for (offset, token) in prefix_args.iter().enumerate() {
+                resolved.insert(index + offset, token.clone());
+            }
+        }
+        None => resolved.extend(prefix_args.iter().cloned()),
     }
     resolved.extend(dynamic_args.iter().cloned());
     Ok((resolved, has_placeholder))
@@ -614,6 +767,13 @@ fn is_allowlisted(command: &str, allowlist: &[String]) -> bool {
 
 /// Basename of an executable path, lowercased (Windows paths are
 /// case-insensitive, so comparison must be too).
+/// Single-entry allowlist for a profile's own command (ADR-0047 D8): BTW
+/// clients are rebuilt from the profile, so they need the same allowlist the
+/// team runner derives.
+pub fn command_allowlist(command: &str) -> Vec<String> {
+    vec![executable_base_name(command)]
+}
+
 fn executable_base_name(command: &str) -> String {
     Path::new(command)
         .file_name()
@@ -786,6 +946,9 @@ mod tests {
             enabled: true,
             model_id: None,
             resume_args: None,
+            resume_prefix_args: None,
+            btw_args: None,
+            btw_env: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -1019,10 +1182,88 @@ mod tests {
     }
 
     #[test]
+    fn prefix_args_land_right_before_the_prompt_placeholder() {
+        let (args, has) = resolve_args(
+            &serde_json::json!(["exec", "{prompt}"]),
+            "hello",
+            &[],
+            &["resume".to_string(), "sid-1".to_string()],
+        )
+        .unwrap();
+        assert!(has);
+        assert_eq!(args, vec!["exec", "resume", "sid-1", "hello"]);
+    }
+
+    #[test]
+    fn prefix_args_append_when_prompt_comes_from_stdin() {
+        let (args, has) = resolve_args(
+            &serde_json::json!(["exec"]),
+            "ignored",
+            &[],
+            &["resume".to_string(), "sid-1".to_string()],
+        )
+        .unwrap();
+        assert!(!has);
+        assert_eq!(args, vec!["exec", "resume", "sid-1"]);
+    }
+
+    #[test]
+    fn prefix_template_defaults_to_codex_only() {
+        assert_eq!(
+            default_prefix_template(CliFlavor::Codex),
+            Some("resume {session_id}")
+        );
+        assert_eq!(default_prefix_template(CliFlavor::ClaudeCode), None);
+    }
+
+    #[test]
+    fn build_btw_args_defaults_to_read_only_and_forks_claude() {
+        let args = build_btw_args(CliFlavor::ClaudeCode, None, Some("main-1"));
+        assert!(args.iter().any(|a| a == "--permission-mode"));
+        assert!(args.iter().any(|a| a == "plan"));
+        assert!(args.iter().any(|a| a.contains("--disallowedTools")));
+        assert_eq!(
+            args.iter().filter(|a| *a == "--resume").count(),
+            1,
+            "exactly one resume token"
+        );
+        assert!(args.iter().any(|a| a == "main-1"));
+        assert!(args.iter().any(|a| a == "--fork-session"));
+    }
+
+    #[test]
+    fn build_btw_args_drops_the_session_for_codex() {
+        let args = build_btw_args(CliFlavor::Codex, None, Some("main-1"));
+        assert!(args.iter().any(|a| a == "read-only"));
+        assert!(!args.iter().any(|a| a == "main-1"));
+        assert!(!args.iter().any(|a| a == "--fork-session"));
+    }
+
+    #[test]
+    fn build_btw_args_honours_override_and_session_placeholder() {
+        let args = build_btw_args(
+            CliFlavor::Plain,
+            Some("--agent plan --fork --session {session_id}"),
+            Some("ses_42"),
+        );
+        assert_eq!(
+            args,
+            vec!["--agent", "plan", "--fork", "--session", "ses_42"]
+        );
+    }
+
+    #[test]
+    fn build_btw_args_without_session_keeps_the_template_verbatim() {
+        let args = build_btw_args(CliFlavor::Plain, Some("--agent plan"), None);
+        assert_eq!(args, vec!["--agent", "plan"]);
+    }
+
+    #[test]
     fn resolve_args_substitutes_placeholder_and_reports_presence() {
         let (args, has) = resolve_args(
             &serde_json::json!(["-p", "{prompt}", "--verbose"]),
             "do it",
+            &[],
             &[],
         )
         .unwrap();
@@ -1036,15 +1277,16 @@ mod tests {
         );
         assert!(has);
 
-        let (args, has) = resolve_args(&serde_json::json!(["--json"]), "do it", &[]).unwrap();
+        let (args, has) =
+            resolve_args(&serde_json::json!(["--json"]), "do it", &[], &[]).unwrap();
         assert_eq!(args, vec!["--json".to_string()]);
         assert!(!has);
     }
 
     #[test]
     fn resolve_args_rejects_non_array_templates() {
-        assert!(resolve_args(&serde_json::json!("x"), "p", &[]).is_err());
-        assert!(resolve_args(&serde_json::json!([1]), "p", &[]).is_err());
+        assert!(resolve_args(&serde_json::json!("x"), "p", &[], &[]).is_err());
+        assert!(resolve_args(&serde_json::json!([1]), "p", &[], &[]).is_err());
     }
 
     #[test]
@@ -1053,6 +1295,7 @@ mod tests {
             &serde_json::json!(["--json", "{prompt}"]),
             "hello",
             &["--resume".to_string(), "sid-42".to_string()],
+            &[],
         )
         .unwrap();
         assert_eq!(
