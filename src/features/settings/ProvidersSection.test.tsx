@@ -1,7 +1,7 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { ProviderDto } from "../../lib/ipc/bindings.gen";
-import { injectIpcCommands } from "../../lib/ipc/client";
+import { IpcCommandError, injectIpcCommands } from "../../lib/ipc/client";
 import { renderWithProviders } from "../../test/helpers";
 import { i18n } from "../../i18n";
 import { ProvidersSection } from "./ProvidersSection";
@@ -213,7 +213,7 @@ describe("ProvidersSection", () => {
     expect(screen.getByLabelText("Connected")).toBeInTheDocument();
   });
 
-  it("deletes a provider via the two-step confirm and clears the selection", async () => {
+  it("deletes a provider via the confirmation dialog and clears the selection", async () => {
     const deleteProvider = vi.fn().mockResolvedValue(ok(null));
     injectIpcCommands({
       listProviders: vi.fn().mockResolvedValue(ok([provider({})])),
@@ -226,8 +226,43 @@ describe("ProvidersSection", () => {
     fireEvent.click(await screen.findByText("alpha"));
     const deleteButtons = screen.getAllByRole("button", { name: /^delete$/i });
     fireEvent.click(deleteButtons[deleteButtons.length - 1]!);
-    fireEvent.click(screen.getByRole("button", { name: /delete this provider/i }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/delete .*alpha.*cannot be undone/i)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: /^delete$/i }));
     await waitFor(() => expect(deleteProvider).toHaveBeenCalledWith("prov-1", false));
+    expect(await screen.findByText(/select a provider/i)).toBeInTheDocument();
+  });
+
+  it("forces the delete and unbinds roles when the provider is still referenced", async () => {
+    const deleteProvider = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new IpcCommandError("entity.referenced", "provider#prov-1 is referenced", {
+          roles: ["role-1", "role-2"],
+        }),
+      )
+      .mockResolvedValueOnce(ok(null));
+    injectIpcCommands({
+      listProviders: vi.fn().mockResolvedValue(ok([provider({})])),
+      upsertProvider: vi.fn(),
+      deleteProvider,
+      testProviderConnection: vi.fn(),
+    } as never);
+    renderWithProviders(<ProvidersSection />);
+
+    fireEvent.click(await screen.findByText("alpha"));
+    const deleteButtons = screen.getAllByRole("button", { name: /^delete$/i });
+    fireEvent.click(deleteButtons[deleteButtons.length - 1]!);
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", { name: /^delete$/i }),
+    );
+    await waitFor(() => expect(deleteProvider).toHaveBeenCalledWith("prov-1", false));
+    // The refusal re-prompts with the affected Role count instead of failing.
+    expect(await screen.findByText(/referenced by 2 role/i)).toBeInTheDocument();
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: /delete and unbind/i }),
+    );
+    await waitFor(() => expect(deleteProvider).toHaveBeenLastCalledWith("prov-1", true));
     expect(await screen.findByText(/select a provider/i)).toBeInTheDocument();
   });
 });

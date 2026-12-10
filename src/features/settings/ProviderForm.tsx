@@ -10,6 +10,7 @@ import type {
   TestProviderConnectionInput,
 } from "../../lib/ipc/bindings.gen";
 import { describeError } from "../../i18n";
+import { Dialog } from "../../components/ui/Dialog";
 import { fieldClass as field } from "../../components/ui/Field";
 import { IpcCommandError, ipc } from "../../lib/ipc/client";
 import { toast } from "../../lib/store/toastStore";
@@ -31,6 +32,13 @@ export function providerAvatarStyle(name: string): { backgroundColor: string } {
   let hash = 0;
   for (const ch of name) hash = (hash * 31 + (ch.codePointAt(0) ?? 0)) % 360;
   return { backgroundColor: `hsl(${220 + (hash % 80)} 55% 45% / 0.35)` };
+}
+
+/** Reads the role count out of an `entity.referenced` error payload. */
+function referencedRoleCount(details: unknown): number {
+  if (typeof details !== "object" || details === null) return 0;
+  const roles = (details as { roles?: unknown }).roles;
+  return Array.isArray(roles) ? roles.length : 0;
 }
 
 type TypeKey = "openai" | "anthropic" | "sensenova" | "deepseek" | "ollama" | "custom";
@@ -101,7 +109,10 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
   const [priority, setPriority] = useState<number>(settings?.priority ?? 5);
   const [enabled, setEnabled] = useState<boolean>(settings?.enabled ?? true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  // null = closed; "confirm" = ask before deleting; "referenced" = the
+  // provider is still bound and deleting will unbind those Roles.
+  const [deleteStage, setDeleteStage] = useState<"confirm" | "referenced" | null>(null);
+  const [referencedRoles, setReferencedRoles] = useState(0);
   const [testResult, setTestResult] = useState<{
     status: ProviderTestStatus;
     message: string;
@@ -159,19 +170,25 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
   });
 
   const deleteMut = useMutation({
-    mutationFn: (id: string) => ipc.deleteProvider(id),
+    mutationFn: ({ id, force }: { id: string; force: boolean }) =>
+      ipc.deleteProvider(id, force),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
       toast.success(t("provider.deleted"));
+      setDeleteStage(null);
       onDeleted();
       onDone();
     },
     onError: (e) => {
-      const message =
-        e instanceof IpcCommandError && e.code === "store.conflict"
-          ? t("provider.deleteConflict")
-          : describeError(e);
-      toast.error(`${t("provider.deleteFailed")}: ${message}`);
+      // The backend refuses a referenced provider once. Surface the affected
+      // Role count in the same dialog; confirming again force-deletes and
+      // nullifies those bindings instead of making the user unbind by hand.
+      if (e instanceof IpcCommandError && e.code === "entity.referenced") {
+        setReferencedRoles(referencedRoleCount(e.details));
+        setDeleteStage("referenced");
+        return;
+      }
+      toast.error(`${t("provider.deleteFailed")}: ${describeError(e)}`);
     },
   });
 
@@ -559,24 +576,13 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
       {/* Footer */}
       <div className="flex items-center justify-between border-t border-ink-muted/30 pt-2">
         {provider !== null ? (
-          confirmDelete ? (
-            <button
-              type="button"
-              disabled={deleteMut.isPending}
-              onClick={() => deleteMut.mutate(provider.id)}
-              className="rounded border border-state-danger px-2 py-1 text-state-danger hover:bg-surface-overlay focus-visible:ring-2 focus-visible:ring-ink-accent disabled:opacity-50"
-            >
-              {t("provider.deleteConfirm")}
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setConfirmDelete(true)}
-              className="text-state-danger hover:underline focus-visible:ring-2 focus-visible:ring-ink-accent"
-            >
-              {t("common.delete")}
-            </button>
-          )
+          <button
+            type="button"
+            onClick={() => setDeleteStage("confirm")}
+            className="text-state-danger hover:underline focus-visible:ring-2 focus-visible:ring-ink-accent"
+          >
+            {t("common.delete")}
+          </button>
         ) : (
           <span />
         )}
@@ -597,6 +603,50 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
           </button>
         </div>
       </div>
+
+      <Dialog
+        open={deleteStage !== null}
+        title={
+          deleteStage === "referenced"
+            ? t("provider.deleteReferencedTitle")
+            : t("provider.deleteConfirmTitle")
+        }
+        onClose={() => setDeleteStage(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setDeleteStage(null)}
+              className="rounded border border-ink-muted px-3 py-1 text-ink-muted hover:bg-surface-overlay focus-visible:ring-2 focus-visible:ring-ink-accent"
+            >
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              disabled={deleteMut.isPending || provider === null}
+              onClick={() => {
+                if (provider !== null) {
+                  deleteMut.mutate({ id: provider.id, force: deleteStage === "referenced" });
+                }
+              }}
+              className="rounded border border-state-danger px-3 py-1 text-state-danger hover:bg-surface-overlay focus-visible:ring-2 focus-visible:ring-ink-accent disabled:opacity-50"
+            >
+              {deleteStage === "referenced"
+                ? t("provider.deleteAndUnbind")
+                : t("common.delete")}
+            </button>
+          </>
+        }
+      >
+        <p>
+          {deleteStage === "referenced"
+            ? t("provider.deleteReferencedBody", {
+                name: provider?.name ?? "",
+                count: referencedRoles,
+              })
+            : t("provider.deleteConfirmBody", { name: provider?.name ?? "" })}
+        </p>
+      </Dialog>
     </form>
   );
 }
