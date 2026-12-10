@@ -12,6 +12,7 @@ pub mod integrations;
 pub mod journal;
 pub mod mcp_servers;
 pub mod memory;
+pub mod memory_grants;
 pub mod message_queue;
 pub mod product_registry;
 pub mod prompts;

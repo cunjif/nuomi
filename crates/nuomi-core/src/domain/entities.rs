@@ -615,6 +615,131 @@ pub struct Team {
     pub updated_at: i64,
 }
 
+/// Visibility scope of one memory entry (ADR-0048).
+///
+/// `Global` is readable by the steward only; `Project` by any agent bound to
+/// the workspace; `Session` by agents inside that one session. Invariants are
+/// enforced at the repo layer: global => no workspace/session id, project =>
+/// workspace only, session => both. `Default` is `Global` on purpose — an
+/// unparseable row must not widen a RoleAgent's view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScope {
+    #[default]
+    Global,
+    Project,
+    Session,
+}
+
+impl MemoryScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryScope::Global => "global",
+            MemoryScope::Project => "project",
+            MemoryScope::Session => "session",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "global" => Some(MemoryScope::Global),
+            "project" => Some(MemoryScope::Project),
+            "session" => Some(MemoryScope::Session),
+            _ => None,
+        }
+    }
+
+    /// Coarse rank: more specific scopes outrank broader ones when scores tie.
+    pub fn specificity(self) -> u8 {
+        match self {
+            MemoryScope::Session => 0,
+            MemoryScope::Project => 1,
+            MemoryScope::Global => 2,
+        }
+    }
+}
+
+/// Who is reading memory (ADR-0048 §2). The audience — not the caller — owns
+/// the visibility ladder, so a writer cannot widen its own view by passing
+/// different arguments.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryAudience {
+    /// Sees global + project + session; never another agent's private rows
+    /// except its own steward role (D3).
+    Steward,
+    /// Sees project + session only; global memory is steward-only (D2).
+    Role,
+    /// Internal paths (cleanse / reflection / research / legacy compat): no
+    /// scope filter at all.
+    #[default]
+    System,
+}
+
+/// The identity a memory read or write is performed as (ADR-0048 §2).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryReader {
+    #[serde(default)]
+    pub audience: MemoryAudience,
+    /// Workspace the agent is bound to; `None` for system-wide paths.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Current session; the only session-scope namespace this reader sees.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Role identity (per-agent private rows).
+    #[serde(default)]
+    pub role_id: Option<String>,
+}
+
+impl MemoryReader {
+    /// Internal callers that must see everything (cleanse / reflection /
+    /// research / pre-0048 compatibility).
+    pub fn system() -> Self {
+        Self::default()
+    }
+
+    /// Pre-0048 semantics: no scope filter, only the legacy `role_id` rule.
+    /// Kept so P0 does not change behaviour before P1 rewires the callers.
+    pub fn legacy(role_id: Option<String>) -> Self {
+        Self {
+            audience: MemoryAudience::System,
+            role_id,
+            ..Self::default()
+        }
+    }
+
+    /// Steward chat: global + this workspace's project rows + its own session.
+    /// `role_id` is the steward's own role: its private rows stay visible to
+    /// the steward itself while disappearing from every RoleAgent's view.
+    pub fn steward(
+        workspace_id: impl Into<String>,
+        session_id: impl Into<String>,
+        role_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            audience: MemoryAudience::Steward,
+            workspace_id: Some(workspace_id.into()),
+            session_id: Some(session_id.into()),
+            role_id: Some(role_id.into()),
+        }
+    }
+
+    /// RoleAgent turn: this workspace's project rows + its own session rows.
+    pub fn role(
+        workspace_id: impl Into<String>,
+        session_id: impl Into<String>,
+        role_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            audience: MemoryAudience::Role,
+            workspace_id: Some(workspace_id.into()),
+            session_id: Some(session_id.into()),
+            role_id: Some(role_id.into()),
+        }
+    }
+}
+
 /// Cross-session long-term memory entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryEntry {
@@ -642,10 +767,113 @@ pub struct MemoryEntry {
     /// instead of deleting, so earlier states remain answerable.
     #[serde(default)]
     pub valid_to: Option<i64>,
+    /// Visibility scope (ADR-0048). See [`MemoryScope`].
+    #[serde(default)]
+    pub scope: MemoryScope,
+    /// Owning workspace; `None` only for `scope = Global`.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Owning session; `Some` only for `scope = Session`.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Source row when this entry is a grant-materialized copy (ADR-0048 §3).
+    #[serde(default)]
+    pub origin_memory_id: Option<String>,
+    /// Grant that produced this copy, if any.
+    #[serde(default)]
+    pub grant_id: Option<String>,
+    /// Last time this row was injected into a context; decay anchor (D12).
+    #[serde(default)]
+    pub last_recalled_at: Option<i64>,
+    /// System time (T') at which the row was invalidated, distinct from the
+    /// world-time `valid_to` (T). Written from P1 on; NULL before that.
+    #[serde(default)]
+    pub invalidated_at: Option<i64>,
 }
 
 fn default_memory_layer() -> String {
     "episodic".to_string()
+}
+
+/// What a memory grant authorises (ADR-0048 §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantKind {
+    /// Steward publishes a global fact down into one project.
+    DispatchToProject,
+    /// A RoleAgent asks to publish a fact as global; the human or the
+    /// steward must confirm before the row is materialised.
+    PublishGlobal,
+}
+
+impl GrantKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GrantKind::DispatchToProject => "dispatch_to_project",
+            GrantKind::PublishGlobal => "publish_global",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "dispatch_to_project" => Some(GrantKind::DispatchToProject),
+            "publish_global" => Some(GrantKind::PublishGlobal),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle of a memory grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantStatus {
+    Pending,
+    Confirmed,
+    Denied,
+    Revoked,
+}
+
+impl GrantStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GrantStatus::Pending => "pending",
+            GrantStatus::Confirmed => "confirmed",
+            GrantStatus::Denied => "denied",
+            GrantStatus::Revoked => "revoked",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(GrantStatus::Pending),
+            "confirmed" => Some(GrantStatus::Confirmed),
+            "denied" => Some(GrantStatus::Denied),
+            "revoked" => Some(GrantStatus::Revoked),
+            _ => None,
+        }
+    }
+}
+
+/// A scope grant (ADR-0048 §3). A grant never widens row visibility: confirming
+/// it materialises a copy at the target scope with `origin_memory_id` and
+/// `grant_id`, so revoking only has to invalidate that copy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryGrant {
+    pub id: String,
+    pub kind: GrantKind,
+    /// Source row the copy derives from (`None` for a brand-new fact).
+    pub origin_memory_id: Option<String>,
+    pub target_workspace_id: Option<String>,
+    pub target_session_id: Option<String>,
+    /// Content snapshot, so the copy stays valid if the source changes.
+    pub content: String,
+    /// `role:<id>` | `steward` | `user`.
+    pub requested_by: String,
+    pub decided_by: Option<String>,
+    pub status: GrantStatus,
+    pub source_session_id: Option<String>,
+    pub created_at: i64,
+    pub decided_at: Option<i64>,
 }
 
 /// Shared group-chat blackboard entry (append-only).
@@ -1235,6 +1463,20 @@ pub struct MemoryPolicy {
     /// Minimum cosine for the semantic channel (single-channel hits only).
     #[serde(default = "default_min_similarity")]
     pub min_similarity: f32,
+    /// Session-scope TTL in days (ADR-0048 D11). Session memory is storage-
+    /// bounded but not deleted when the session goes away.
+    #[serde(default = "default_session_retention_days")]
+    pub session_retention_days: u32,
+    /// Project-scope TTL in days. `retention_days` stays as the compatible
+    /// alias for this value.
+    #[serde(default = "default_project_retention_days")]
+    pub project_retention_days: u32,
+    /// Global-scope TTL in days; `0` = never auto-retire (ADR-0048 D11).
+    #[serde(default)]
+    pub global_retention_days: u32,
+    /// Recency-decay half life in hours (ADR-0048 D12, 138h ≈ 5.8 days).
+    #[serde(default = "default_decay_half_life_hours")]
+    pub decay_half_life_hours: u32,
 }
 
 fn default_embedding_top_k() -> u32 {
@@ -1249,7 +1491,34 @@ fn default_min_similarity() -> f32 {
     0.25
 }
 
+fn default_session_retention_days() -> u32 {
+    14
+}
+
+fn default_project_retention_days() -> u32 {
+    90
+}
+
+fn default_decay_half_life_hours() -> u32 {
+    138
+}
+
 impl MemoryPolicy {
+    /// TTL for one scope (ADR-0048 §4). `0` means "never auto-retire".
+    pub fn retention_days_for(&self, scope: MemoryScope) -> u32 {
+        match scope {
+            MemoryScope::Session => self.session_retention_days,
+            MemoryScope::Project => {
+                if self.project_retention_days == 0 {
+                    self.retention_days
+                } else {
+                    self.project_retention_days
+                }
+            }
+            MemoryScope::Global => self.global_retention_days,
+        }
+    }
+
     /// True when the policy names both an embedding endpoint and a model.
     /// Capability tags on a provider are NOT authorization (ADR-0044 §8).
     pub fn embedding_enabled(&self) -> bool {
@@ -1267,6 +1536,10 @@ impl Default for MemoryPolicy {
             embedding_top_k: default_embedding_top_k(),
             hybrid_rrf_k: default_hybrid_rrf_k(),
             min_similarity: default_min_similarity(),
+            session_retention_days: default_session_retention_days(),
+            project_retention_days: default_project_retention_days(),
+            global_retention_days: 0,
+            decay_half_life_hours: default_decay_half_life_hours(),
         }
     }
 }

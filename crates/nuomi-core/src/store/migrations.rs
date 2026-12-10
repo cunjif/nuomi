@@ -441,6 +441,30 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
             "/../../migrations/0055_agent_resume_prefix.sql"
         )),
     ),
+    (
+        56,
+        "0056_memory_scopes",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../migrations/0056_memory_scopes.sql"
+        )),
+    ),
+    (
+        57,
+        "0057_memory_grants",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../migrations/0057_memory_grants.sql"
+        )),
+    ),
+    (
+        58,
+        "0058_drop_steward_ai_online_authorized",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../migrations/0058_drop_steward_ai_online_authorized.sql"
+        )),
+    ),
 ];
 
 /// Applies all pending migrations inside transactions, updating `user_version`.
@@ -1754,5 +1778,185 @@ mod tests {
         assert_eq!(drive, "C:\\Users\\james\\Codehub");
         assert_eq!(unc, "\\\\server\\share\\dir");
         assert_eq!(plain, "C:\\Users\\james\\normal");
+    }
+    // ---- migration 0056/0057: memory scopes (ADR-0048) ---------------------
+
+    /// Seeds one workspace + one session at schema 0055 so the 0056 backfill
+    /// has something to point at.
+    fn seed_pre_0056(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO workspaces (id, root_path, color_tag, created_at, is_active)
+             VALUES ('ws1', 'C:\\ws', 'paper-yellow', 0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, created_at, updated_at, workspace_id)
+             VALUES ('s1', 't', 0, 0, 'ws1')",
+            [],
+        )
+        .unwrap();
+        // 'm4' deliberately points at a session that does not exist — only
+        // possible with the FK check off, which is exactly the legacy shape
+        // the fallback branch has to survive.
+        conn.execute("PRAGMA foreign_keys = OFF", []).unwrap();
+        conn.execute_batch(
+            "INSERT INTO memory_entries
+               (id, content, source_session_id, tags, kind, user_profile, created_at, updated_at)
+             VALUES
+               ('m1', 'turn fact',    's1', '[]', 'turn_user_input', 0, 10, 10),
+               ('m2', 'profile fact', 's1', '[]', 'user_profile',    1, 10, 10),
+               ('m3', 'manual fact',  NULL, '[]', 'note',            0, 10, 10),
+               ('m4', 'ghost fact',   'gone', '[]', 'note',          0, 10, 10);",
+        )
+        .unwrap();
+        conn.execute("PRAGMA foreign_keys = ON", []).unwrap();
+    }
+
+    #[test]
+    fn migration_0056_backfills_scope_from_source_session() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_to(&conn, 55);
+        seed_pre_0056(&conn);
+        run_migrations_to(&conn, 56);
+
+        let scope_of = |id: &str| -> (String, Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT scope, workspace_id, session_id FROM memory_entries WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        // Session-bound, non-profile row -> session scope (D1 plan B).
+        assert_eq!(
+            scope_of("m1"),
+            ("session".into(), Some("ws1".into()), Some("s1".into()))
+        );
+        // User-profile facts stay global so the portrait survives (D1).
+        assert_eq!(scope_of("m2"), ("global".into(), None, None));
+        // No source session -> global.
+        assert_eq!(scope_of("m3"), ("global".into(), None, None));
+        // Source session no longer exists -> fall back to global, never a
+        // half-formed session row (would break the invariant).
+        assert_eq!(scope_of("m4"), ("global".into(), None, None));
+    }
+
+    #[test]
+    fn migration_0056_never_leaves_an_invalid_scope_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_to(&conn, 55);
+        seed_pre_0056(&conn);
+        run_migrations_to(&conn, 57);
+        let violations: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM memory_entries WHERE
+                   scope NOT IN ('global','project','session')
+                   OR (scope = 'global'  AND (workspace_id IS NOT NULL OR session_id IS NOT NULL))
+                   OR (scope = 'project' AND (workspace_id IS NULL OR session_id IS NOT NULL))
+                   OR (scope = 'session' AND (workspace_id IS NULL OR session_id IS NULL))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(violations, 0, "scope/workspace/session invariant broken");
+    }
+
+    #[test]
+    fn migration_0056_moves_setting_rows_into_app_settings() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_to(&conn, 55);
+        conn.execute_batch(
+            "INSERT INTO memory_entries
+               (id, content, source_session_id, tags, kind, user_profile, created_at, updated_at)
+             VALUES
+               ('k1', 'approval_sensitive_tools=[\"fs.write\"]', NULL, '[\"setting\"]',
+                'setting', 0, 10, 10),
+               ('k2', 'evolution_online_authorized=true', NULL, '[\"setting\"]',
+                'setting', 0, 20, 20);",
+        )
+        .unwrap();
+        run_migrations_to(&conn, 56);
+
+        let policy = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'approval.sensitive_tools'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+        assert_eq!(policy, "[\"fs.write\"]");
+        let auth = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'evolution.online_authorized'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+        assert_eq!(auth, "true");
+
+        // KV rows are soft-invalidated, never physically deleted.
+        let live: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM memory_entries WHERE kind = 'setting' AND valid_to IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live, 0);
+    }
+
+    #[test]
+    fn migration_0057_creates_memory_grants() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO memory_grants
+               (id, kind, target_workspace_id, content, requested_by, status, created_at)
+             VALUES ('g1', 'dispatch_to_project', 'ws1', 'fact', 'steward', 'pending', 0)",
+            [],
+        )
+        .unwrap();
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM memory_grants WHERE id = 'g1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+    }
+    // ---- migration 0058: legacy authorization column removed ---------------
+
+    #[test]
+    fn migration_0058_drops_the_legacy_online_authorized_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations_to(&conn, 57);
+        conn.execute(
+            "INSERT INTO steward_ai (id, ready, online_authorized, created_at)
+             VALUES ('s1', 1, 1, 7)",
+            [],
+        )
+        .unwrap();
+        run_migrations_to(&conn, 58);
+
+        let columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('steward_ai') WHERE name = 'online_authorized'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 0, "legacy column must be gone");
+
+        // The surviving columns keep their values (DROP COLUMN is additive-safe).
+        let (ready, created_at): (i64, i64) = conn
+            .query_row(
+                "SELECT ready, created_at FROM steward_ai WHERE id = 's1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((ready, created_at), (1, 7));
     }
 }

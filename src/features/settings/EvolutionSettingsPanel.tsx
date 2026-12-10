@@ -28,6 +28,11 @@ interface EvolutionSettingsState {
   embeddingModel: string;
   embeddingTopK: number;
   minSimilarity: number;
+  /** ADR-0048 §4: per-scope TTL (0 = never auto-retire). */
+  sessionRetentionDays: number;
+  projectRetentionDays: number;
+  globalRetentionDays: number;
+  decayHalfLifeHours: number;
 }
 
 const DEFAULTS: EvolutionSettingsState = {
@@ -45,6 +50,10 @@ const DEFAULTS: EvolutionSettingsState = {
   embeddingModel: "",
   embeddingTopK: 40,
   minSimilarity: 0.25,
+  sessionRetentionDays: 14,
+  projectRetentionDays: 90,
+  globalRetentionDays: 0,
+  decayHalfLifeHours: 138,
 };
 
 /** Four-dimension evolution settings panel (Continual Harness H=(ρ,G,K,M)). */
@@ -92,6 +101,10 @@ export function EvolutionSettingsPanel(): ReactNode {
       embeddingModel: data.memoryPolicy.embeddingModel ?? "",
       embeddingTopK: data.memoryPolicy.embeddingTopK ?? 40,
       minSimilarity: data.memoryPolicy.minSimilarity ?? 0.25,
+      sessionRetentionDays: data.memoryPolicy.sessionRetentionDays ?? 14,
+      projectRetentionDays: data.memoryPolicy.projectRetentionDays ?? 90,
+      globalRetentionDays: data.memoryPolicy.globalRetentionDays ?? 0,
+      decayHalfLifeHours: data.memoryPolicy.decayHalfLifeHours ?? 138,
     });
   }, [settingsQuery.data]);
 
@@ -134,6 +147,10 @@ export function EvolutionSettingsPanel(): ReactNode {
         embeddingModel: model || null,
         embeddingTopK: state.embeddingTopK,
         minSimilarity: state.minSimilarity,
+        sessionRetentionDays: state.sessionRetentionDays,
+        projectRetentionDays: state.projectRetentionDays,
+        globalRetentionDays: state.globalRetentionDays,
+        decayHalfLifeHours: state.decayHalfLifeHours,
       },
     });
   };
@@ -306,6 +323,60 @@ export function EvolutionSettingsPanel(): ReactNode {
               <option value="semantic">{t("settings.evolution.memory.retrievalSemantic")}</option>
               <option value="hybrid">{t("settings.evolution.memory.retrievalHybrid")}</option>
             </select>
+          </label>
+        </div>
+        <div className="mt-2 grid grid-cols-2 gap-2">
+          <label className="flex flex-col gap-0.5 text-xs text-ink-muted">
+            {t("settings.evolution.memory.sessionRetentionDays")}
+            <input
+              type="number"
+              min={1}
+              max={365}
+              value={state.sessionRetentionDays}
+              onChange={(e) =>
+                update("sessionRetentionDays", parseInt(e.target.value, 10) || 1)
+              }
+              className="rounded border border-ink-muted/40 bg-surface px-1.5 py-0.5 text-xs"
+            />
+          </label>
+          <label className="flex flex-col gap-0.5 text-xs text-ink-muted">
+            {t("settings.evolution.memory.projectRetentionDays")}
+            <input
+              type="number"
+              min={1}
+              max={365}
+              value={state.projectRetentionDays}
+              onChange={(e) =>
+                update("projectRetentionDays", parseInt(e.target.value, 10) || 1)
+              }
+              className="rounded border border-ink-muted/40 bg-surface px-1.5 py-0.5 text-xs"
+            />
+          </label>
+          <label className="flex flex-col gap-0.5 text-xs text-ink-muted">
+            {t("settings.evolution.memory.globalRetentionDays")}
+            <input
+              type="number"
+              min={0}
+              max={3650}
+              value={state.globalRetentionDays}
+              onChange={(e) =>
+                update("globalRetentionDays", parseInt(e.target.value, 10) || 0)
+              }
+              className="rounded border border-ink-muted/40 bg-surface px-1.5 py-0.5 text-xs"
+            />
+          </label>
+          <label className="flex flex-col gap-0.5 text-xs text-ink-muted">
+            {t("settings.evolution.memory.decayHalfLifeHours")}
+            <input
+              type="number"
+              min={0}
+              max={8760}
+              value={state.decayHalfLifeHours}
+              onChange={(e) =>
+                update("decayHalfLifeHours", parseInt(e.target.value, 10) || 0)
+              }
+              className="rounded border border-ink-muted/40 bg-surface px-1.5 py-0.5 text-xs"
+            />
           </label>
         </div>
         <div className="mt-2 grid grid-cols-2 gap-2">

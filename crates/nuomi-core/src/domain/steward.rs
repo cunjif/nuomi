@@ -17,9 +17,6 @@ pub struct StewardAi {
     /// Whether the dev team has been initialized (5 role bindings ready).
     #[serde(default)]
     pub ready: bool,
-    /// Whether online research is authorized (shared with evolution::research).
-    #[serde(default)]
-    pub online_authorized: bool,
     pub created_at: i64,
 }
 
@@ -163,14 +160,12 @@ mod tests {
         let ai = StewardAi {
             id: "s1".into(),
             ready: true,
-            online_authorized: false,
             created_at: 1,
         };
         let json = serde_json::to_value(&ai).unwrap();
         let back: StewardAi = serde_json::from_value(json).unwrap();
         assert_eq!(back.id, "s1");
         assert!(back.ready);
-        assert!(!back.online_authorized);
     }
 
     #[test]

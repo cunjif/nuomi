@@ -102,8 +102,13 @@ pub struct CycleSummary {
 /// Aggregates 6+ tables with `spawn_blocking`, each limited to `RECENT_LIMIT`
 /// rows to avoid large queries. Returns `StewardError::Store` if the storage
 /// layer is unavailable.
-pub async fn read(db_path: Arc<str>, workspace_id: &str) -> Result<AppStateSnapshot, StewardError> {
+pub async fn read(
+    db_path: Arc<str>,
+    workspace_id: &str,
+    session_id: Option<&str>,
+) -> Result<AppStateSnapshot, StewardError> {
     let workspace_id = workspace_id.to_string();
+    let session_id = session_id.map(str::to_string);
     spawn_blocking(move || {
         let db = Db::open(&db_path)?;
         let conn = &db.0;
@@ -148,20 +153,37 @@ pub async fn read(db_path: Arc<str>, workspace_id: &str) -> Result<AppStateSnaps
             })
             .collect();
         let recent_events = query_recent_events(conn)?;
-        let memory_entries = crate::store::repos::memory::list_user_profile(conn)?
-            .into_iter()
-            .map(|m| MemorySummary {
-                id: m.id,
-                content: m.content,
-                tags: m.tags,
-                kind: m.kind,
-                user_profile: m.user_profile,
-                role_id: m.role_id,
-                source_session_id: m.source_session_id,
-                created_at: m.created_at,
-                updated_at: m.updated_at,
-            })
-            .collect();
+        // ADR-0048: the snapshot shows what the steward itself can see —
+        // global + this workspace's project rows + this session's rows,
+        // excluding other agents' private ones (D3) and KV leftovers.
+        let memory_filter = crate::store::repos::memory::MemoryFilter {
+            scopes: Some(vec![
+                crate::domain::MemoryScope::Global,
+                crate::domain::MemoryScope::Project,
+                crate::domain::MemoryScope::Session,
+            ]),
+            workspace_id: Some(workspace_id.clone()),
+            session_id: session_id.clone(),
+            role: crate::store::repos::memory::RoleFilter::GlobalOr(Some(
+                super::settings::STEWARD_MAIN_ROLE_ID.to_string(),
+            )),
+            exclude_settings: true,
+        };
+        let memory_entries =
+            crate::store::repos::memory::list_scoped(conn, &memory_filter, RECENT_LIMIT)?
+                .into_iter()
+                .map(|m| MemorySummary {
+                    id: m.id,
+                    content: m.content,
+                    tags: m.tags,
+                    kind: m.kind,
+                    user_profile: m.user_profile,
+                    role_id: m.role_id,
+                    source_session_id: m.source_session_id,
+                    created_at: m.created_at,
+                    updated_at: m.updated_at,
+                })
+                .collect();
         let prompt_versions = query_prompt_versions(conn)?;
         let evolution_cycles = steward::list_cycles(conn, RECENT_LIMIT)?
             .into_iter()
@@ -232,7 +254,7 @@ mod tests {
     #[tokio::test]
     async fn read_returns_empty_snapshot_on_fresh_db() {
         let dbp = db_path().await;
-        let snap = read(dbp, "ws1").await.unwrap();
+        let snap = read(dbp, "ws1", None).await.unwrap();
         assert!(snap.providers.is_empty());
         assert!(snap.teams.is_empty());
         assert!(snap.sessions.is_empty());
@@ -263,7 +285,7 @@ mod tests {
             )
             .unwrap();
         }
-        let snap = read(dbp, "__migrated__").await.unwrap();
+        let snap = read(dbp, "__migrated__", None).await.unwrap();
         assert!(!snap.providers.is_empty());
         assert!(!snap.teams.is_empty());
     }

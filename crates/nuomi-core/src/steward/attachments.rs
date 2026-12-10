@@ -262,7 +262,6 @@ mod tests {
                 &StewardAi {
                     id: "steward-1".to_string(),
                     ready: false,
-                    online_authorized: false,
                     created_at: now,
                 },
             )

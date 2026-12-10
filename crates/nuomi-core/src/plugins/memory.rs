@@ -14,10 +14,13 @@ mod retrieval;
 
 use std::sync::Arc;
 
-use crate::domain::{EvolutionSettings, MemoryEntry, MemoryPolicy, RetrievalStrategy};
+use crate::domain::{
+    EvolutionSettings, MemoryAudience, MemoryEntry, MemoryPolicy, MemoryReader, MemoryScope,
+    RetrievalStrategy,
+};
 use crate::harness::{Context, Event, EventBus, HarnessError, Plugin};
 use crate::providers::{EmbeddingProvider, SecretStore};
-use crate::store::repos;
+use crate::store::repos::{self, memory::MemoryFilter};
 use crate::store::StoreError;
 use async_trait::async_trait;
 
@@ -25,6 +28,20 @@ use super::super::domain;
 
 /// `app_settings` key holding the serialized [`EvolutionSettings`] JSON.
 const EVOLUTION_SETTINGS_KEY: &str = "evolution_settings";
+
+/// Errors raised by the scope-aware memory API (ADR-0048 §2).
+#[derive(Debug, thiserror::Error)]
+pub enum MemoryError {
+    #[error("memory store error: {0}")]
+    Store(#[from] StoreError),
+    /// The reader's audience cannot touch the requested scope (D4). A Role
+    /// Agent that wants a global fact must request a `publish_global` grant.
+    #[error("scope not permitted: {0}")]
+    ScopeNotPermitted(String),
+    /// The reader is missing the workspace/session the target scope needs.
+    #[error("reader context missing: {0}")]
+    MissingContext(&'static str),
+}
 
 /// Loads the memory policy from `app_settings.evolution_settings`.
 /// Returns the default policy when the row is missing or malformed,
@@ -108,6 +125,12 @@ impl MemoryService {
     /// Attaches the kernel event bus (called from the plugin's `init`).
     pub async fn set_bus(&self, bus: EventBus) {
         *self.bus.write().await = Some(bus);
+    }
+
+    /// Shared DB handle, for callers that need a blocking connection (KV
+    /// settings moved out of `memory_entries`, ADR-0048 D6).
+    pub fn db_path(&self) -> Arc<str> {
+        Arc::clone(&self.db_path)
     }
 
     /// Returns the attached memory policy, if any.
@@ -194,6 +217,96 @@ impl MemoryService {
         user_profile: bool,
         role_id: Option<String>,
     ) -> Result<MemoryEntry, StoreError> {
+        // Pre-0048 behaviour: global row with no workspace/session binding.
+        // P1 rewires the turn-end writers onto `remember_scoped`.
+        self.insert_entry(
+            MemoryScope::Global,
+            None,
+            None,
+            role_id,
+            content,
+            source_session_id,
+            tags,
+            kind,
+            user_profile,
+        )
+        .await
+    }
+
+    /// Scope-aware write (ADR-0048 §2/§4).
+    ///
+    /// The audience gate lives here, not in the callers: a Role Agent can
+    /// never write global memory directly (D4) — it must request a
+    /// `publish_global` grant. Private rows keep the reader's `role_id`;
+    /// steward/system writes are shared within their scope.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remember_scoped(
+        &self,
+        reader: &MemoryReader,
+        target: MemoryScope,
+        content: String,
+        source_session_id: Option<String>,
+        tags: Vec<String>,
+        kind: &str,
+        user_profile: bool,
+    ) -> Result<MemoryEntry, MemoryError> {
+        if reader.audience == MemoryAudience::Role && target == MemoryScope::Global {
+            return Err(MemoryError::ScopeNotPermitted(
+                "role agents cannot write global memory; request a publish_global grant".into(),
+            ));
+        }
+        let workspace_id = match target {
+            MemoryScope::Global => None,
+            MemoryScope::Project | MemoryScope::Session => Some(
+                reader
+                    .workspace_id
+                    .clone()
+                    .ok_or(MemoryError::MissingContext("workspace_id"))?,
+            ),
+        };
+        let session_id = match target {
+            MemoryScope::Session => Some(
+                reader
+                    .session_id
+                    .clone()
+                    .ok_or(MemoryError::MissingContext("session_id"))?,
+            ),
+            _ => None,
+        };
+        let role_id = match reader.audience {
+            MemoryAudience::Role => reader.role_id.clone(),
+            _ => None,
+        };
+        Ok(self
+            .insert_entry(
+                target,
+                workspace_id,
+                session_id,
+                role_id,
+                content,
+                source_session_id,
+                tags,
+                kind,
+                user_profile,
+            )
+            .await?)
+    }
+
+    /// Shared insert path: applies the per-scope retention window (ADR-0048 §4)
+    /// and enqueues background embedding (ADR-0044 P1).
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_entry(
+        &self,
+        scope: MemoryScope,
+        workspace_id: Option<String>,
+        session_id: Option<String>,
+        role_id: Option<String>,
+        content: String,
+        source_session_id: Option<String>,
+        tags: Vec<String>,
+        kind: &str,
+        user_profile: bool,
+    ) -> Result<MemoryEntry, StoreError> {
         let now = domain::now_ms();
         let entry = MemoryEntry {
             id: domain::new_id(),
@@ -211,26 +324,34 @@ impl MemoryService {
             layer: if user_profile { "semantic" } else { "episodic" }.to_string(),
             valid_from: now,
             valid_to: None,
+            scope,
+            workspace_id,
+            session_id,
+            origin_memory_id: None,
+            grant_id: None,
+            last_recalled_at: None,
+            invalidated_at: None,
         };
         let policy_override = self.memory_policy.clone();
         self.with_db({
             let entry = entry.clone();
             move |c| -> Result<(), StoreError> {
                 repos::memory::insert(c, &entry)?;
-                // Retention: soft-retire entries older than the policy's
-                // window instead of deleting them (ADR-0043 P3 — bitemporal
-                // history must stay answerable). The policy is read live from
-                // app_settings so settings changes take effect without a
-                // restart (ADR 0019 decision 4).
-                let retention_days = policy_override
-                    .map(|p| p.retention_days)
-                    .unwrap_or_else(|| load_memory_policy(c).retention_days);
-                let cutoff = domain::now_ms() - (retention_days as i64) * 86_400_000;
-                let _ = repos::memory::retire_before(c, cutoff);
-                // Bound storage: purge rows invalid for a long time (the
-                // retention window plus a 30-day grace period).
-                let purge_cutoff = cutoff - 30 * 86_400_000;
-                let _ = repos::memory::purge_invalidated_before(c, purge_cutoff);
+                // Retention is per scope; 0 days (global by default) means
+                // "never auto-retire" — only bitemporal invalidation or an
+                // explicit user erasure can close such a row.
+                let policy = policy_override
+                    .clone()
+                    .unwrap_or_else(|| load_memory_policy(c));
+                let retention_days = policy.retention_days_for(entry.scope);
+                if retention_days > 0 {
+                    let cutoff = domain::now_ms() - (retention_days as i64) * 86_400_000;
+                    let _ = repos::memory::retire_before_scope(c, entry.scope, cutoff);
+                    // Bound storage: purge rows invalid for a long time (the
+                    // retention window plus a 30-day grace period).
+                    let purge_cutoff = cutoff - 30 * 86_400_000;
+                    let _ = repos::memory::purge_invalidated_before(c, purge_cutoff);
+                }
                 Ok(())
             }
         })
@@ -253,12 +374,7 @@ impl MemoryService {
         Ok(entry)
     }
 
-    /// Keyword + tag retrieval for context injection.
-    /// Dispatches based on `memory_policy.retrieval` (ADR-0044):
-    /// - `Keyword` → LIKE-based `search`
-    /// - `Semantic` → vector channel, degrading to FTS when the endpoint is
-    ///   unavailable
-    /// - `Hybrid` → FTS + vector via reciprocal-rank fusion
+    /// Pre-0048 recall: no scope predicate, only the legacy role rule.
     pub async fn recall(
         &self,
         keyword: Option<String>,
@@ -266,24 +382,72 @@ impl MemoryService {
         role_id: Option<String>,
         limit: u32,
     ) -> Result<Vec<MemoryEntry>, StoreError> {
+        self.recall_with_filter(&MemoryFilter::legacy(role_id), keyword, tag, limit)
+            .await
+    }
+
+    /// Scope-aware recall (ADR-0048 §2): the global / project / session
+    /// ladder comes from the reader, then results are re-ranked by recency
+    /// decay (D12).
+    pub async fn recall_scoped(
+        &self,
+        reader: &MemoryReader,
+        keyword: Option<String>,
+        tag: Option<String>,
+        limit: u32,
+    ) -> Result<Vec<MemoryEntry>, MemoryError> {
+        Ok(self
+            .recall_with_filter(&MemoryFilter::for_reader(reader), keyword, tag, limit)
+            .await?)
+    }
+
+    /// Keyword + tag retrieval for context injection.
+    /// Dispatches based on `memory_policy.retrieval` (ADR-0044):
+    /// - `Keyword` → LIKE-based `search`
+    /// - `Semantic` → vector channel, degrading to FTS when the endpoint is
+    ///   unavailable
+    /// - `Hybrid` → FTS + vector via reciprocal-rank fusion
+    async fn recall_with_filter(
+        &self,
+        filter: &MemoryFilter,
+        keyword: Option<String>,
+        tag: Option<String>,
+        limit: u32,
+    ) -> Result<Vec<MemoryEntry>, StoreError> {
         let policy = self.effective_policy().await;
+        // ADR-0048 D12: decay is evaluated on an hour bucket so the same
+        // query yields the same byte sequence within one hour (ADR-0044 K6).
+        let now_bucket = decay_bucket(domain::now_ms());
+
         if matches!(policy.retrieval, RetrievalStrategy::Keyword) {
             let first_word = keyword
                 .as_deref()
                 .and_then(|s| s.split_whitespace().next())
                 .map(str::to_string);
-            let role = role_id.clone();
-            return self
+            let filter_db = filter.clone();
+            let hits = self
                 .with_db(move |c| {
-                    repos::memory::search(
+                    repos::memory::search_scoped(
                         c,
                         first_word.as_deref(),
                         tag.as_deref(),
-                        role.as_deref(),
+                        &filter_db,
                         limit,
                     )
                 })
-                .await;
+                .await?;
+            let hits = rerank_by_decay(hits, &policy, now_bucket, limit);
+            self.touch_recalled(&hits).await;
+            self.emit(
+                "memory.recall",
+                serde_json::json!({
+                    "channel": "like",
+                    "hits": hits.len(),
+                    "fallback_reason": serde_json::Value::Null,
+                }),
+            )
+            .await;
+            return Ok(hits);
         }
 
         // Query embedding first: it is the only step that leaves the machine,
@@ -314,20 +478,21 @@ impl MemoryService {
         let rrf_k = policy.hybrid_rrf_k;
         let min_similarity = policy.min_similarity;
         let keyword_for_db = keyword.clone();
-        let role_for_db = role_id.clone();
+        let filter_for_db = filter.clone();
         let query_for_db = query_vector.clone();
+        let tag_for_db = tag.clone();
 
         let results = self
             .with_db(move |c| -> Result<Vec<MemoryEntry>, StoreError> {
                 let fts = match keyword_for_db.as_deref().map(str::trim) {
                     Some(q) if !q.is_empty() => {
-                        repos::memory::search_fts(c, q, role_for_db.as_deref(), top_k)?
+                        repos::memory::search_fts_scoped(c, q, &filter_for_db, top_k)?
                     }
-                    _ => repos::memory::search(
+                    _ => repos::memory::search_scoped(
                         c,
                         None,
-                        tag.as_deref(),
-                        role_for_db.as_deref(),
+                        tag_for_db.as_deref(),
+                        &filter_for_db,
                         top_k,
                     )?
                     .into_iter()
@@ -336,11 +501,11 @@ impl MemoryService {
                 };
                 let vector = match (&query_for_db, strategy) {
                     (Some(query), RetrievalStrategy::Semantic | RetrievalStrategy::Hybrid) => {
-                        repos::memory::search_vector(
+                        repos::memory::search_vector_scoped(
                             c,
                             &model_id,
                             query,
-                            role_for_db.as_deref(),
+                            &filter_for_db,
                             min_similarity,
                             top_k,
                         )?
@@ -379,16 +544,89 @@ impl MemoryService {
             (true, RetrievalStrategy::Hybrid) => "hybrid",
             (true, RetrievalStrategy::Keyword) => "fts",
         };
+        let hits = rerank_by_decay(results, &policy, now_bucket, limit);
+        self.touch_recalled(&hits).await;
         self.emit(
             "memory.recall",
             serde_json::json!({
                 "channel": channel,
-                "hits": results.len(),
+                "hits": hits.len(),
                 "fallback_reason": fallback,
             }),
         )
         .await;
-        Ok(results)
+        Ok(hits)
+    }
+
+    /// Best-effort recall refresh (ADR-0048 D12): only the rows that actually
+    /// reach the context move their decay anchor, and a failed write never
+    /// fails the recall.
+    async fn touch_recalled(&self, entries: &[MemoryEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+        let now = domain::now_ms();
+        let _ = self
+            .with_db(move |c| repos::memory::touch_recalled(c, &ids, now))
+            .await;
+    }
+
+    /// Bitemporal invalidation (ADR-0048 D13): world-time end of truth plus
+    /// the system time it was noticed. Used by the turn-end memory writer.
+    pub async fn invalidate_bitemporal(
+        &self,
+        id: String,
+        valid_to: i64,
+        invalidated_at: i64,
+    ) -> Result<bool, StoreError> {
+        self.with_db(move |c| {
+            repos::memory::invalidate_bitemporal(c, &id, valid_to, invalidated_at)
+        })
+        .await
+    }
+
+    /// Lists rows behind an explicit filter (settings-panel scope filter).
+    /// Unlike `list_scoped` the caller supplies the predicate, so this stays
+    /// for UI surfaces that are not an agent identity.
+    pub async fn list_filtered(
+        &self,
+        filter: MemoryFilter,
+        limit: u32,
+    ) -> Result<Vec<MemoryEntry>, StoreError> {
+        self.with_db(move |c| repos::memory::list_scoped(c, &filter, limit))
+            .await
+    }
+
+    /// Scope-aware list (ADR-0048 §2).
+    pub async fn list_scoped(
+        &self,
+        reader: &MemoryReader,
+        limit: u32,
+    ) -> Result<Vec<MemoryEntry>, MemoryError> {
+        let filter = MemoryFilter::for_reader(reader);
+        Ok(self
+            .with_db(move |c| repos::memory::list_scoped(c, &filter, limit))
+            .await?)
+    }
+
+    /// Scope-aware invalidate: a row outside the reader's view cannot be
+    /// invalidated (no id guessing across scopes).
+    pub async fn invalidate_scoped(
+        &self,
+        reader: &MemoryReader,
+        id: String,
+    ) -> Result<bool, MemoryError> {
+        let filter = MemoryFilter::for_reader(reader);
+        let now = domain::now_ms();
+        Ok(self
+            .with_db(move |c| {
+                if repos::memory::get_visible(c, &id, &filter)?.is_none() {
+                    return Ok(false);
+                }
+                repos::memory::invalidate(c, &id, now)
+            })
+            .await?)
     }
 
     pub async fn user_profile(&self) -> Result<Vec<MemoryEntry>, StoreError> {
@@ -507,6 +745,55 @@ impl MemoryService {
         }
         Ok(report)
     }
+}
+
+/// Hour-bucket quantization for decay (ADR-0048 D12 / ADR-0044 K6).
+fn decay_bucket(now_ms: i64) -> i64 {
+    now_ms - now_ms.rem_euclid(3_600_000)
+}
+
+/// Exponential decay weight; the anchor is the last recall, falling back to
+/// the creation time. `half_life_hours == 0` disables decay.
+fn decay_weight(entry: &MemoryEntry, now_bucket_ms: i64, half_life_hours: u32) -> f64 {
+    if half_life_hours == 0 {
+        return 1.0;
+    }
+    let anchor = entry.last_recalled_at.unwrap_or(entry.created_at);
+    let age_hours = (now_bucket_ms - anchor).max(0) as f64 / 3_600_000.0;
+    0.5_f64.powf(age_hours / half_life_hours as f64)
+}
+
+/// Re-ranks a relevance-ordered candidate list by recency decay. Channel
+/// scores are already normalized away by RRF / FTS ranking, so position is the
+/// relevance proxy: `score = normalized_position × decay`. Ties break by scope
+/// specificity (session > project > global), then recency, then id — fully
+/// deterministic for a given input.
+fn rerank_by_decay(
+    entries: Vec<MemoryEntry>,
+    policy: &MemoryPolicy,
+    now_bucket_ms: i64,
+    limit: u32,
+) -> Vec<MemoryEntry> {
+    let n = entries.len().max(1) as f64;
+    let mut scored: Vec<(f64, MemoryEntry)> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let relevance = 1.0 - (i as f64 / n);
+            let score =
+                relevance * decay_weight(&entry, now_bucket_ms, policy.decay_half_life_hours);
+            (score, entry)
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.scope.specificity().cmp(&b.1.scope.specificity()))
+            .then_with(|| b.1.created_at.cmp(&a.1.created_at))
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    scored.truncate(limit as usize);
+    scored.into_iter().map(|(_, entry)| entry).collect()
 }
 
 fn migrations_ok(conn: &rusqlite::Connection) -> Result<(), StoreError> {
@@ -686,5 +973,336 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(service.embedding_coverage().await.unwrap(), (1, 0));
+    }
+    // ---- ADR-0048: scope visibility matrix --------------------------------
+
+    fn temp_service() -> (tempfile::TempDir, MemoryService) {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = MemoryService::new(dir.path().join("mem.db").to_string_lossy().to_string());
+        (dir, svc)
+    }
+
+    fn contents(entries: &[MemoryEntry]) -> Vec<String> {
+        entries.iter().map(|e| e.content.clone()).collect()
+    }
+
+    async fn seed_three_scopes(svc: &MemoryService, steward: &MemoryReader, role: &MemoryReader) {
+        svc.remember_scoped(
+            steward,
+            MemoryScope::Global,
+            "global fact".into(),
+            None,
+            vec![],
+            "note",
+            false,
+        )
+        .await
+        .unwrap();
+        svc.remember_scoped(
+            steward,
+            MemoryScope::Project,
+            "project fact".into(),
+            None,
+            vec![],
+            "note",
+            false,
+        )
+        .await
+        .unwrap();
+        svc.remember_scoped(
+            steward,
+            MemoryScope::Session,
+            "steward session fact".into(),
+            None,
+            vec![],
+            "note",
+            false,
+        )
+        .await
+        .unwrap();
+        svc.remember_scoped(
+            role,
+            MemoryScope::Session,
+            "role session fact".into(),
+            None,
+            vec![],
+            "note",
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn steward_reads_global_project_and_its_own_session() {
+        let (_dir, svc) = temp_service();
+        let steward = MemoryReader::steward("ws1", "steward-sess", "role_steward_main");
+        let role = MemoryReader::role("ws1", "sess-1", "role-a");
+        seed_three_scopes(&svc, &steward, &role).await;
+
+        let got = contents(&svc.list_scoped(&steward, 50).await.unwrap());
+        assert!(got.contains(&"global fact".to_string()));
+        assert!(got.contains(&"project fact".to_string()));
+        assert!(got.contains(&"steward session fact".to_string()));
+        // Another agent's private session stays invisible (D3 / decision 3).
+        assert!(!got.contains(&"role session fact".to_string()));
+    }
+
+    #[tokio::test]
+    async fn role_agent_reads_project_and_own_session_only() {
+        let (_dir, svc) = temp_service();
+        let steward = MemoryReader::steward("ws1", "steward-sess", "role_steward_main");
+        let role = MemoryReader::role("ws1", "sess-1", "role-a");
+        seed_three_scopes(&svc, &steward, &role).await;
+
+        let got = contents(&svc.list_scoped(&role, 50).await.unwrap());
+        assert!(got.contains(&"project fact".to_string()));
+        assert!(got.contains(&"role session fact".to_string()));
+        assert!(
+            !got.contains(&"global fact".to_string()),
+            "global is steward-only (D2)"
+        );
+        assert!(!got.contains(&"steward session fact".to_string()));
+    }
+
+    #[tokio::test]
+    async fn role_agent_in_another_workspace_sees_nothing() {
+        let (_dir, svc) = temp_service();
+        let steward = MemoryReader::steward("ws1", "steward-sess", "role_steward_main");
+        let role = MemoryReader::role("ws1", "sess-1", "role-a");
+        seed_three_scopes(&svc, &steward, &role).await;
+
+        let outsider = MemoryReader::role("ws2", "sess-9", "role-a");
+        assert!(svc.list_scoped(&outsider, 50).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn role_agent_cannot_write_global_memory() {
+        let (_dir, svc) = temp_service();
+        let role = MemoryReader::role("ws1", "sess-1", "role-a");
+        let err = svc
+            .remember_scoped(
+                &role,
+                MemoryScope::Global,
+                "wants to be global".into(),
+                None,
+                vec![],
+                "note",
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MemoryError::ScopeNotPermitted(_)));
+    }
+
+    #[tokio::test]
+    async fn session_scope_requires_a_session_and_project_a_workspace() {
+        let (_dir, svc) = temp_service();
+        let no_session = MemoryReader {
+            audience: MemoryAudience::Role,
+            workspace_id: Some("ws1".into()),
+            session_id: None,
+            role_id: Some("role-a".into()),
+        };
+        let err = svc
+            .remember_scoped(
+                &no_session,
+                MemoryScope::Session,
+                "x".into(),
+                None,
+                vec![],
+                "note",
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MemoryError::MissingContext("session_id")));
+    }
+
+    #[tokio::test]
+    async fn recall_refreshes_the_decay_anchor() {
+        let (_dir, svc) = temp_service();
+        let role = MemoryReader::role("ws1", "sess-1", "role-a");
+        svc.remember_scoped(
+            &role,
+            MemoryScope::Session,
+            "rust fact".into(),
+            None,
+            vec![],
+            "note",
+            false,
+        )
+        .await
+        .unwrap();
+        let hits = svc
+            .recall_scoped(&role, Some("rust".into()), None, 5)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        let rows = svc.list_scoped(&role, 10).await.unwrap();
+        assert!(
+            rows[0].last_recalled_at.is_some(),
+            "top-k recall must move the decay anchor"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidate_is_scope_checked() {
+        let (_dir, svc) = temp_service();
+        let steward = MemoryReader::steward("ws1", "steward-sess", "role_steward_main");
+        let role = MemoryReader::role("ws1", "sess-1", "role-a");
+        let global = svc
+            .remember_scoped(
+                &steward,
+                MemoryScope::Global,
+                "global fact".into(),
+                None,
+                vec![],
+                "note",
+                false,
+            )
+            .await
+            .unwrap();
+        // A role agent cannot invalidate a row it cannot see.
+        assert!(!svc
+            .invalidate_scoped(&role, global.id.clone())
+            .await
+            .unwrap());
+        assert!(svc
+            .invalidate_scoped(&steward, global.id.clone())
+            .await
+            .unwrap());
+    }
+
+    async fn write_row(
+        svc: &MemoryService,
+        reader: &MemoryReader,
+        scope: MemoryScope,
+        content: &str,
+        kind: &str,
+    ) {
+        svc.remember_scoped(reader, scope, content.into(), None, vec![], kind, false)
+            .await
+            .unwrap();
+    }
+
+    async fn assert_visible(svc: &MemoryService, reader: MemoryReader, label: &str, want: &[&str]) {
+        let mut got = contents(&svc.list_scoped(&reader, 50).await.unwrap());
+        got.sort();
+        let mut want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        assert_eq!(got, want, "visibility mismatch for {label}");
+    }
+
+    /// Table-driven visibility matrix (ADR-0048 §2): audience × scope ×
+    /// role_id × workspace. One seeded dataset, five readers, exact sets.
+    #[tokio::test]
+    async fn visibility_matrix_table() {
+        let (_dir, svc) = temp_service();
+        let steward_ws1 = MemoryReader::steward("ws1", "steward-sess", "role_steward_main");
+        let steward_ws2 = MemoryReader::steward("ws2", "steward-sess-2", "role_steward_main");
+        let role_a_s1 = MemoryReader::role("ws1", "s1", "role-a");
+        let role_b_s1 = MemoryReader::role("ws1", "s1", "role-b");
+        let role_a_s2 = MemoryReader::role("ws1", "s2", "role-a");
+
+        write_row(&svc, &steward_ws1, MemoryScope::Global, "g", "note").await;
+        write_row(&svc, &steward_ws1, MemoryScope::Project, "p-shared", "note").await;
+        write_row(&svc, &role_a_s1, MemoryScope::Project, "p-a", "note").await;
+        write_row(&svc, &role_a_s1, MemoryScope::Session, "s1-a", "note").await;
+        write_row(&svc, &steward_ws2, MemoryScope::Project, "ws2-p", "note").await;
+        write_row(
+            &svc,
+            &steward_ws1,
+            MemoryScope::Project,
+            "setting",
+            "setting",
+        )
+        .await;
+
+        // Steward: global + own-workspace project, never another role's rows,
+        // never another session's session rows, never setting KV rows.
+        assert_visible(&svc, steward_ws1.clone(), "steward ws1", &["g", "p-shared"]).await;
+        // RoleAgent: project + own session only; no global (D2).
+        assert_visible(
+            &svc,
+            role_a_s1.clone(),
+            "role-a s1",
+            &["p-shared", "p-a", "s1-a"],
+        )
+        .await;
+        // Role private rows stay with their owner.
+        assert_visible(&svc, role_b_s1.clone(), "role-b s1", &["p-shared"]).await;
+        // Project rows are workspace-wide, session rows are not.
+        assert_visible(&svc, role_a_s2.clone(), "role-a s2", &["p-shared", "p-a"]).await;
+        // System path (cleanse / reflection / research) sees everything.
+        assert_visible(
+            &svc,
+            MemoryReader::system(),
+            "system",
+            &["g", "p-shared", "p-a", "s1-a", "ws2-p", "setting"],
+        )
+        .await;
+    }
+
+    #[test]
+    fn decay_bucket_is_stable_within_the_hour() {
+        assert_eq!(decay_bucket(3_600_000), 3_600_000);
+        assert_eq!(decay_bucket(3_600_000 + 3_599_999), 3_600_000);
+        assert_eq!(decay_bucket(7_200_000), 7_200_000);
+    }
+
+    fn decay_entry(id: &str, created: i64) -> MemoryEntry {
+        MemoryEntry {
+            id: id.into(),
+            content: id.into(),
+            source_session_id: None,
+            tags: vec![],
+            kind: "note".into(),
+            user_profile: false,
+            created_at: created,
+            updated_at: created,
+            role_id: None,
+            layer: "episodic".into(),
+            valid_from: created,
+            valid_to: None,
+            scope: MemoryScope::Project,
+            workspace_id: Some("ws1".into()),
+            session_id: None,
+            origin_memory_id: None,
+            grant_id: None,
+            last_recalled_at: None,
+            invalidated_at: None,
+        }
+    }
+
+    #[test]
+    fn decay_promotes_recent_rows_over_equally_ranked_stale_ones() {
+        let now = 100 * 3_600_000;
+        let policy = MemoryPolicy {
+            decay_half_life_hours: 1,
+            ..MemoryPolicy::default()
+        };
+        // Stale row is ranked first by the retrieval channel; decay must flip it.
+        let ranked = vec![
+            decay_entry("stale", now - 72 * 3_600_000),
+            decay_entry("fresh", now),
+        ];
+        let out = rerank_by_decay(ranked, &policy, now, 2);
+        assert_eq!(out[0].id, "fresh");
+    }
+
+    #[test]
+    fn zero_half_life_disables_decay() {
+        let now = 100 * 3_600_000;
+        let policy = MemoryPolicy {
+            decay_half_life_hours: 0,
+            ..MemoryPolicy::default()
+        };
+        let ranked = vec![
+            decay_entry("first", now - 72 * 3_600_000),
+            decay_entry("second", now),
+        ];
+        let out = rerank_by_decay(ranked, &policy, now, 2);
+        assert_eq!(out[0].id, "first", "relevance order preserved");
     }
 }

@@ -264,6 +264,42 @@ pub async fn run(
     .await
 }
 
+/// Builds the steward's memory digest for this turn (ADR-0048 P2).
+///
+/// Reader = steward identity, so the ladder is global + this workspace's
+/// project rows + this session's rows; other agents' private rows stay out.
+async fn steward_memory_digest(
+    db_path: &Arc<str>,
+    workspace_id: &str,
+    session_id: &str,
+    user_message: &str,
+) -> Option<String> {
+    let mem = crate::plugins::MemoryService::new(Arc::clone(db_path));
+    let reader = crate::domain::MemoryReader::steward(
+        workspace_id.to_string(),
+        session_id.to_string(),
+        super::settings::STEWARD_MAIN_ROLE_ID,
+    );
+    let keyword = {
+        let words: Vec<&str> = user_message.split_whitespace().take(3).collect();
+        if words.is_empty() {
+            None
+        } else {
+            Some(words.join(" "))
+        }
+    };
+    let hits = mem.recall_scoped(&reader, keyword, None, 5).await.ok()?;
+    if hits.is_empty() {
+        return None;
+    }
+    let digest = hits
+        .iter()
+        .map(|m| format!("- [{}] {}", m.scope.as_str(), m.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!("Relevant long-term memories:\n{digest}"))
+}
+
 /// Runs the steward agent loop with an explicit configuration (tests,
 /// overrides).
 #[allow(clippy::too_many_arguments)]
@@ -288,9 +324,13 @@ pub async fn run_with_config(
     // Snapshot failure degrades to a note (spec 5.1.3-2) — never interrupts.
     // ADR-0043: the note rides on the user message (volatile tail), not the
     // system prompt, so a transient DB hiccup cannot invalidate the cache.
-    let snapshot_unavailable = snapshot::read(Arc::clone(&db_path), &input.workspace_id)
-        .await
-        .is_err();
+    let snapshot_unavailable = snapshot::read(
+        Arc::clone(&db_path),
+        &input.workspace_id,
+        Some(&input.session_id),
+    )
+    .await
+    .is_err();
     let mut system_prompt = String::new();
     if let Some(soul) = soul {
         system_prompt.push_str(soul);
@@ -312,6 +352,20 @@ pub async fn run_with_config(
     // since then and is the only region the prune pipeline may rewrite.
     let mut sent: Vec<ChatMessage> = Vec::new();
     let mut pending: Vec<ChatMessage> = input.history;
+    // ADR-0048 P2: scoped memory recall for the steward. The digest is appended
+    // to the volatile tail (pending), never the frozen system prompt — the
+    // cache-first invariant of ADR-0043 §1 forbids query-dependent bytes in the
+    // prefix.
+    if let Some(digest) = steward_memory_digest(
+        &db_path,
+        &input.workspace_id,
+        &input.session_id,
+        &input.user_message,
+    )
+    .await
+    {
+        pending.push(ChatMessage::system(digest));
+    }
     if input.image_parts.is_empty() {
         pending.push(ChatMessage::user(user_content));
     } else {
@@ -1694,5 +1748,46 @@ mod tests {
         assert!(evts.is_empty(), "no compaction on a short conversation");
         let requests = fake.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
+    }
+    /// ADR-0048 P2: the steward digest covers its own session + project scope
+    /// and never leaks another session's rows.
+    #[tokio::test]
+    async fn memory_digest_covers_its_scopes_only() {
+        use crate::domain::{MemoryReader, MemoryScope};
+        let db_path = db_path().await;
+        let mem = crate::plugins::MemoryService::new(Arc::clone(&db_path));
+        let seed = |session: &'static str, text: &'static str| {
+            let mem = mem.clone();
+            async move {
+                let reader = MemoryReader::steward(
+                    "ws1",
+                    session,
+                    crate::steward::settings::STEWARD_MAIN_ROLE_ID,
+                );
+                mem.remember_scoped(
+                    &reader,
+                    MemoryScope::Session,
+                    text.into(),
+                    None,
+                    vec![],
+                    "note",
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+        };
+        seed("sess-1", "how to install deps for this chat").await;
+        seed("sess-2", "how to install deps elsewhere").await;
+
+        let digest = steward_memory_digest(&db_path, "ws1", "sess-1", "how do we install deps")
+            .await
+            .expect("digest");
+        assert!(digest.starts_with("Relevant long-term memories:"));
+        assert!(digest.contains("for this chat"));
+        assert!(
+            !digest.contains("elsewhere"),
+            "another session's rows must stay invisible"
+        );
     }
 }

@@ -44,7 +44,6 @@ pub async fn ensure_dev_team_singleton(db_path: Arc<str>) -> Result<DevTeam, Ste
                 let ai = StewardAi {
                     id: id.clone(),
                     ready: false,
-                    online_authorized: false,
                     created_at: now_ms(),
                 };
                 steward::upsert_steward_ai(&tx, &ai)?;
@@ -167,7 +166,6 @@ fn ensure_dev_team_singleton_inner(tx: &rusqlite::Connection) -> Result<DevTeam,
             let ai = StewardAi {
                 id: id.clone(),
                 ready: false,
-                online_authorized: false,
                 created_at: now_ms(),
             };
             steward::upsert_steward_ai(tx, &ai)?;

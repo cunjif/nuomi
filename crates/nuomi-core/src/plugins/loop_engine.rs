@@ -56,6 +56,10 @@ pub struct LoopConfig {
     /// so the shell bridge can route it onto `event://session/{id}`
     /// (ADR-0002 session topics require a `sessionId` in the payload).
     pub session_id: Option<String>,
+    /// Workspace the session belongs to (ADR-0048 P1): together with
+    /// `session_id` + `role_id` it forms the scoped memory reader, and it is
+    /// forwarded to tools so memory writes land in the right project.
+    pub workspace_id: Option<String>,
     /// Live transcript mirror (ADR-0047 D3). When set, the loop copies its
     /// transcript into this slot at step boundaries, so a side question can
     /// read this turn's tool rounds before they are persisted.
@@ -72,6 +76,7 @@ impl Default for LoopConfig {
             cache_scope: None,
             external_session_id: None,
             session_id: None,
+            workspace_id: None,
             live_transcript: None,
         }
     }
@@ -448,7 +453,7 @@ impl LoopEngine {
             db_path: db_path.clone(),
             secrets,
             session_id: Some(session_id.clone()),
-            workspace_id: None,
+            workspace_id: self.config.workspace_id.clone(),
             role_id: self.config.role_id.clone(),
             bus: Some(ctx.bus()),
             budget: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -647,15 +652,38 @@ impl LoopEngine {
                     Some(words.join(" "))
                 }
             };
-            if let Ok(hits) = mem
-                .recall(
-                    keyword,
-                    self.config.memory_tag.clone(),
-                    self.config.role_id.clone(),
-                    5,
-                )
-                .await
-            {
+            // ADR-0048: with a full identity (workspace + session + role) the
+            // read is scope-filtered; otherwise the pre-0048 rule applies
+            // (headless runs and tests keep their behaviour).
+            let scoped = match (
+                self.config.workspace_id.clone(),
+                self.config.session_id.clone(),
+                self.config.role_id.clone(),
+            ) {
+                (Some(ws), Some(sid), Some(rid)) => {
+                    Some(crate::domain::MemoryReader::role(ws, sid, rid))
+                }
+                _ => None,
+            };
+            let hits_result = match &scoped {
+                Some(reader) => mem
+                    .recall_scoped(reader, keyword, self.config.memory_tag.clone(), 5)
+                    .await
+                    .map_err(|e| crate::store::StoreError::NotFound {
+                        entity: "memory",
+                        id: e.to_string(),
+                    }),
+                None => {
+                    mem.recall(
+                        keyword,
+                        self.config.memory_tag.clone(),
+                        self.config.role_id.clone(),
+                        5,
+                    )
+                    .await
+                }
+            };
+            if let Ok(hits) = hits_result {
                 if !hits.is_empty() {
                     let digest = hits
                         .iter()
@@ -1301,6 +1329,7 @@ mod tests {
                 cache_scope: None,
                 external_session_id: None,
                 session_id: None,
+                workspace_id: None,
                 live_transcript: None,
             },
         );
@@ -1489,7 +1518,10 @@ mod tests {
         let tools = ToolRegistry::new();
         tools.register(Arc::new(AddTool)).await.unwrap();
 
-        let result = engine.run(&ctx, &tools, None, None, "compute 1+2").await.unwrap();
+        let result = engine
+            .run(&ctx, &tools, None, None, "compute 1+2")
+            .await
+            .unwrap();
         assert_eq!(result.final_text, "answer");
 
         let mirrored = mirror

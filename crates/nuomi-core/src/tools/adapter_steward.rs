@@ -39,10 +39,14 @@ pub async fn register_builtins(
 /// T0.3 annotation table for the built-in steward tools.
 pub fn steward_annotations(name: &str) -> ToolAnnotations {
     let (read_only, destructive, idempotent, timeout_ms) = match name {
-        "read_app_state" | "list_schedules" | "list_tasks" | "read_artifact" => {
+        "read_app_state" | "list_schedules" | "list_tasks" | "read_artifact" | "memory_recall" => {
             (true, false, true, 5_000)
         }
-        "propose_config_change" | "propose_team_dispatch" => (false, false, false, 10_000),
+        "propose_config_change" | "propose_team_dispatch" | "memory_dispatch" => {
+            (false, false, false, 10_000)
+        }
+        // Approving a global-memory request changes app-wide truth: fail closed.
+        "memory_grant_decide" => (false, true, false, 10_000),
         "trigger_evolution" => (false, true, false, 15_000),
         "create_background_task" => (false, true, false, 10_000),
         "dispatch_task_now" => (false, true, false, 20_000),
@@ -277,13 +281,13 @@ mod tests {
     #[tokio::test]
     async fn adapted_builtins_match_the_steward_registry() {
         let adapted = adapted_builtins();
-        assert_eq!(adapted.len(), 9);
+        assert_eq!(adapted.len(), 12);
         let steward = crate::steward::tools::StewardToolRegistry::with_builtin_tools();
         assert_eq!(adapted.len(), steward.names().len());
 
         let registry = crate::plugins::tools::ToolRegistry::new();
         register_builtins(&registry).await.unwrap();
-        assert_eq!(registry.defs_for(&[]).await.len(), 9);
+        assert_eq!(registry.defs_for(&[]).await.len(), 12);
 
         for tool in &adapted {
             let descriptor = tool.descriptor();

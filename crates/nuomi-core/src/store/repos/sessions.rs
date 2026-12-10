@@ -444,6 +444,21 @@ pub fn list_all(conn: &Connection, limit: u32) -> Result<Vec<Session>, StoreErro
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// The workspace a session belongs to (ADR-0048 P1): memory readers need it
+/// to build a scoped filter from a session id alone.
+pub fn workspace_id_of(conn: &Connection, session_id: &str) -> Result<String, StoreError> {
+    conn.query_row(
+        "SELECT workspace_id FROM sessions WHERE id = ?1",
+        params![session_id],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| StoreError::NotFound {
+        entity: "session",
+        id: session_id.to_string(),
+    })
+}
+
 /// Sets the workspace isolation id on a session (used after `insert` to bind
 /// a new session to the currently active workspace).
 pub fn set_workspace_id(

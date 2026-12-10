@@ -19,6 +19,14 @@ pub const MAX_OPEN_WORKSPACES_KEY: &str = "max_open_workspaces";
 /// Recent list capacity override (default: 20).
 pub const RECENT_LIST_CAPACITY_KEY: &str = "recent_list_capacity";
 
+/// Sensitive-tool policy for the approval gate (JSON array of patterns).
+/// Moved out of `memory_entries` by ADR-0048 D6.
+pub const APPROVAL_SENSITIVE_TOOLS: &str = "approval.sensitive_tools";
+
+/// Persistent online-learning authorization switch (`"true"`/`"false"`).
+/// Moved out of `memory_entries` by ADR-0048 D6.
+pub const EVOLUTION_ONLINE_AUTHORIZED: &str = "evolution.online_authorized";
+
 /// View scope preference keys for per-surface "focused / all" toggle.
 pub const VIEW_SCOPE_BOARD: &str = "view_scope.board";
 pub const VIEW_SCOPE_APPROVALS: &str = "view_scope.approvals";

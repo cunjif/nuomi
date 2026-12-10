@@ -711,8 +711,8 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO steward_ai (id, ready, online_authorized, created_at)
-             VALUES ('sai1', 1, 0, 1)",
+            "INSERT INTO steward_ai (id, ready, created_at)
+             VALUES ('sai1', 1, 1)",
             [],
         )
         .unwrap();
@@ -896,8 +896,8 @@ mod tests {
             )
             .unwrap();
             db.0.execute(
-                "INSERT INTO steward_ai (id, ready, online_authorized, created_at)
-                 VALUES ('sai1', 1, 0, 1)",
+                "INSERT INTO steward_ai (id, ready, created_at)
+                 VALUES ('sai1', 1, 1)",
                 [],
             )
             .unwrap();
@@ -951,8 +951,8 @@ mod tests {
             )
             .unwrap();
             db.0.execute(
-                "INSERT INTO steward_ai (id, ready, online_authorized, created_at)
-                 VALUES ('sai1', 1, 0, 1)",
+                "INSERT INTO steward_ai (id, ready, created_at)
+                 VALUES ('sai1', 1, 1)",
                 [],
             )
             .unwrap();
@@ -996,8 +996,8 @@ mod tests {
             )
             .unwrap();
             db.0.execute(
-                "INSERT INTO steward_ai (id, ready, online_authorized, created_at)
-                 VALUES ('sai1', 1, 0, 1)",
+                "INSERT INTO steward_ai (id, ready, created_at)
+                 VALUES ('sai1', 1, 1)",
                 [],
             )
             .unwrap();
@@ -1050,8 +1050,8 @@ mod tests {
             )
             .unwrap();
             db.0.execute(
-                "INSERT INTO steward_ai (id, ready, online_authorized, created_at)
-                 VALUES ('sai1', 1, 0, 1)",
+                "INSERT INTO steward_ai (id, ready, created_at)
+                 VALUES ('sai1', 1, 1)",
                 [],
             )
             .unwrap();
@@ -1098,8 +1098,8 @@ mod tests {
         )
         .unwrap();
         db.0.execute(
-            "INSERT INTO steward_ai (id, ready, online_authorized, created_at)
-             VALUES ('sai1', 1, 0, 1)",
+            "INSERT INTO steward_ai (id, ready, created_at)
+             VALUES ('sai1', 1, 1)",
             [],
         )
         .unwrap();

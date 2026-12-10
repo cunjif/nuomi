@@ -1,15 +1,178 @@
-//! Long-term memory repository (keyword / structured retrieval; vector later).
+//! Long-term memory repository (keyword / structured / vector retrieval).
+//!
+//! ADR-0048: every read goes through a [`MemoryFilter`] derived from a
+//! [`crate::domain::MemoryReader`] — scope (global / project / session),
+//! workspace, session and the legacy per-role rule are pushed into SQL in one
+//! place (`push_filter`), so a caller cannot widen its own view by argument
+//! choice. The un-suffixed functions are the pre-0048 compatibility surface:
+//! they build `MemoryFilter::legacy(..)`, which keeps the historical
+//! `role_id` semantics and is retired by the P1 caller rewiring.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::domain::MemoryEntry;
+use crate::domain::{MemoryAudience, MemoryEntry, MemoryReader, MemoryScope};
 use crate::store::StoreError;
 
+const COLUMNS: &str = "id, content, source_session_id, tags, kind, user_profile, \
+     created_at, updated_at, role_id, layer, valid_from, valid_to, \
+     scope, workspace_id, session_id, origin_memory_id, grant_id, \
+     last_recalled_at, invalidated_at";
+
+const COLUMNS_M: &str = "m.id, m.content, m.source_session_id, m.tags, m.kind, m.user_profile, \
+     m.created_at, m.updated_at, m.role_id, m.layer, m.valid_from, m.valid_to, \
+     m.scope, m.workspace_id, m.session_id, m.origin_memory_id, m.grant_id, \
+     m.last_recalled_at, m.invalidated_at";
+
+/// Role predicate mode for a memory query.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RoleFilter {
+    /// No role predicate at all (system paths / pre-0048 no-filter reads).
+    #[default]
+    Any,
+    /// `role_id = ? OR role_id IS NULL` for `Some`; `role_id IS NULL` for
+    /// `None` (a reader with no role only sees shared rows).
+    GlobalOr(Option<String>),
+}
+
+/// SQL-level memory filter (ADR-0048 §2).
+///
+/// Every dimension is optional so that `Default` reproduces the pre-0048
+/// "no predicate" behaviour for system paths.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryFilter {
+    /// `None` = no scope predicate (system / pre-0048 compat).
+    pub scopes: Option<Vec<MemoryScope>>,
+    /// `workspace_id IS NULL OR workspace_id = ?` — global rows have no
+    /// workspace, so a `Some` value must still admit them.
+    pub workspace_id: Option<String>,
+    /// `session_id IS NULL OR session_id = ?` — same reasoning.
+    pub session_id: Option<String>,
+    pub role: RoleFilter,
+    /// Excludes `kind='setting'` KV leftovers (ADR-0048 §5).
+    pub exclude_settings: bool,
+}
+
+impl MemoryFilter {
+    /// Unfiltered system access.
+    pub fn system() -> Self {
+        Self::default()
+    }
+
+    /// Pre-0048 semantics: no scope predicate, only the role rule.
+    pub fn legacy(role_id: Option<String>) -> Self {
+        Self {
+            role: match role_id {
+                Some(rid) => RoleFilter::GlobalOr(Some(rid)),
+                None => RoleFilter::Any,
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Derives the predicate ladder from a reader identity.
+    pub fn for_reader(reader: &MemoryReader) -> Self {
+        match reader.audience {
+            MemoryAudience::System => Self::default(),
+            MemoryAudience::Steward => Self {
+                scopes: Some(vec![
+                    MemoryScope::Global,
+                    MemoryScope::Project,
+                    MemoryScope::Session,
+                ]),
+                workspace_id: reader.workspace_id.clone(),
+                session_id: reader.session_id.clone(),
+                role: RoleFilter::GlobalOr(reader.role_id.clone()),
+                exclude_settings: true,
+            },
+            MemoryAudience::Role => Self {
+                scopes: Some(vec![MemoryScope::Project, MemoryScope::Session]),
+                workspace_id: reader.workspace_id.clone(),
+                session_id: reader.session_id.clone(),
+                role: RoleFilter::GlobalOr(reader.role_id.clone()),
+                exclude_settings: true,
+            },
+        }
+    }
+}
+
+/// Appends the filter predicates to `sql` and the matching binds in order.
+/// `prefix` is `""` for un-aliased queries and `"m."` for joined ones.
+fn push_filter(
+    sql: &mut String,
+    binds: &mut Vec<Box<dyn rusqlite::ToSql>>,
+    filter: &MemoryFilter,
+    prefix: &str,
+) {
+    if let Some(scopes) = &filter.scopes {
+        sql.push_str(&format!(" AND {prefix}scope IN ("));
+        for (i, scope) in scopes.iter().enumerate() {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+            binds.push(Box::new(scope.as_str().to_string()));
+        }
+        sql.push(')');
+    }
+    if let Some(ws) = &filter.workspace_id {
+        sql.push_str(&format!(
+            " AND ({prefix}workspace_id IS NULL OR {prefix}workspace_id = ?)"
+        ));
+        binds.push(Box::new(ws.clone()));
+    }
+    if let Some(sid) = &filter.session_id {
+        sql.push_str(&format!(
+            " AND ({prefix}session_id IS NULL OR {prefix}session_id = ?)"
+        ));
+        binds.push(Box::new(sid.clone()));
+    }
+    match &filter.role {
+        RoleFilter::Any => {}
+        RoleFilter::GlobalOr(None) => {
+            sql.push_str(&format!(" AND {prefix}role_id IS NULL"));
+        }
+        RoleFilter::GlobalOr(Some(rid)) => {
+            sql.push_str(&format!(
+                " AND ({prefix}role_id = ? OR {prefix}role_id IS NULL)"
+            ));
+            binds.push(Box::new(rid.clone()));
+        }
+    }
+    if filter.exclude_settings {
+        sql.push_str(&format!(" AND {prefix}kind <> 'setting'"));
+    }
+}
+
+/// Enforces the scope invariants of ADR-0048 §1 before every insert.
+fn validate_scope_invariants(m: &MemoryEntry) -> Result<(), StoreError> {
+    let ok = match m.scope {
+        MemoryScope::Global => m.workspace_id.is_none() && m.session_id.is_none(),
+        MemoryScope::Project => m.workspace_id.is_some() && m.session_id.is_none(),
+        MemoryScope::Session => m.workspace_id.is_some() && m.session_id.is_some(),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(StoreError::Conflict {
+            entity: "memory_entry",
+            id: m.id.clone(),
+            expected: format!(
+                "scope {:?} requires workspace_id={:?}, session_id={:?}",
+                m.scope, m.workspace_id, m.session_id
+            ),
+        })
+    }
+}
+
 pub fn insert(conn: &Connection, m: &MemoryEntry) -> Result<(), StoreError> {
+    validate_scope_invariants(m)?;
     conn.execute(
         "INSERT INTO memory_entries
-         (id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id, layer, valid_from, valid_to)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         (id, content, source_session_id, tags, kind, user_profile, created_at, updated_at,
+          role_id, layer, valid_from, valid_to,
+          scope, workspace_id, session_id, origin_memory_id, grant_id,
+          last_recalled_at, invalidated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             m.id,
             m.content,
@@ -22,15 +185,21 @@ pub fn insert(conn: &Connection, m: &MemoryEntry) -> Result<(), StoreError> {
             m.role_id,
             m.layer,
             m.valid_from,
-            m.valid_to
+            m.valid_to,
+            m.scope.as_str(),
+            m.workspace_id,
+            m.session_id,
+            m.origin_memory_id,
+            m.grant_id,
+            m.last_recalled_at,
+            m.invalidated_at
         ],
     )?;
     Ok(())
 }
 
-/// Keyword search across content with optional tag + role_id filter.
-/// Matches are ranked by recency (newest first).
-/// When `role_id` is Some, includes both per-agent and global (NULL) memory.
+/// Keyword search across content with optional tag + filter.
+/// Matches are ranked by layer then recency (newest first).
 pub fn search(
     conn: &Connection,
     keyword: Option<&str>,
@@ -38,15 +207,26 @@ pub fn search(
     role_id: Option<&str>,
     limit: u32,
 ) -> Result<Vec<MemoryEntry>, StoreError> {
-    let mut sql = String::from(
-        "SELECT id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id, layer, valid_from, valid_to
-         FROM memory_entries WHERE valid_to IS NULL",
-    );
+    search_scoped(
+        conn,
+        keyword,
+        tag,
+        &MemoryFilter::legacy(role_id.map(str::to_string)),
+        limit,
+    )
+}
+
+/// Scope-aware variant of [`search`].
+pub fn search_scoped(
+    conn: &Connection,
+    keyword: Option<&str>,
+    tag: Option<&str>,
+    filter: &MemoryFilter,
+    limit: u32,
+) -> Result<Vec<MemoryEntry>, StoreError> {
+    let mut sql = format!("SELECT {COLUMNS} FROM memory_entries WHERE valid_to IS NULL");
     let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    if let Some(rid) = role_id {
-        sql.push_str(" AND (role_id = ? OR role_id IS NULL)");
-        binds.push(Box::new(rid.to_string()));
-    }
+    push_filter(&mut sql, &mut binds, filter, "");
     if let Some(kw) = keyword {
         sql.push_str(" AND content LIKE '%' || ? || '%'");
         binds.push(Box::new(kw.to_string()));
@@ -73,66 +253,62 @@ pub struct MemorySearchHit {
 }
 
 /// Full-text search over `memory_fts` (trigram-indexed `memory_entries`).
-/// Queries shorter than 3 characters fall back to the LIKE-based `search`
+/// Queries shorter than 3 characters fall back to the LIKE-based search
 /// because the trigram tokenizer cannot index them. MATCH special characters
 /// are neutralized by double-quoting each token.
-/// When `role_id` is Some, includes both per-agent and global (NULL) memory.
 pub fn search_fts(
     conn: &Connection,
     query: &str,
     role_id: Option<&str>,
     limit: u32,
 ) -> Result<Vec<MemorySearchHit>, StoreError> {
+    search_fts_scoped(
+        conn,
+        query,
+        &MemoryFilter::legacy(role_id.map(str::to_string)),
+        limit,
+    )
+}
+
+/// Scope-aware variant of [`search_fts`].
+pub fn search_fts_scoped(
+    conn: &Connection,
+    query: &str,
+    filter: &MemoryFilter,
+    limit: u32,
+) -> Result<Vec<MemorySearchHit>, StoreError> {
     let trimmed = query.trim();
     let Some(fts_query) = build_fts_query(trimmed) else {
-        return like_fallback(conn, trimmed, role_id, limit);
+        return like_fallback(conn, trimmed, filter, limit);
     };
-    if let Some(rid) = role_id {
-        let mut stmt = conn.prepare(
-            "SELECT m.id, m.content, m.source_session_id, m.tags, m.kind, m.user_profile,
-                    m.created_at, m.updated_at, m.role_id, m.layer, m.valid_from, m.valid_to,
-                    memory_fts.rank
-             FROM memory_fts JOIN memory_entries m ON m.rowid = memory_fts.rowid
-             WHERE memory_fts MATCH ?1 AND (m.role_id = ?2 OR m.role_id IS NULL)
-               AND m.valid_to IS NULL
-             ORDER BY memory_fts.rank LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![fts_query, rid, limit], |row| {
-            let entry = row_to_memory(row)?;
-            Ok(MemorySearchHit {
-                entry,
-                rank: row.get(12)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT m.id, m.content, m.source_session_id, m.tags, m.kind, m.user_profile,
-                    m.created_at, m.updated_at, m.role_id, m.layer, m.valid_from, m.valid_to,
-                    memory_fts.rank
-             FROM memory_fts JOIN memory_entries m ON m.rowid = memory_fts.rowid
-             WHERE memory_fts MATCH ?1 AND m.valid_to IS NULL
-             ORDER BY memory_fts.rank LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![fts_query, limit], |row| {
-            let entry = row_to_memory(row)?;
-            Ok(MemorySearchHit {
-                entry,
-                rank: row.get(12)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
+    let mut sql = format!(
+        "SELECT {COLUMNS_M}, memory_fts.rank
+         FROM memory_fts JOIN memory_entries m ON m.rowid = memory_fts.rowid
+         WHERE memory_fts MATCH ? AND m.valid_to IS NULL"
+    );
+    let mut binds: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(fts_query)];
+    push_filter(&mut sql, &mut binds, filter, "m.");
+    sql.push_str(" ORDER BY memory_fts.rank LIMIT ?");
+    binds.push(Box::new(limit));
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
+        let entry = row_to_memory(row)?;
+        Ok(MemorySearchHit {
+            entry,
+            rank: row.get(19)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// LIKE-based fallback ranked at 0.0 (used for sub-trigram queries).
 fn like_fallback(
     conn: &Connection,
     query: &str,
-    role_id: Option<&str>,
+    filter: &MemoryFilter,
     limit: u32,
 ) -> Result<Vec<MemorySearchHit>, StoreError> {
-    Ok(search(conn, Some(query), None, role_id, limit)?
+    Ok(search_scoped(conn, Some(query), None, filter, limit)?
         .into_iter()
         .map(|entry| MemorySearchHit { entry, rank: 0.0 })
         .collect())
@@ -156,42 +332,90 @@ fn build_fts_query(query: &str) -> Option<String> {
     }
 }
 
-/// All user-profile facts (always injected by evolution).
+/// All user-profile facts (always injected by evolution). System path: not
+/// scope-filtered by design (ADR-0048 D2 keeps global profile steward-only at
+/// the prompt layer, not the storage layer).
 pub fn list_user_profile(conn: &Connection) -> Result<Vec<MemoryEntry>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id, layer, valid_from, valid_to
-         FROM memory_entries WHERE user_profile = 1 AND valid_to IS NULL ORDER BY created_at ASC",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM memory_entries
+         WHERE user_profile = 1 AND valid_to IS NULL ORDER BY created_at ASC"
+    ))?;
     let rows = stmt.query_map([], row_to_memory)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// Lists memory entries with optional role_id filter and limit.
-/// When `role_id` is Some, includes both per-agent and global (NULL) memory.
+/// Lists memory entries with optional filter and limit.
 pub fn list(
     conn: &Connection,
     role_id: Option<&str>,
     limit: u32,
 ) -> Result<Vec<MemoryEntry>, StoreError> {
-    if let Some(rid) = role_id {
-        let mut stmt = conn.prepare(
-            "SELECT id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id, layer, valid_from, valid_to
-             FROM memory_entries WHERE (role_id = ?1 OR role_id IS NULL) AND valid_to IS NULL
-             ORDER BY CASE layer WHEN 'semantic' THEN 0 WHEN 'episodic' THEN 1 ELSE 2 END,
-                      created_at DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![rid, limit], row_to_memory)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT id, content, source_session_id, tags, kind, user_profile, created_at, updated_at, role_id, layer, valid_from, valid_to
-             FROM memory_entries WHERE valid_to IS NULL
-             ORDER BY CASE layer WHEN 'semantic' THEN 0 WHEN 'episodic' THEN 1 ELSE 2 END,
-                      created_at DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit], row_to_memory)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
+    list_scoped(
+        conn,
+        &MemoryFilter::legacy(role_id.map(str::to_string)),
+        limit,
+    )
+}
+
+/// Scope-aware variant of [`list`].
+pub fn list_scoped(
+    conn: &Connection,
+    filter: &MemoryFilter,
+    limit: u32,
+) -> Result<Vec<MemoryEntry>, StoreError> {
+    let mut sql = format!("SELECT {COLUMNS} FROM memory_entries WHERE valid_to IS NULL");
+    let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    push_filter(&mut sql, &mut binds, filter, "");
+    sql.push_str(
+        " ORDER BY CASE layer WHEN 'semantic' THEN 0 WHEN 'episodic' THEN 1 ELSE 2 END,
+                   created_at DESC LIMIT ?",
+    );
+    binds.push(Box::new(limit));
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), row_to_memory)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Fetches one visible entry by id (used for permission checks on delete /
+/// invalidate). `None` when the row is absent, invalidated or out of view.
+pub fn get_visible(
+    conn: &Connection,
+    id: &str,
+    filter: &MemoryFilter,
+) -> Result<Option<MemoryEntry>, StoreError> {
+    let mut sql = format!("SELECT {COLUMNS} FROM memory_entries WHERE id = ? AND valid_to IS NULL");
+    let mut binds: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(id.to_string())];
+    push_filter(&mut sql, &mut binds, filter, "");
+    Ok(conn
+        .query_row(
+            &sql,
+            rusqlite::params_from_iter(binds.iter()),
+            row_to_memory,
+        )
+        .optional()?)
+}
+
+/// Rows stranded by the ADR-0048 D1 backfill: `scope = 'session'` whose
+/// session is gone, soft-deleted or archived. They are invisible to every
+/// agent until the session TTL retires them, so the CLI lists them for a human
+/// to re-dispatch or delete.
+pub fn list_orphan_session_rows(
+    conn: &Connection,
+    limit: u32,
+) -> Result<Vec<MemoryEntry>, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM memory_entries
+         WHERE valid_to IS NULL AND scope = 'session'
+           AND NOT EXISTS (
+             SELECT 1 FROM sessions s
+             WHERE s.id = memory_entries.session_id
+               AND s.deleted_at IS NULL
+               AND s.archived_at IS NULL
+           )
+         ORDER BY created_at DESC LIMIT ?1"
+    ))?;
+    let rows = stmt.query_map(params![limit], row_to_memory)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Deletes a memory entry by id. Returns true if a row was deleted.
@@ -212,8 +436,29 @@ pub fn invalidate(conn: &Connection, id: &str, at: i64) -> Result<bool, StoreErr
     Ok(n > 0)
 }
 
-/// Retirement for the retention policy: soft-invalidates rows created before
-/// `cutoff` instead of deleting them (ADR-0043 P3 keeps bitemporal history).
+/// Bitemporal invalidation (ADR-0048 D13, following Zep): `valid_to` is the
+/// WORLD-time moment the fact stopped being true (the superseding fact's
+/// `valid_from`), while `invalidated_at` records when the system noticed.
+/// Collapsing both into one column loses the ability to replay "what was true
+/// at T" — the whole point of keeping invalidated rows.
+pub fn invalidate_bitemporal(
+    conn: &Connection,
+    id: &str,
+    valid_to: i64,
+    invalidated_at: i64,
+) -> Result<bool, StoreError> {
+    let n = conn.execute(
+        "UPDATE memory_entries
+         SET valid_to = ?2, invalidated_at = ?3, updated_at = ?3
+         WHERE id = ?1 AND valid_to IS NULL",
+        params![id, valid_to, invalidated_at],
+    )?;
+    Ok(n > 0)
+}
+
+/// Retirement for the retention policy across every scope (pre-0048 compat;
+/// the service uses [`retire_before_scope`]). Soft-invalidates rows created
+/// before `cutoff` instead of deleting them (ADR-0043 P3).
 pub fn retire_before(conn: &Connection, cutoff: i64) -> Result<u64, StoreError> {
     let now = crate::domain::now_ms();
     let n = conn.execute(
@@ -221,6 +466,45 @@ pub fn retire_before(conn: &Connection, cutoff: i64) -> Result<u64, StoreError> 
          WHERE created_at < ?1 AND valid_to IS NULL",
         params![cutoff, now],
     )?;
+    Ok(n as u64)
+}
+
+/// Per-scope retirement (ADR-0048 §4). `0` retention days is handled by the
+/// caller (skip the call) — a scope with no TTL must never be retired.
+pub fn retire_before_scope(
+    conn: &Connection,
+    scope: MemoryScope,
+    cutoff: i64,
+) -> Result<u64, StoreError> {
+    let now = crate::domain::now_ms();
+    let n = conn.execute(
+        "UPDATE memory_entries SET valid_to = ?2, updated_at = ?2
+         WHERE created_at < ?1 AND valid_to IS NULL AND scope = ?3",
+        params![cutoff, now, scope.as_str()],
+    )?;
+    Ok(n as u64)
+}
+
+/// Stamps `last_recalled_at` on the rows that were actually injected into a
+/// context (ADR-0048 D12 recall refresh). Best effort by design: the caller
+/// must not fail a recall because this write failed.
+pub fn touch_recalled(conn: &Connection, ids: &[String], at: i64) -> Result<u64, StoreError> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut sql = String::from("UPDATE memory_entries SET last_recalled_at = ? WHERE id IN (");
+    for i in 0..ids.len() {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+    }
+    sql.push(')');
+    let mut binds: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(at)];
+    for id in ids {
+        binds.push(Box::new(id.clone()));
+    }
+    let n = conn.execute(&sql, rusqlite::params_from_iter(binds.iter()))?;
     Ok(n as u64)
 }
 
@@ -247,9 +531,11 @@ pub fn purge_invalidated_before(conn: &Connection, cutoff: i64) -> Result<u64, S
     Ok(n as u64)
 }
 
-/// Keeps only the newest active row per (content, role, kind) and invalidates
-/// the older duplicates. Exact-content dedup is intentionally conservative:
-/// semantic merging belongs to the write decision, not to a background pass.
+/// Keeps only the newest active row per (content, role, kind, scope, workspace,
+/// session) and invalidates the older duplicates. Exact-content dedup is
+/// intentionally conservative: semantic merging belongs to the write decision,
+/// not to a background pass. Scope keys are in the GROUP BY because the same
+/// sentence may legitimately exist at two scopes (ADR-0048 §1).
 pub fn dedup_active(conn: &Connection) -> Result<u64, StoreError> {
     let now = crate::domain::now_ms();
     let n = conn.execute(
@@ -258,7 +544,8 @@ pub fn dedup_active(conn: &Connection) -> Result<u64, StoreError> {
            AND rowid NOT IN (
              SELECT MAX(rowid) FROM memory_entries
              WHERE valid_to IS NULL
-             GROUP BY content, COALESCE(role_id, ''), kind
+             GROUP BY content, COALESCE(role_id, ''), kind, scope,
+                      COALESCE(workspace_id, ''), COALESCE(session_id, '')
            )",
         params![now],
     )?;
@@ -362,30 +649,44 @@ pub fn search_vector(
     min_similarity: f32,
     limit: u32,
 ) -> Result<Vec<(MemoryEntry, f32)>, StoreError> {
+    search_vector_scoped(
+        conn,
+        model_id,
+        query,
+        &MemoryFilter::legacy(role_id.map(str::to_string)),
+        min_similarity,
+        limit,
+    )
+}
+
+/// Scope-aware variant of [`search_vector`].
+pub fn search_vector_scoped(
+    conn: &Connection,
+    model_id: &str,
+    query: &[f32],
+    filter: &MemoryFilter,
+    min_similarity: f32,
+    limit: u32,
+) -> Result<Vec<(MemoryEntry, f32)>, StoreError> {
     if query.is_empty() {
         return Ok(Vec::new());
     }
     let mut normalized = query.to_vec();
     normalize_in_place(&mut normalized);
 
-    let mut sql = String::from(
-        "SELECT m.id, m.content, m.source_session_id, m.tags, m.kind, m.user_profile,
-                m.created_at, m.updated_at, m.role_id, m.layer, m.valid_from, m.valid_to,
-                e.vec
+    let mut sql = format!(
+        "SELECT {COLUMNS_M}, e.vec
          FROM memory_embeddings e
          JOIN memory_entries m ON m.id = e.memory_id
-         WHERE e.model_id = ?1 AND m.valid_to IS NULL",
+         WHERE e.model_id = ? AND m.valid_to IS NULL"
     );
     let mut binds: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(model_id.to_string())];
-    if let Some(rid) = role_id {
-        sql.push_str(" AND (m.role_id = ? OR m.role_id IS NULL)");
-        binds.push(Box::new(rid.to_string()));
-    }
+    push_filter(&mut sql, &mut binds, filter, "m.");
     sql.push_str(" ORDER BY m.created_at DESC, m.id");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
         let entry = row_to_memory(row)?;
-        let bytes: Vec<u8> = row.get(12)?;
+        let bytes: Vec<u8> = row.get(19)?;
         Ok((entry, bytes))
     })?;
 
@@ -425,12 +726,22 @@ pub fn embedding_coverage(
     role_id: Option<&str>,
     model_id: Option<&str>,
 ) -> Result<(u64, u64), StoreError> {
+    embedding_coverage_scoped(
+        conn,
+        &MemoryFilter::legacy(role_id.map(str::to_string)),
+        model_id,
+    )
+}
+
+/// Scope-aware variant of [`embedding_coverage`].
+pub fn embedding_coverage_scoped(
+    conn: &Connection,
+    filter: &MemoryFilter,
+    model_id: Option<&str>,
+) -> Result<(u64, u64), StoreError> {
     let mut sql = String::from("SELECT COUNT(*) FROM memory_entries WHERE valid_to IS NULL");
     let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    if let Some(rid) = role_id {
-        sql.push_str(" AND (role_id = ? OR role_id IS NULL)");
-        binds.push(Box::new(rid.to_string()));
-    }
+    push_filter(&mut sql, &mut binds, filter, "");
     let active: u64 = conn.query_row(&sql, rusqlite::params_from_iter(binds.iter()), |row| {
         row.get(0)
     })?;
@@ -440,13 +751,10 @@ pub fn embedding_coverage(
     let mut sql = String::from(
         "SELECT COUNT(*) FROM memory_embeddings e
          JOIN memory_entries m ON m.id = e.memory_id
-         WHERE m.valid_to IS NULL AND e.model_id = ?1",
+         WHERE m.valid_to IS NULL AND e.model_id = ?",
     );
     let mut binds: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(model_id.to_string())];
-    if let Some(rid) = role_id {
-        sql.push_str(" AND (m.role_id = ? OR m.role_id IS NULL)");
-        binds.push(Box::new(rid.to_string()));
-    }
+    push_filter(&mut sql, &mut binds, filter, "m.");
     let embedded: u64 = conn.query_row(&sql, rusqlite::params_from_iter(binds.iter()), |row| {
         row.get(0)
     })?;
@@ -455,6 +763,7 @@ pub fn embedding_coverage(
 
 /// Active rows that still lack a vector for `model_id` (reindex work list).
 /// Rows whose stored hash no longer matches their content are included too.
+/// Reindex is a system-wide backfill: no scope predicate.
 pub fn rows_missing_embedding(
     conn: &Connection,
     model_id: &str,
@@ -475,6 +784,7 @@ pub fn rows_missing_embedding(
 
 fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
     let tags: String = row.get(3)?;
+    let scope: String = row.get(12)?;
     Ok(MemoryEntry {
         id: row.get(0)?,
         content: row.get(1)?,
@@ -488,6 +798,13 @@ fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
         layer: row.get(9)?,
         valid_from: row.get(10)?,
         valid_to: row.get(11)?,
+        scope: MemoryScope::parse(&scope).unwrap_or_default(),
+        workspace_id: row.get(13)?,
+        session_id: row.get(14)?,
+        origin_memory_id: row.get(15)?,
+        grant_id: row.get(16)?,
+        last_recalled_at: row.get(17)?,
+        invalidated_at: row.get(18)?,
     })
 }
 
@@ -516,6 +833,13 @@ mod tests {
             layer: if profile { "semantic" } else { "episodic" }.into(),
             valid_from: at,
             valid_to: None,
+            scope: MemoryScope::Global,
+            workspace_id: None,
+            session_id: None,
+            origin_memory_id: None,
+            grant_id: None,
+            last_recalled_at: None,
+            invalidated_at: None,
         }
     }
 

@@ -15,6 +15,7 @@ pub mod codegen;
 pub mod events;
 pub mod executor;
 pub mod host_fs;
+pub mod memory;
 pub mod outbound;
 pub mod policy;
 pub mod safety;

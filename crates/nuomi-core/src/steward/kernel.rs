@@ -230,7 +230,8 @@ async fn binding_guidance_reply(
     workspace_id: &str,
 ) -> StewardReply {
     let mut content = BINDING_GUIDANCE.to_string();
-    if let Ok(snap) = snapshot::read(db_path, workspace_id).await {
+    // No session binding here: intent hinting only needs the workspace view.
+    if let Ok(snap) = snapshot::read(db_path, workspace_id, None).await {
         if let Ok(recognition) = RuleIntentRecognizer.recognize(user_message, &snap).await {
             content.push('\n');
             content.push_str(intent_hint(&recognition.intent));
@@ -648,7 +649,6 @@ fn ensure_steward_ai_id(conn: &rusqlite::Connection) -> Result<String, StewardEr
     let ai = crate::domain::StewardAi {
         id: id.clone(),
         ready: false,
-        online_authorized: false,
         created_at: now_ms(),
     };
     steward::upsert_steward_ai(conn, &ai)?;

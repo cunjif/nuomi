@@ -19,16 +19,14 @@ use crate::store::StoreError;
 /// Fetches the steward AI singleton row.
 pub fn get_steward_ai(conn: &rusqlite::Connection) -> Result<Option<StewardAi>, StoreError> {
     conn.query_row(
-        "SELECT id, ready, online_authorized, created_at FROM steward_ai LIMIT 1",
+        "SELECT id, ready, created_at FROM steward_ai LIMIT 1",
         [],
         |row| {
             let ready: i64 = row.get(1)?;
-            let online: i64 = row.get(2)?;
             Ok(StewardAi {
                 id: row.get(0)?,
                 ready: ready != 0,
-                online_authorized: online != 0,
-                created_at: row.get(3)?,
+                created_at: row.get(2)?,
             })
         },
     )
@@ -39,14 +37,9 @@ pub fn get_steward_ai(conn: &rusqlite::Connection) -> Result<Option<StewardAi>, 
 /// Upserts the steward AI singleton (INSERT OR REPLACE on PK id).
 pub fn upsert_steward_ai(conn: &rusqlite::Connection, ai: &StewardAi) -> Result<(), StoreError> {
     conn.execute(
-        "INSERT OR REPLACE INTO steward_ai (id, ready, online_authorized, created_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![
-            ai.id,
-            ai.ready as i64,
-            ai.online_authorized as i64,
-            ai.created_at
-        ],
+        "INSERT OR REPLACE INTO steward_ai (id, ready, created_at)
+         VALUES (?1, ?2, ?3)",
+        params![ai.id, ai.ready as i64, ai.created_at],
     )?;
     Ok(())
 }
@@ -860,7 +853,6 @@ mod tests {
         let ai = StewardAi {
             id: id.into(),
             ready: true,
-            online_authorized: false,
             created_at: 1,
         };
         upsert_steward_ai(conn, &ai).unwrap();
@@ -923,7 +915,6 @@ mod tests {
         let got = get_steward_ai(&conn).unwrap().unwrap();
         assert_eq!(got.id, ai.id);
         assert!(got.ready);
-        assert!(!got.online_authorized);
     }
 
     #[test]
@@ -933,13 +924,11 @@ mod tests {
         let updated = StewardAi {
             id: "s1".into(),
             ready: false,
-            online_authorized: true,
             created_at: 2,
         };
         upsert_steward_ai(&conn, &updated).unwrap();
         let got = get_steward_ai(&conn).unwrap().unwrap();
         assert!(!got.ready);
-        assert!(got.online_authorized);
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod debug_event_publisher;
 pub mod git_service;
 pub mod group_steering;
 pub mod idle_proposal;
+pub mod memory_grants;
 pub mod nuomi_dir;
 pub mod presets;
 pub mod product_dir;
@@ -45,7 +46,9 @@ pub use ai_commit_service::{
     set_default_agent as ai_commit_set_default_agent, AiCommitError, AiCommitResult,
     CommitAgentOption, AI_COMMIT_DEFAULT_AGENT_KEY, AI_COMMIT_DIFF_LIMIT, AI_COMMIT_TIMEOUT_MS,
 };
-pub use btw_settings::{BtwSettings, DEFAULT_MAX_SNAPSHOT_TOKENS, DEFAULT_MAX_STEPS, DEFAULT_TIMEOUT_MS};
+pub use btw_settings::{
+    BtwSettings, DEFAULT_MAX_SNAPSHOT_TOKENS, DEFAULT_MAX_STEPS, DEFAULT_TIMEOUT_MS,
+};
 pub use capability_router::{
     cleanup_expired_temps, cleanup_temp, load_routing_rules, route, save_routing_rules,
     RouteOutcome, RouteRequest, RoutingError, RoutingRules, ROUTING_RULES_KEY,

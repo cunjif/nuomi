@@ -1095,7 +1095,9 @@ fn map_side_question_error(
         E::TimedOut => IpcError::new("btw.timeout", "旁问超时，请重试"),
         E::StewardUnbound => IpcError::new("btw.steward_unbound", "管家尚未绑定模型"),
         E::MemberRequired => IpcError::new("btw.member_required", "群聊旁问需要先选择回答成员"),
-        E::MemberNotFound(id) => IpcError::new("btw.member_not_found", format!("旁问成员不存在：{id}")),
+        E::MemberNotFound(id) => {
+            IpcError::new("btw.member_not_found", format!("旁问成员不存在：{id}"))
+        }
         E::ContextInvalid(seq) => IpcError::new(
             "btw.context_invalid",
             format!("旁问锚点消息不存在（seq={seq}），可能已被回退或删除"),
@@ -1144,16 +1146,17 @@ pub async fn impl_steer_session(
 
     let path = state.db_path.clone();
     let sid = session_id.clone();
-    let (is_team, is_group) = tokio::task::spawn_blocking(move || -> Result<(bool, bool), IpcError> {
-        let db = Db::open(&path)?;
-        let session = repos::sessions::get(&db.0, &sid)
-            .map_err(|_| IpcError::new("session.not_found", "session not found"))?;
-        let participants =
-            nuomi_core::services::resolve_participants(&db.0, &sid).unwrap_or_default();
-        Ok((session.team_id.is_some(), participants.len() > 1))
-    })
-    .await
-    .map_err(join_err)??;
+    let (is_team, is_group) =
+        tokio::task::spawn_blocking(move || -> Result<(bool, bool), IpcError> {
+            let db = Db::open(&path)?;
+            let session = repos::sessions::get(&db.0, &sid)
+                .map_err(|_| IpcError::new("session.not_found", "session not found"))?;
+            let participants =
+                nuomi_core::services::resolve_participants(&db.0, &sid).unwrap_or_default();
+            Ok((session.team_id.is_some(), participants.len() > 1))
+        })
+        .await
+        .map_err(join_err)??;
 
     if is_team || is_group {
         // A running team turn registered a round-boundary queue: inject there
@@ -3473,14 +3476,12 @@ pub async fn impl_set_sensitive_tools(
     state: &AppState,
     patterns: Vec<String>,
 ) -> Result<(), IpcError> {
-    let mem = nuomi_core::plugins::MemoryService::new(state.db_path.clone());
-    approval_gate::set_sensitive_tools(&mem, &patterns).await?;
+    approval_gate::set_sensitive_tools(state.db_path.clone(), &patterns).await?;
     Ok(())
 }
 
 pub async fn impl_get_sensitive_tools(state: &AppState) -> Result<Option<Vec<String>>, IpcError> {
-    let mem = nuomi_core::plugins::MemoryService::new(state.db_path.clone());
-    Ok(approval_gate::read_sensitive_tools(&mem)
+    Ok(approval_gate::read_sensitive_tools(state.db_path.clone())
         .await?
         .map(|p| p.patterns))
 }
@@ -3489,14 +3490,12 @@ pub async fn impl_set_online_authorized(
     state: &AppState,
     authorized: bool,
 ) -> Result<(), IpcError> {
-    let mem = nuomi_core::plugins::MemoryService::new(state.db_path.clone());
-    set_online_authorized(&mem, authorized).await?;
+    set_online_authorized(state.db_path.clone(), authorized).await?;
     Ok(())
 }
 
 pub async fn impl_get_online_authorized(state: &AppState) -> Result<bool, IpcError> {
-    let mem = nuomi_core::plugins::MemoryService::new(state.db_path.clone());
-    Ok(core_online_authorized(&mem).await)
+    Ok(core_online_authorized(state.db_path.clone()).await)
 }
 
 // ---------- evolution settings (自进化四维度) ----------
@@ -3563,6 +3562,30 @@ pub struct MemoryPolicyDto {
     pub hybrid_rrf_k: u32,
     #[serde(default = "default_min_similarity")]
     pub min_similarity: f32,
+    /// Session-scope TTL (ADR-0048 D11).
+    #[serde(default = "default_session_retention_days")]
+    pub session_retention_days: u32,
+    /// Project-scope TTL.
+    #[serde(default = "default_project_retention_days")]
+    pub project_retention_days: u32,
+    /// Global-scope TTL; `0` = never auto-retire.
+    #[serde(default)]
+    pub global_retention_days: u32,
+    /// Recency-decay half life in hours (ADR-0048 D12).
+    #[serde(default = "default_decay_half_life_hours")]
+    pub decay_half_life_hours: u32,
+}
+
+fn default_session_retention_days() -> u32 {
+    14
+}
+
+fn default_project_retention_days() -> u32 {
+    90
+}
+
+fn default_decay_half_life_hours() -> u32 {
+    138
 }
 
 fn default_embedding_top_k() -> u32 {
@@ -3651,6 +3674,10 @@ impl EvolutionSettingsDto {
             embedding_top_k,
             hybrid_rrf_k,
             min_similarity,
+            session_retention_days,
+            project_retention_days,
+            global_retention_days,
+            decay_half_life_hours,
         } = e.memory_policy;
         let nuomi_core::domain::B1Config {
             idle_debounce_secs,
@@ -3682,6 +3709,10 @@ impl EvolutionSettingsDto {
                 embedding_top_k,
                 hybrid_rrf_k,
                 min_similarity,
+                session_retention_days,
+                project_retention_days,
+                global_retention_days,
+                decay_half_life_hours,
             },
             b1: B1ConfigDto {
                 idle_debounce_secs,
@@ -3735,6 +3766,10 @@ impl EvolutionSettingsDto {
                 embedding_top_k: self.memory_policy.embedding_top_k,
                 hybrid_rrf_k: self.memory_policy.hybrid_rrf_k,
                 min_similarity: self.memory_policy.min_similarity,
+                session_retention_days: self.memory_policy.session_retention_days,
+                project_retention_days: self.memory_policy.project_retention_days,
+                global_retention_days: self.memory_policy.global_retention_days,
+                decay_half_life_hours: self.memory_policy.decay_half_life_hours,
             },
             b1: nuomi_core::domain::B1Config {
                 idle_debounce_secs: self.b1.idle_debounce_secs,
@@ -3763,21 +3798,20 @@ pub async fn impl_get_evolution_settings(
     if let Some(raw) = json {
         let mut settings: nuomi_core::domain::EvolutionSettings = serde_json::from_str(&raw)
             .map_err(|e| IpcError::new("evolution.parse_failed", e.to_string()))?;
-        let mem = nuomi_core::plugins::MemoryService::new(state.db_path.clone());
-        let legacy_auth = core_online_authorized(&mem).await;
+        let legacy_auth = core_online_authorized(state.db_path.clone()).await;
         if !settings.online_learning.authorized && legacy_auth {
             settings.online_learning.authorized = true;
         }
         return Ok(EvolutionSettingsDto::from_entity(settings));
     }
 
-    let mem = nuomi_core::plugins::MemoryService::new(state.db_path.clone());
-    let legacy_auth = core_online_authorized(&mem).await;
+    let legacy_auth = core_online_authorized(state.db_path.clone()).await;
     let mut defaults = nuomi_core::domain::EvolutionSettings::default();
     defaults.online_learning.authorized = legacy_auth;
     Ok(EvolutionSettingsDto::from_entity(defaults))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn impl_remember_memory(
     state: &AppState,
     content: String,
@@ -3786,19 +3820,68 @@ pub async fn impl_remember_memory(
     user_profile: bool,
     role_id: Option<String>,
     source_session_id: Option<String>,
+    scope: Option<String>,
 ) -> Result<MemoryEntryDto, IpcError> {
     let mem = nuomi_core::plugins::MemoryService::new(state.db_path.clone());
-    let entry = mem
-        .remember(
-            content,
-            source_session_id,
-            tags,
-            &kind,
-            user_profile,
-            role_id,
-        )
-        .await
-        .map_err(|e| IpcError::new("memory.remember_failed", e.to_string()))?;
+    let entry = match scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // Pre-0048 behaviour: manual entries default to global.
+        None | Some("global") => mem
+            .remember(
+                content,
+                source_session_id,
+                tags,
+                &kind,
+                user_profile,
+                role_id,
+            )
+            .await
+            .map_err(|e| IpcError::new("memory.remember_failed", e.to_string()))?,
+        // Project scope needs an owner; the settings panel writes to the
+        // focused workspace (ADR-0048 §2).
+        Some("project") => {
+            let workspace_id = focused_workspace_id(&state.db_path).ok_or_else(|| {
+                IpcError::new(
+                    "memory.no_workspace",
+                    "no focused workspace: open one before writing project memory",
+                )
+            })?;
+            let reader = nuomi_core::domain::MemoryReader {
+                audience: nuomi_core::domain::MemoryAudience::Steward,
+                workspace_id: Some(workspace_id),
+                session_id: None,
+                role_id: None,
+            };
+            mem.remember_scoped(
+                &reader,
+                nuomi_core::domain::MemoryScope::Project,
+                content,
+                source_session_id,
+                tags,
+                &kind,
+                user_profile,
+            )
+            .await
+            .map_err(|e| IpcError::new("memory.remember_failed", e.to_string()))?
+        }
+        // Session rows belong to a live conversation; the settings panel has no
+        // session context, so refuse instead of silently writing global.
+        Some("session") => {
+            return Err(IpcError::new(
+                "memory.invalid_scope",
+                "session memory is written by conversations, not the settings panel",
+            ))
+        }
+        Some(other) => {
+            return Err(IpcError::new(
+                "memory.invalid_scope",
+                format!("unknown scope '{other}' (global|project)"),
+            ))
+        }
+    };
     Ok(MemoryEntryDto::from(entry))
 }
 
@@ -3843,13 +3926,70 @@ pub async fn impl_list_memory(
     state: &AppState,
     role_id: Option<String>,
     limit: u32,
+    scope: Option<String>,
 ) -> Result<Vec<MemoryEntryDto>, IpcError> {
     let mem = nuomi_core::plugins::MemoryService::new(state.db_path.clone());
-    let entries = mem
-        .list(role_id, limit)
-        .await
-        .map_err(|e| IpcError::new("memory.list_failed", e.to_string()))?;
+    let entries = match scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // ADR-0048: explicit scope filter. The role rule still applies, and
+        // KV leftovers stay hidden — this is the settings panel view, not a
+        // system path.
+        Some(raw) => {
+            let scope = nuomi_core::domain::MemoryScope::parse(raw).ok_or_else(|| {
+                IpcError::new(
+                    "memory.invalid_scope",
+                    format!("unknown scope '{raw}' (global|project|session)"),
+                )
+            })?;
+            let filter = nuomi_core::store::repos::memory::MemoryFilter {
+                scopes: Some(vec![scope]),
+                workspace_id: None,
+                session_id: None,
+                role: match role_id {
+                    Some(rid) => nuomi_core::store::repos::memory::RoleFilter::GlobalOr(Some(rid)),
+                    None => nuomi_core::store::repos::memory::RoleFilter::Any,
+                },
+                exclude_settings: true,
+            };
+            mem.list_filtered(filter, limit)
+                .await
+                .map_err(|e| IpcError::new("memory.list_failed", e.to_string()))?
+        }
+        None => mem
+            .list(role_id, limit)
+            .await
+            .map_err(|e| IpcError::new("memory.list_failed", e.to_string()))?,
+    };
     Ok(entries.into_iter().map(MemoryEntryDto::from).collect())
+}
+
+/// Pending memory grants (ADR-0048 D4). `workspaceId = None` lists every
+/// workspace — the approvals inbox view.
+pub async fn impl_list_memory_grants(
+    state: &AppState,
+    workspace_id: Option<String>,
+) -> Result<Vec<MemoryGrantDto>, IpcError> {
+    let grants =
+        nuomi_core::services::memory_grants::list_pending(state.db_path.clone(), workspace_id)
+            .await
+            .map_err(|e| IpcError::new("memory.grants_failed", e.to_string()))?;
+    Ok(grants.into_iter().map(MemoryGrantDto::from).collect())
+}
+
+/// Confirms or denies a pending grant as the human. Confirming materialises
+/// the copy; denying writes nothing.
+pub async fn impl_decide_memory_grant(
+    state: &AppState,
+    grant_id: String,
+    approve: bool,
+) -> Result<bool, IpcError> {
+    let result = if approve {
+        nuomi_core::services::memory_grants::confirm(state.db_path.clone(), &grant_id, "user")
+            .await
+            .map(|_| true)
+    } else {
+        nuomi_core::services::memory_grants::deny(state.db_path.clone(), &grant_id, "user").await
+    };
+    result.map_err(|e| IpcError::new("memory.grant_decide_failed", e.to_string()))
 }
 
 pub async fn impl_delete_memory(state: &AppState, id: String) -> Result<bool, IpcError> {
@@ -3899,8 +4039,7 @@ pub async fn impl_set_evolution_settings(
     .await
     .map_err(|e| IpcError::new("settings.set_failed", e.to_string()))??;
 
-    let mem = nuomi_core::plugins::MemoryService::new(state.db_path.clone());
-    set_online_authorized(&mem, entity.online_learning.authorized).await?;
+    set_online_authorized(state.db_path.clone(), entity.online_learning.authorized).await?;
     Ok(())
 }
 
@@ -9740,6 +9879,10 @@ pub struct MemoryEntryDto {
     pub created_at: i64,
     pub updated_at: i64,
     pub role_id: Option<String>,
+    /// Visibility scope (ADR-0048): global | project | session.
+    pub scope: String,
+    pub workspace_id: Option<String>,
+    pub session_id: Option<String>,
 }
 
 impl From<nuomi_core::domain::MemoryEntry> for MemoryEntryDto {
@@ -9754,6 +9897,42 @@ impl From<nuomi_core::domain::MemoryEntry> for MemoryEntryDto {
             created_at: m.created_at,
             updated_at: m.updated_at,
             role_id: m.role_id,
+            scope: m.scope.as_str().to_string(),
+            workspace_id: m.workspace_id,
+            session_id: m.session_id,
+        }
+    }
+}
+
+/// A pending memory-scope grant awaiting a human decision (ADR-0048 §3).
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryGrantDto {
+    pub id: String,
+    pub kind: String,
+    pub content: String,
+    pub requested_by: String,
+    pub status: String,
+    pub target_workspace_id: Option<String>,
+    pub origin_memory_id: Option<String>,
+    pub created_at: i64,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<i64>,
+}
+
+impl From<nuomi_core::domain::MemoryGrant> for MemoryGrantDto {
+    fn from(g: nuomi_core::domain::MemoryGrant) -> Self {
+        Self {
+            id: g.id,
+            kind: g.kind.as_str().to_string(),
+            content: g.content,
+            requested_by: g.requested_by,
+            status: g.status.as_str().to_string(),
+            target_workspace_id: g.target_workspace_id,
+            origin_memory_id: g.origin_memory_id,
+            created_at: g.created_at,
+            decided_by: g.decided_by,
+            decided_at: g.decided_at,
         }
     }
 }
@@ -10596,7 +10775,8 @@ pub async fn impl_steward_get_app_snapshot(
     state: &AppState,
 ) -> Result<AppStateSnapshotDto, IpcError> {
     let ws_id = focused_workspace_id(&state.db_path).unwrap_or_default();
-    let snapshot = nuomi_core::steward::snapshot::read(state.db_path.clone(), &ws_id).await?;
+    // Snapshot for the intent hint: no session binding at this call site.
+    let snapshot = nuomi_core::steward::snapshot::read(state.db_path.clone(), &ws_id, None).await?;
     Ok(snapshot.into())
 }
 

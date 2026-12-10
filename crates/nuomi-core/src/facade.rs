@@ -702,6 +702,14 @@ impl NuomiKernel {
                 }
             }
         }
+        // ADR-0048 P1: memory tools. `memory_write` covers project/session
+        // scopes; the global route is `memory_publish_global`, which only files
+        // a pending grant (D4).
+        for tool in crate::tools::memory::memory_tools() {
+            if let Err(error) = tools.register(tool).await {
+                tracing::warn!(%error, "memory tool registration failed");
+            }
+        }
         // ADR-0045 T3.3: installed skills (SKILL.md directories) contribute a
         // metadata list tool and an on-demand body loader.
         if let Some(config_dir) = dirs::config_dir() {
@@ -1096,6 +1104,19 @@ impl NuomiKernel {
             .await
             .unwrap_or(None)
         };
+        // ADR-0048 P1: the memory reader and the memory tools both need the
+        // session's workspace. One indexed lookup per turn, reused below.
+        let session_workspace = {
+            let path = Arc::clone(&self.db_path);
+            let sid = session_id.to_string();
+            tokio::task::spawn_blocking(move || {
+                Db::open(&path)
+                    .ok()
+                    .and_then(|db| repos::sessions::workspace_id_of(&db.0, &sid).ok())
+            })
+            .await
+            .unwrap_or(None)
+        };
         let engine = LoopEngine::new(
             effective_provider,
             LoopConfig {
@@ -1103,6 +1124,7 @@ impl NuomiKernel {
                 external_session_id: external_session_id.clone(),
                 role_id: overlay_role_id.clone(),
                 session_id: Some(session_id.to_string()),
+                workspace_id: session_workspace.clone(),
                 cache_scope: cache_scope.clone(),
                 live_transcript: Some(Arc::clone(&live_transcript)),
                 ..LoopConfig::default()
@@ -1318,21 +1340,51 @@ impl NuomiKernel {
                 // any provider failure → ADD (never silently drop).
                 let decide_provider = Arc::clone(&self.provider);
                 let decide_model = self.model.clone();
+                // Session scope is the turn-end default; promotion to project
+                // or global is an explicit grant (ADR-0048 D2/D4).
+                let reader = match (session_workspace.clone(), overlay_role_id.clone()) {
+                    (Some(ws), Some(role)) => Some(crate::domain::MemoryReader::role(
+                        ws,
+                        session_id.to_string(),
+                        role,
+                    )),
+                    _ => None,
+                };
                 tokio::spawn(async move {
                     let facts = crate::plugins::memory_decide::extract_facts(&task_text);
                     if facts.is_empty() {
                         // Nothing declarative in this turn: keep the legacy
                         // raw-turn row so short inputs are not lost.
-                        let _ = mem
-                            .remember(task_text, Some(sid), tags, "turn_user_input", false, rid)
-                            .await;
+                        if let Some(reader) = &reader {
+                            let _ = mem
+                                .remember_scoped(
+                                    reader,
+                                    crate::domain::MemoryScope::Session,
+                                    task_text,
+                                    Some(sid),
+                                    tags,
+                                    "turn_user_input",
+                                    false,
+                                )
+                                .await;
+                        } else {
+                            let _ = mem
+                                .remember(task_text, Some(sid), tags, "turn_user_input", false, rid)
+                                .await;
+                        }
                         return;
                     }
                     for fact in facts {
-                        let candidates = mem
-                            .recall(Some(fact.clone()), None, rid.clone(), 5)
-                            .await
-                            .unwrap_or_default();
+                        let candidates = match &reader {
+                            Some(reader) => mem
+                                .recall_scoped(reader, Some(fact.clone()), None, 5)
+                                .await
+                                .unwrap_or_default(),
+                            None => mem
+                                .recall(Some(fact.clone()), None, rid.clone(), 5)
+                                .await
+                                .unwrap_or_default(),
+                        };
                         let op = crate::plugins::memory_decide::decide(
                             Some(decide_provider.as_ref()),
                             &decide_model,
@@ -1340,15 +1392,31 @@ impl NuomiKernel {
                             &candidates,
                         )
                         .await;
-                        let _ = crate::plugins::memory_decide::apply(
-                            &mem,
-                            &op,
-                            fact,
-                            Some(sid.clone()),
-                            tags.clone(),
-                            rid.clone(),
-                        )
-                        .await;
+                        match &reader {
+                            Some(reader) => {
+                                let _ = crate::plugins::memory_decide::apply_scoped(
+                                    &mem,
+                                    &op,
+                                    reader,
+                                    crate::domain::MemoryScope::Session,
+                                    fact,
+                                    Some(sid.clone()),
+                                    tags.clone(),
+                                )
+                                .await;
+                            }
+                            None => {
+                                let _ = crate::plugins::memory_decide::apply(
+                                    &mem,
+                                    &op,
+                                    fact,
+                                    Some(sid.clone()),
+                                    tags.clone(),
+                                    rid.clone(),
+                                )
+                                .await;
+                            }
+                        }
                     }
                 });
             }

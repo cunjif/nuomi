@@ -25,6 +25,7 @@ USAGE:
   nuomi evolution list [--db <path>]
   nuomi evolution rollback [snapshot-id] [--db <path>]
   nuomi memory reindex [--limit <n>] [--db <path>]
+  nuomi memory list-orphans [--limit <n>] [--db <path>]
   nuomi bench tools <suite.json>
 
 REPL commands: /new  /sessions  /resume <session-id>  /exit
@@ -73,6 +74,11 @@ pub enum Command {
     /// `nuomi memory reindex` — backfill embedding vectors for rows that do
     /// not have one (ADR-0044 P3). Explicit: it performs real API calls.
     MemoryReindex {
+        opts: CliOptions,
+    },
+    /// `nuomi memory list-orphans` — session-scope rows whose session is
+    /// gone/deleted/archived (ADR-0048 D1 aftermath). Read-only.
+    MemoryListOrphans {
         opts: CliOptions,
     },
     /// `nuomi bench tools <suite.json>` — offline tool-selection benchmark
@@ -137,6 +143,9 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         }
         "memory" if positionals.first().map(|s| s.as_str()) == Some("reindex") => {
             Ok(Command::MemoryReindex { opts })
+        }
+        "memory" if positionals.first().map(|s| s.as_str()) == Some("list-orphans") => {
+            Ok(Command::MemoryListOrphans { opts })
         }
         "bench" if positionals.first().map(|s| s.as_str()) == Some("tools") => {
             let suite = positionals.get(1).ok_or_else(|| USAGE.to_string())?;
@@ -295,6 +304,10 @@ pub async fn execute(cmd: Command) -> anyhow::Result<i32> {
         }
         Command::MemoryReindex { opts } => {
             memory_reindex(&opts).await?;
+            Ok(0)
+        }
+        Command::MemoryListOrphans { opts } => {
+            memory_list_orphans(&opts)?;
             Ok(0)
         }
         Command::BenchTools { suite } => {
@@ -648,6 +661,43 @@ async fn memory_reindex(opts: &CliOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `nuomi memory list-orphans` — read-only listing of session-scope rows
+/// whose session is gone, soft-deleted or archived (ADR-0048 D1). They are
+/// invisible to every agent and can only age out; listing them lets a human
+/// re-dispatch the fact or delete it explicitly.
+fn memory_list_orphans(opts: &CliOptions) -> anyhow::Result<()> {
+    use nuomi_core::store::repos::memory;
+    use nuomi_core::store::{migrations, Db};
+
+    let db_env = std::env::var("NUOMI_DB_PATH").ok();
+    let db_path = resolve_db_path(opts.db.clone(), db_env);
+    let db = Db::open(db_path.to_string_lossy().as_ref())?;
+    migrations::run(&db.0)?;
+
+    let limit = opts.limit.unwrap_or(200).max(1);
+    let rows = memory::list_orphan_session_rows(&db.0, limit)?;
+    if rows.is_empty() {
+        println!("No orphaned session memories.");
+        return Ok(());
+    }
+    println!(
+        "{} orphaned session memor{}:",
+        rows.len(),
+        if rows.len() == 1 { "y" } else { "ies" }
+    );
+    for row in rows {
+        let excerpt: String = row.content.chars().take(120).collect();
+        println!(
+            "  {} | session {} | {}",
+            row.id,
+            row.session_id.unwrap_or_else(|| "<none>".into()),
+            excerpt
+        );
+    }
+    println!("These rows stay invisible until the session TTL retires them.");
+    Ok(())
+}
+
 fn evolution_rollback(snapshot_id: Option<String>, opts: &CliOptions) -> anyhow::Result<()> {
     use nuomi_core::store::repos::evolution_snapshots;
     use nuomi_core::store::{migrations, Db};
@@ -690,6 +740,15 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_memory_list_orphans() {
+        let cmd = parse_args(&args(&["memory", "list-orphans", "--limit", "10"])).unwrap();
+        match cmd {
+            Command::MemoryListOrphans { opts } => assert_eq!(opts.limit, Some(10)),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

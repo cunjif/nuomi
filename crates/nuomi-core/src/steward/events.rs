@@ -230,18 +230,18 @@ pub fn mirror_to_journal(
 
 /// Sets the online-learning authorization (shared with `evolution::research`).
 ///
-/// Uses the same `MemoryService` and the same marker key, so the steward
-/// and the evolution research scheduler share a single authorization state.
+/// Both paths read the same `app_settings` key (ADR-0048 D6), so the steward
+/// and the evolution research scheduler share one authorization state.
 pub async fn set_online_authorization(
-    mem: &crate::plugins::MemoryService,
+    db_path: impl Into<std::sync::Arc<str>>,
     authorized: bool,
 ) -> Result<(), StoreError> {
-    crate::evolution::research::set_online_authorized(mem, authorized).await
+    crate::evolution::research::set_online_authorized(db_path, authorized).await
 }
 
 /// Reads the online-learning authorization (shared with `evolution::research`).
-pub async fn online_authorized(mem: &crate::plugins::MemoryService) -> bool {
-    crate::evolution::research::online_authorized(mem).await
+pub async fn online_authorized(db_path: impl Into<std::sync::Arc<str>>) -> bool {
+    crate::evolution::research::online_authorized(db_path).await
 }
 
 /// Lists steward events, optionally filtered by `aggregate_id` and/or `kind_prefix`.

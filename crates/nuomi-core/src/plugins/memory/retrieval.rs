@@ -89,6 +89,13 @@ mod tests {
             layer: layer.into(),
             valid_from: at,
             valid_to: None,
+            scope: crate::domain::MemoryScope::Global,
+            workspace_id: None,
+            session_id: None,
+            origin_memory_id: None,
+            grant_id: None,
+            last_recalled_at: None,
+            invalidated_at: None,
         }
     }
 

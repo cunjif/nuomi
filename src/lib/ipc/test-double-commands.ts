@@ -1608,7 +1608,7 @@ export function testDoubleCommands(): CommandSet {
     async stopConversation(_sessionId) {
       return ok(null);
     },
-    async rememberMemory(content, tags, kind, userProfile, _roleId, _sourceSessionId) {
+    async rememberMemory(content, tags, kind, userProfile, _roleId, _sourceSessionId, scope) {
       const entry = {
         id: nextId("mem"),
         content,
@@ -1619,14 +1619,23 @@ export function testDoubleCommands(): CommandSet {
         createdAt: Date.now(),
         updatedAt: Date.now(),
         roleId: null,
+        scope: scope ?? "global",
+        workspaceId: null,
+        sessionId: null,
       };
       return ok(entry);
     },
     async recallMemory(_query, _tag, _roleId, _limit) {
       return ok<import("./bindings.gen").MemoryEntryDto[]>([]);
     },
-    async listMemory(_roleId, _limit) {
+    async listMemory(_roleId, _limit, _scope) {
       return ok<import("./bindings.gen").MemoryEntryDto[]>([]);
+    },
+    async listMemoryGrants(_workspaceId) {
+      return ok<import("./bindings.gen").MemoryGrantDto[]>([]);
+    },
+    async decideMemoryGrant(_grantId, _approve) {
+      return ok(true);
     },
     async memoryEmbeddingCoverage() {
       return ok({ active: 0, embedded: 0 });

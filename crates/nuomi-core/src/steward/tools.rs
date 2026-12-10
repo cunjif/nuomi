@@ -13,7 +13,9 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::task::spawn_blocking;
 
+use crate::domain::MemoryReader;
 use crate::harness::EventBus;
+use crate::plugins::MemoryService;
 use crate::providers::{SecretStore, ToolDef};
 use crate::store::Db;
 
@@ -106,6 +108,7 @@ const REPRODUCIBLE_STEWARD_TOOLS: &[&str] = &[
     "list_schedules",
     "list_tasks",
     "read_artifact",
+    "memory_recall",
 ];
 
 /// Serializes a tool definition into the providers-layer `ToolDef` wire type.
@@ -171,6 +174,9 @@ impl StewardToolRegistry {
             Arc::new(DispatchTaskNowTool),
             Arc::new(ListTasksTool),
             Arc::new(ReadArtifactTool),
+            Arc::new(MemoryRecallTool),
+            Arc::new(MemoryDispatchTool),
+            Arc::new(MemoryGrantDecideTool),
         ]
     }
 
@@ -260,7 +266,12 @@ impl StewardTool for ReadAppStateTool {
         ctx: &StewardToolContext,
         _arguments: &serde_json::Value,
     ) -> Result<ToolOutcome, StewardError> {
-        let snap = snapshot::read(Arc::clone(&ctx.db_path), &ctx.workspace_id).await?;
+        let snap = snapshot::read(
+            Arc::clone(&ctx.db_path),
+            &ctx.workspace_id,
+            Some(&ctx.session_id),
+        )
+        .await?;
         Ok(ToolOutcome::Result(serde_json::to_value(&snap)?))
     }
 }
@@ -492,6 +503,11 @@ impl StewardTool for CreateBackgroundTaskTool {
                     "type": "string",
                     "default": "",
                     "description": "Detailed instructions for the task."
+                },
+                "memory_grant_ids": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Pending memory grants to confirm together with this dispatch (ADR-0048 D4). Use the ids returned by memory_publish_global."
                 }
             },
             "required": ["title"],
@@ -556,10 +572,38 @@ impl StewardTool for CreateBackgroundTaskTool {
         })
         .await
         .map_err(|e| StewardError::Store(format!("join error: {e}")))??;
+
+        // ADR-0048 D4: a dispatch may carry the grants the steward promised in
+        // the same breath. Confirming them here keeps the task and the memory
+        // it relies on from landing in different turns.
+        let grant_ids: Vec<String> = arguments
+            .get("memory_grant_ids")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut confirmed = Vec::new();
+        for grant_id in &grant_ids {
+            let entry = crate::services::memory_grants::confirm(
+                Arc::clone(&ctx.db_path),
+                grant_id,
+                "steward",
+            )
+            .await
+            .map_err(|e| StewardError::Store(format!("grant {grant_id}: {e}")))?;
+            confirmed.push(entry.id);
+        }
+
         Ok(ToolOutcome::Result(json!({
             "task_id": task.id,
             "status": task.status.as_str(),
             "workspace_id": task.workspace_id,
+            "confirmed_memory_ids": confirmed,
         })))
     }
 }
@@ -975,6 +1019,224 @@ impl StewardTool for ReadArtifactTool {
     }
 }
 
+/// `memory_recall` — scoped long-term memory lookup for the steward
+/// (ADR-0048 P2). Reads global + this workspace's project rows + this
+/// session's session rows, never another agent's private ones (D3).
+struct MemoryRecallTool;
+
+/// Default / cap for the `memory_recall` limit argument.
+const MEMORY_RECALL_DEFAULT_LIMIT: u32 = 10;
+const MEMORY_RECALL_MAX_LIMIT: u32 = 50;
+
+#[async_trait]
+impl StewardTool for MemoryRecallTool {
+    fn name(&self) -> &'static str {
+        "memory_recall"
+    }
+
+    fn description(&self) -> &'static str {
+        "Search long-term memory. Visible scopes: global facts, this \
+         workspace's project memory, and this conversation's session memory."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keyword or phrase to search for. Omit for recent entries."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MEMORY_RECALL_MAX_LIMIT,
+                    "description": "Maximum entries to return."
+                }
+            },
+            "additionalProperties": false,
+        })
+    }
+
+    async fn execute(
+        &self,
+        ctx: &StewardToolContext,
+        arguments: &serde_json::Value,
+    ) -> Result<ToolOutcome, StewardError> {
+        let query = arguments
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_string);
+        let limit = arguments
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(MEMORY_RECALL_DEFAULT_LIMIT)
+            .clamp(1, MEMORY_RECALL_MAX_LIMIT);
+        let reader = MemoryReader::steward(
+            ctx.workspace_id.clone(),
+            ctx.session_id.clone(),
+            super::settings::STEWARD_MAIN_ROLE_ID,
+        );
+        let mem = MemoryService::new(Arc::clone(&ctx.db_path));
+        let hits = mem
+            .recall_scoped(&reader, query, None, limit)
+            .await
+            .map_err(|e| StewardError::Store(e.to_string()))?;
+        Ok(ToolOutcome::Result(json!({
+            "memories": hits
+                .iter()
+                .map(|m| json!({
+                    "id": m.id,
+                    "scope": m.scope.as_str(),
+                    "kind": m.kind,
+                    "content": m.content,
+                    "tags": m.tags,
+                }))
+                .collect::<Vec<_>>(),
+        })))
+    }
+}
+
+/// `memory_dispatch` — copy one global fact into this project so RoleAgents
+/// can see it (ADR-0048 D2). Project scope is already writable by every agent
+/// in the workspace, so the steward may confirm its own dispatch; global
+/// promotion still requires the explicit publish flow.
+struct MemoryDispatchTool;
+
+#[async_trait]
+impl StewardTool for MemoryDispatchTool {
+    fn name(&self) -> &'static str {
+        "memory_dispatch"
+    }
+
+    fn description(&self) -> &'static str {
+        "Publish a fact into this workspace's project memory so every \
+         RoleAgent here can recall it. Use for durable project conventions."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": "The fact to publish into the project."
+                },
+                "origin_memory_id": {
+                    "type": "string",
+                    "description": "Id of the global memory this copies from, when there is one."
+                }
+            },
+            "required": ["content"],
+            "additionalProperties": false,
+        })
+    }
+
+    async fn execute(
+        &self,
+        ctx: &StewardToolContext,
+        arguments: &serde_json::Value,
+    ) -> Result<ToolOutcome, StewardError> {
+        let content = arguments
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| StewardError::Intent("missing or empty 'content'".into()))?
+            .to_string();
+        let origin = arguments
+            .get("origin_memory_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let grant = crate::services::memory_grants::request_dispatch(
+            Arc::clone(&ctx.db_path),
+            &ctx.workspace_id,
+            content,
+            origin,
+            Some(ctx.session_id.clone()),
+        )
+        .await
+        .map_err(|e| StewardError::Store(e.to_string()))?;
+        let entry =
+            crate::services::memory_grants::confirm(Arc::clone(&ctx.db_path), &grant.id, "steward")
+                .await
+                .map_err(|e| StewardError::Store(e.to_string()))?;
+        Ok(ToolOutcome::Result(json!({
+            "grant_id": grant.id,
+            "memory_id": entry.id,
+            "scope": entry.scope.as_str(),
+            "workspace_id": entry.workspace_id,
+        })))
+    }
+}
+
+/// `memory_grant_decide` — the steward exercising the "steward approval"
+/// branch of D4 for a RoleAgent's `publish_global` request.
+struct MemoryGrantDecideTool;
+
+#[async_trait]
+impl StewardTool for MemoryGrantDecideTool {
+    fn name(&self) -> &'static str {
+        "memory_grant_decide"
+    }
+
+    fn description(&self) -> &'static str {
+        "Approve or deny a pending global-memory request raised by a RoleAgent. \
+         Approving writes the fact to global scope; denying writes nothing."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "grant_id": {
+                    "type": "string",
+                    "description": "Id of the pending memory grant."
+                },
+                "approve": {
+                    "type": "boolean",
+                    "description": "true to approve, false to deny."
+                }
+            },
+            "required": ["grant_id", "approve"],
+            "additionalProperties": false,
+        })
+    }
+
+    async fn execute(
+        &self,
+        ctx: &StewardToolContext,
+        arguments: &serde_json::Value,
+    ) -> Result<ToolOutcome, StewardError> {
+        let grant_id = arguments
+            .get("grant_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| StewardError::Intent("missing or empty 'grant_id'".into()))?
+            .to_string();
+        let approve = arguments
+            .get("approve")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| StewardError::Intent("missing 'approve' (boolean)".into()))?;
+        if approve {
+            crate::services::memory_grants::confirm(Arc::clone(&ctx.db_path), &grant_id, "steward")
+                .await
+                .map_err(|e| StewardError::Store(e.to_string()))?;
+        } else {
+            crate::services::memory_grants::deny(Arc::clone(&ctx.db_path), &grant_id, "steward")
+                .await
+                .map_err(|e| StewardError::Store(e.to_string()))?;
+        }
+        Ok(ToolOutcome::Result(json!({
+            "grant_id": grant_id,
+            "status": if approve { "confirmed" } else { "denied" },
+        })))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1026,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_has_eight_tools_in_order() {
+    fn builtin_registry_has_twelve_tools_in_order() {
         let reg = StewardToolRegistry::with_builtin_tools();
         assert_eq!(
             reg.names(),
@@ -1040,6 +1302,9 @@ mod tests {
                 "dispatch_task_now",
                 "list_tasks",
                 "read_artifact",
+                "memory_recall",
+                "memory_dispatch",
+                "memory_grant_decide",
             ]
         );
     }
@@ -1069,7 +1334,7 @@ mod tests {
     fn tool_defs_serialization_format() {
         let reg = StewardToolRegistry::with_builtin_tools();
         let defs = reg.tool_defs();
-        assert_eq!(defs.len(), 9);
+        assert_eq!(defs.len(), 12);
         for def in &defs {
             assert!(!def.name.is_empty());
             assert!(!def.description.is_empty());

@@ -148,7 +148,7 @@ impl PeriodicResearch {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        if !online_authorized(&memory).await {
+                        if !online_authorized(memory.db_path()).await {
                             continue;
                         }
                         // Automatic trigger: honor the per-target cooldown
@@ -244,7 +244,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mem = MemoryService::new(dir.path().join("cd.db").to_string_lossy().to_string());
-        set_online_authorized(&mem, true).await.unwrap();
+        set_online_authorized(mem.db_path(), true).await.unwrap();
 
         let overrides = HashMap::from([("github.com".to_string(), server.uri())]);
         let fetcher = Arc::new(ResearchFetcher::with_overrides(
@@ -287,7 +287,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mem = MemoryService::new(dir.path().join("a.db").to_string_lossy().to_string());
-        set_online_authorized(&mem, true).await.unwrap();
+        set_online_authorized(mem.db_path(), true).await.unwrap();
 
         let overrides = HashMap::from([("github.com".to_string(), server.uri())]);
         let fetcher = Arc::new(ResearchFetcher::with_overrides(

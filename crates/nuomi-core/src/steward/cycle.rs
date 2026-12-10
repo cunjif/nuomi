@@ -831,22 +831,13 @@ enum PhaseKind {
 
 // ============================================================ helpers
 
-/// Reads the `online_authorized` flag from the `steward_ai` singleton.
+/// Reads the persisted online-learning authorization.
+///
+/// ADR-0048 D6 moved the switch to `app_settings`; the `steward_ai` column is
+/// legacy and no longer written, so this must go through the same reader as
+/// `evolution::research` or the two would disagree.
 async fn read_online_authorized(db_path: &Arc<str>) -> bool {
-    let db_path = db_path.clone();
-    spawn_blocking(move || {
-        let db = Db::open(&db_path)?;
-        let conn = &db.0;
-        Ok::<_, StewardError>(
-            steward::get_steward_ai(conn)
-                .ok()
-                .flatten()
-                .is_some_and(|ai| ai.online_authorized),
-        )
-    })
-    .await
-    .map(|r| r.unwrap_or(false))
-    .unwrap_or(false)
+    crate::evolution::research::online_authorized(Arc::clone(db_path)).await
 }
 
 /// Ensures a placeholder task exists for a phase (for FK-valid artifacts).

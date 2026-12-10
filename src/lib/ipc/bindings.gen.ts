@@ -1254,9 +1254,9 @@ async stopConversation(sessionId: string) : Promise<Result<null, IpcError>> {
     else return { status: "error", error: e  as any };
 }
 },
-async rememberMemory(content: string, tags: string[], kind: string, userProfile: boolean, roleId: string | null, sourceSessionId: string | null) : Promise<Result<MemoryEntryDto, IpcError>> {
+async rememberMemory(content: string, tags: string[], kind: string, userProfile: boolean, roleId: string | null, sourceSessionId: string | null, scope: string | null) : Promise<Result<MemoryEntryDto, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("remember_memory", { content, tags, kind, userProfile, roleId, sourceSessionId }) };
+    return { status: "ok", data: await TAURI_INVOKE("remember_memory", { content, tags, kind, userProfile, roleId, sourceSessionId, scope }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1278,9 +1278,25 @@ async memoryEmbeddingCoverage() : Promise<Result<MemoryCoverageDto, IpcError>> {
     else return { status: "error", error: e  as any };
 }
 },
-async listMemory(roleId: string | null, limit: number) : Promise<Result<MemoryEntryDto[], IpcError>> {
+async listMemory(roleId: string | null, limit: number, scope: string | null) : Promise<Result<MemoryEntryDto[], IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("list_memory", { roleId, limit }) };
+    return { status: "ok", data: await TAURI_INVOKE("list_memory", { roleId, limit, scope }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listMemoryGrants(workspaceId: string | null) : Promise<Result<MemoryGrantDto[], IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_memory_grants", { workspaceId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async decideMemoryGrant(grantId: string, approve: boolean) : Promise<Result<boolean, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("decide_memory_grant", { grantId, approve }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2660,12 +2676,36 @@ active: number;
  * Of those, how many carry a vector for the configured model.
  */
 embedded: number }
-export type MemoryEntryDto = { id: string; content: string; sourceSessionId: string | null; tags: string[]; kind: string; userProfile: boolean; createdAt: number; updatedAt: number; roleId: string | null }
+export type MemoryEntryDto = { id: string; content: string; sourceSessionId: string | null; tags: string[]; kind: string; userProfile: boolean; createdAt: number; updatedAt: number; roleId: string | null; 
+/**
+ * Visibility scope (ADR-0048): global | project | session.
+ */
+scope: string; workspaceId: string | null; sessionId: string | null }
+/**
+ * A pending memory-scope grant awaiting a human decision (ADR-0048 §3).
+ */
+export type MemoryGrantDto = { id: string; kind: string; content: string; requestedBy: string; status: string; targetWorkspaceId: string | null; originMemoryId: string | null; createdAt: number; decidedBy: string | null; decidedAt: number | null }
 export type MemoryPolicyDto = { retentionDays: number; retrieval: RetrievalStrategyDto; 
 /**
  * Embedding endpoint + model (ADR-0044). Both empty = embedding off.
  */
-embeddingProviderId?: string | null; embeddingModel?: string | null; embeddingTopK?: number; hybridRrfK?: number; minSimilarity?: number }
+embeddingProviderId?: string | null; embeddingModel?: string | null; embeddingTopK?: number; hybridRrfK?: number; minSimilarity?: number; 
+/**
+ * Session-scope TTL (ADR-0048 D11).
+ */
+sessionRetentionDays?: number; 
+/**
+ * Project-scope TTL.
+ */
+projectRetentionDays?: number; 
+/**
+ * Global-scope TTL; `0` = never auto-retire.
+ */
+globalRetentionDays?: number; 
+/**
+ * Recency-decay half life in hours (ADR-0048 D12).
+ */
+decayHalfLifeHours?: number }
 export type MemorySummaryDto = { id: string; content: string; tags: string[]; kind: string; userProfile: boolean; roleId: string | null; sourceSessionId: string | null; createdAt: number; updatedAt: number }
 export type MessageQueueItemDto = { id: string; text: string; seq: number; createdAt: number }
 export type MessageStatsDto = { total: number; clearedAt: number | null }

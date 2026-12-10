@@ -199,6 +199,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         tauri_cmds::recall_memory,
         tauri_cmds::memory_embedding_coverage,
         tauri_cmds::list_memory,
+        tauri_cmds::list_memory_grants,
+        tauri_cmds::decide_memory_grant,
         tauri_cmds::delete_memory,
         tauri_cmds::revoke_preference,
         tauri_cmds::evolution_reload_frontend,

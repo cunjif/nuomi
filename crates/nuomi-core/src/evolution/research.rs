@@ -6,16 +6,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::domain::EvolutionSettings;
-use crate::plugins::MemoryService;
-use crate::store::StoreError;
+use crate::store::{repos, StoreError};
 
 use super::EvolutionError;
 
 /// Fetch excerpts are truncated to this many characters.
 pub const MAX_EXCERPT_CHARS: usize = 8000;
-
-const AUTH_TAG: &str = "setting";
-const AUTH_MARKER: &str = "evolution_online_authorized";
 
 /// The fixed research allowlist. Production sources only — tests inject
 /// local mock servers via `ResearchFetcher` URL overrides.
@@ -223,38 +219,43 @@ impl ResearchScheduler {
     }
 }
 
-/// Persists the permanent online-learning authorization switch in the
-/// `memory_entries` table (`kind="setting"`, marker-prefixed content).
-/// Newest matching entry wins.
+/// Persists the permanent online-learning authorization switch in
+/// `app_settings` (ADR-0048 D6 moved it out of `memory_entries`).
 pub async fn set_online_authorized(
-    mem: &MemoryService,
+    db_path: impl Into<Arc<str>>,
     authorized: bool,
 ) -> Result<(), StoreError> {
-    mem.remember(
-        format!("{AUTH_MARKER}={authorized}"),
-        None,
-        vec![AUTH_TAG.to_string()],
-        "setting",
-        false,
-        None,
-    )
+    let path: Arc<str> = db_path.into();
+    let value = if authorized { "true" } else { "false" }.to_string();
+    tokio::task::spawn_blocking(move || {
+        let db = crate::store::Db::open(&path)?;
+        crate::store::migrations::run(&db.0)?;
+        repos::settings::set(&db.0, repos::settings::EVOLUTION_ONLINE_AUTHORIZED, &value)
+    })
     .await
-    .map(|_| ())
+    .map_err(join_error)??;
+    Ok(())
 }
 
 /// Reads the persisted authorization switch (defaults to `false`).
-pub async fn online_authorized(mem: &MemoryService) -> bool {
-    match mem.recall(None, Some(AUTH_TAG.to_string()), None, 10).await {
-        Ok(entries) => entries
-            .into_iter()
-            .find_map(|m| {
-                m.content
-                    .strip_prefix(&format!("{AUTH_MARKER}="))
-                    .map(|v| v == "true")
-            })
-            .unwrap_or(false),
-        Err(_) => false,
-    }
+pub async fn online_authorized(db_path: impl Into<Arc<str>>) -> bool {
+    let path: Arc<str> = db_path.into();
+    let value = tokio::task::spawn_blocking(move || {
+        let db = crate::store::Db::open(&path).ok()?;
+        crate::store::migrations::run(&db.0).ok()?;
+        repos::settings::get(&db.0, repos::settings::EVOLUTION_ONLINE_AUTHORIZED)
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+    matches!(value.as_deref(), Some("true" | "1" | "on"))
+}
+
+/// Maps a blocking-task join failure onto the store error surface.
+fn join_error(e: tokio::task::JoinError) -> StoreError {
+    StoreError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
 
 #[cfg(test)]
@@ -362,16 +363,14 @@ mod tests {
     async fn authorization_switch_persists_across_service_instances() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auth.db");
-        let mem = MemoryService::new(path.to_string_lossy().to_string());
+        let db_path: Arc<str> = Arc::from(path.to_string_lossy().to_string());
 
-        assert!(!online_authorized(&mem).await);
-        set_online_authorized(&mem, true).await.unwrap();
-        // A fresh instance over the same db sees the persisted switch.
-        let mem2 = MemoryService::new(path.to_string_lossy().to_string());
-        assert!(online_authorized(&mem2).await);
+        assert!(!online_authorized(db_path.clone()).await);
+        set_online_authorized(db_path.clone(), true).await.unwrap();
+        // A fresh service over the same db sees the persisted switch.
+        assert!(online_authorized(db_path.clone()).await);
 
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        set_online_authorized(&mem2, false).await.unwrap();
-        assert!(!online_authorized(&mem2).await);
+        set_online_authorized(db_path.clone(), false).await.unwrap();
+        assert!(!online_authorized(db_path.clone()).await);
     }
 }

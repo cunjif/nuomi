@@ -1384,6 +1384,7 @@ pub async fn stop_conversation(
 
 #[tauri::command]
 #[specta::specta]
+#[allow(clippy::too_many_arguments)]
 pub async fn remember_memory(
     state: tauri::State<'_, AppState>,
     content: String,
@@ -1392,6 +1393,7 @@ pub async fn remember_memory(
     user_profile: bool,
     role_id: Option<String>,
     source_session_id: Option<String>,
+    scope: Option<String>,
 ) -> Result<commands::MemoryEntryDto, IpcError> {
     commands::impl_remember_memory(
         &state,
@@ -1401,6 +1403,7 @@ pub async fn remember_memory(
         user_profile,
         role_id,
         source_session_id,
+        scope,
     )
     .await
 }
@@ -1430,8 +1433,28 @@ pub async fn list_memory(
     state: tauri::State<'_, AppState>,
     role_id: Option<String>,
     limit: u32,
+    scope: Option<String>,
 ) -> Result<Vec<commands::MemoryEntryDto>, IpcError> {
-    commands::impl_list_memory(&state, role_id, limit).await
+    commands::impl_list_memory(&state, role_id, limit, scope).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_memory_grants(
+    state: tauri::State<'_, AppState>,
+    workspace_id: Option<String>,
+) -> Result<Vec<commands::MemoryGrantDto>, IpcError> {
+    commands::impl_list_memory_grants(&state, workspace_id).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn decide_memory_grant(
+    state: tauri::State<'_, AppState>,
+    grant_id: String,
+    approve: bool,
+) -> Result<bool, IpcError> {
+    commands::impl_decide_memory_grant(&state, grant_id, approve).await
 }
 
 #[tauri::command]

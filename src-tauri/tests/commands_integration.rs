@@ -241,11 +241,9 @@ async fn schedule_crud_validates_expression() {
 #[tokio::test]
 async fn approval_flow_via_commands() {
     use nuomi_core::plugins::approval_gate::{self, SensitiveToolPolicy};
-    use nuomi_core::plugins::MemoryService;
 
     let (state, _dir) = boot(vec![ChatResponse::default()]).await;
-    let mem = MemoryService::new(state.db_path.clone());
-    approval_gate::set_sensitive_tools(&mem, &["fs.write*".to_string()])
+    approval_gate::set_sensitive_tools(state.db_path.clone(), &["fs.write*".to_string()])
         .await
         .unwrap();
 

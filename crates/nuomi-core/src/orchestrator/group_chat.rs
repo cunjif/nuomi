@@ -253,17 +253,40 @@ impl GroupChatExecutor {
                         let tags = mc.tags.clone();
                         let rid = role.id.clone();
                         let text = response.content.clone();
+                        // ADR-0048 P1: the utterance lands in SESSION scope
+                        // for this role; without a workspace binding the
+                        // pre-0048 global path still applies.
+                        let reader = input.workspace_id.clone().map(|ws| {
+                            crate::domain::MemoryReader::role(ws, sid.clone(), rid.clone())
+                        });
                         tokio::spawn(async move {
-                            let _ = mem
-                                .remember(
-                                    text,
-                                    Some(sid),
-                                    tags,
-                                    "group_chat_utterance",
-                                    false,
-                                    Some(rid),
-                                )
-                                .await;
+                            match &reader {
+                                Some(reader) => {
+                                    let _ = mem
+                                        .remember_scoped(
+                                            reader,
+                                            crate::domain::MemoryScope::Session,
+                                            text,
+                                            Some(sid),
+                                            tags,
+                                            "group_chat_utterance",
+                                            false,
+                                        )
+                                        .await;
+                                }
+                                None => {
+                                    let _ = mem
+                                        .remember(
+                                            text,
+                                            Some(sid),
+                                            tags,
+                                            "group_chat_utterance",
+                                            false,
+                                            Some(rid),
+                                        )
+                                        .await;
+                                }
+                            }
                         });
                     }
                 }
@@ -395,7 +418,19 @@ impl GroupChatExecutor {
         // cross-session knowledge to the discussion.
         if let Some(mem) = memory {
             let keyword = input.task.split_whitespace().next().map(str::to_string);
-            if let Ok(hits) = mem.recall(keyword, None, Some(role.id.clone()), 5).await {
+            // ADR-0048 P1: scope the recall to the speaker's project + this
+            // session; no workspace binding keeps the pre-0048 role rule.
+            let reader = input.workspace_id.clone().map(|ws| {
+                crate::domain::MemoryReader::role(ws, input.session_id.clone(), role.id.clone())
+            });
+            let hits_result = match &reader {
+                Some(reader) => mem.recall_scoped(reader, keyword, None, 5).await.ok(),
+                None => mem
+                    .recall(keyword, None, Some(role.id.clone()), 5)
+                    .await
+                    .ok(),
+            };
+            if let Some(hits) = hits_result {
                 if !hits.is_empty() {
                     let digest = hits
                         .iter()

@@ -2,21 +2,19 @@
 //! intercepts `PreToolCall`; a hit creates a pending approval row and the
 //! caller pauses the loop until a human resolves it.
 //!
-//! Persistence reuses the `memory_entries` table for the policy
-//! (`kind="setting"`, marker-prefixed content — same pattern as
-//! `evolution::research`) and the dedicated `approvals` table (migration 0002)
-//! for decisions. Every request/decision is mirrored into the append-only
+//! The policy lives in `app_settings` (ADR-0048 D6 moved it out of
+//! `memory_entries`); decisions live in the dedicated `approvals` table
+//! (migration 0002). Every request/decision is mirrored into the append-only
 //! `events` log under aggregate `"run"`.
 
 use std::sync::Arc;
 
 use crate::domain::{new_id, now_ms, Approval, ApprovalDecision};
-use crate::plugins::MemoryService;
 use crate::store::{migrations, repos, StoreError};
 
 use super::tools::ToolRegistry;
 
-const POLICY_TAG: &str = "setting";
+/// Marker kept for reading pre-0048 rows (migration input only).
 pub const SENSITIVE_TOOLS_MARKER: &str = "approval_sensitive_tools";
 
 /// Result of a gated `PreToolCall` check.
@@ -51,46 +49,47 @@ impl SensitiveToolPolicy {
     }
 }
 
-/// Persists the sensitive-tool list (`memory_entries`, newest entry wins).
-/// Hot effect: every subsequent [`ApprovalGate::check`] reads this fresh.
+/// Persists the sensitive-tool list in `app_settings` (ADR-0048 D6 moved it
+/// out of `memory_entries`). Hot effect: every subsequent
+/// [`ApprovalGate::check`] reads this fresh.
 pub async fn set_sensitive_tools(
-    mem: &MemoryService,
+    db_path: impl Into<Arc<str>>,
     patterns: &[String],
 ) -> Result<(), StoreError> {
-    mem.remember(
-        format!(
-            "{SENSITIVE_TOOLS_MARKER}={}",
-            serde_json::to_string(patterns)?
-        ),
-        None,
-        vec![POLICY_TAG.to_string()],
-        "setting",
-        false,
-        None,
-    )
+    let path: Arc<str> = db_path.into();
+    let json = serde_json::to_string(patterns)?;
+    tokio::task::spawn_blocking(move || {
+        let db = crate::store::Db::open(&path)?;
+        crate::store::migrations::run(&db.0)?;
+        repos::settings::set(&db.0, repos::settings::APPROVAL_SENSITIVE_TOOLS, &json)
+    })
     .await
-    .map(|_| ())
+    .map_err(join_error)??;
+    Ok(())
 }
 
 /// Reads the persisted policy; `None` when nothing was ever stored.
 pub async fn read_sensitive_tools(
-    mem: &MemoryService,
+    db_path: impl Into<Arc<str>>,
 ) -> Result<Option<SensitiveToolPolicy>, StoreError> {
-    let hits = mem
-        .recall(
-            Some(SENSITIVE_TOOLS_MARKER.to_string()),
-            Some(POLICY_TAG.to_string()),
-            None,
-            10,
-        )
-        .await?;
-    let prefix = format!("{SENSITIVE_TOOLS_MARKER}=");
-    Ok(hits.into_iter().find_map(|m| {
-        m.content
-            .strip_prefix(&prefix)
-            .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
+    let path: Arc<str> = db_path.into();
+    let raw = tokio::task::spawn_blocking(move || {
+        let db = crate::store::Db::open(&path)?;
+        crate::store::migrations::run(&db.0)?;
+        repos::settings::get(&db.0, repos::settings::APPROVAL_SENSITIVE_TOOLS)
+    })
+    .await
+    .map_err(join_error)??;
+    Ok(raw.and_then(|json| {
+        serde_json::from_str::<Vec<String>>(&json)
+            .ok()
             .map(SensitiveToolPolicy::new)
     }))
+}
+
+/// Maps a blocking-task join failure onto the store error surface.
+fn join_error(e: tokio::task::JoinError) -> StoreError {
+    StoreError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
 
 /// Per-run gate. `fallback_policy` applies until a policy has been persisted
@@ -120,10 +119,6 @@ impl ApprovalGate {
         &self.run_id
     }
 
-    fn mem(&self) -> MemoryService {
-        MemoryService::new(self.db_path.clone())
-    }
-
     /// The PreToolCall check. Sensitive calls create a pending `approvals`
     /// row plus an `approval_requested` event BEFORE the caller pauses.
     pub async fn check(
@@ -131,7 +126,7 @@ impl ApprovalGate {
         tool_name: &str,
         args_json: &serde_json::Value,
     ) -> Result<GateDecision, StoreError> {
-        let policy = match read_sensitive_tools(&self.mem()).await? {
+        let policy = match read_sensitive_tools(self.db_path.clone()).await? {
             Some(persisted) => persisted,
             None => (*self.fallback_policy).clone(),
         };
@@ -395,7 +390,6 @@ mod tests {
     #[tokio::test]
     async fn policy_is_hot_effective_after_set() {
         let (db_path, _dir, run_id) = env().await;
-        let mem = MemoryService::new(db_path.clone());
         let gate = ApprovalGate::new(
             db_path.clone(),
             run_id.clone(),
@@ -409,9 +403,12 @@ mod tests {
         );
 
         // Set lands in storage and the very next check sees it — no restart.
-        set_sensitive_tools(&mem, &["net.*".to_string(), "fs.write".to_string()])
-            .await
-            .unwrap();
+        set_sensitive_tools(
+            db_path.clone(),
+            &["net.*".to_string(), "fs.write".to_string()],
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             gate.check("net.fetch", &json!({})).await.unwrap(),
             GateDecision::RequireApproval { .. }
@@ -433,7 +430,10 @@ mod tests {
         );
 
         // Persisted roundtrip of read_sensitive_tools.
-        let policy = read_sensitive_tools(&mem).await.unwrap().unwrap();
+        let policy = read_sensitive_tools(db_path.clone())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             policy.patterns,
             vec!["net.*".to_string(), "fs.write".to_string()]

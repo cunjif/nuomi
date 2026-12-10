@@ -201,6 +201,56 @@ async fn remember(
     .map(|_| ())
 }
 
+/// Scope-aware apply (ADR-0048 P1): writes into `target` as `reader`, and
+/// closes a superseded row bitemporally — `valid_to` becomes the new fact's
+/// `valid_from` (world time), the discovery moment goes to `invalidated_at`
+/// (D13, following Zep's T / T' split).
+pub async fn apply_scoped(
+    mem: &MemoryService,
+    op: &MemoryOp,
+    reader: &crate::domain::MemoryReader,
+    target: crate::domain::MemoryScope,
+    fact: String,
+    source_session_id: Option<String>,
+    tags: Vec<String>,
+) -> Result<(), crate::plugins::memory::MemoryError> {
+    use crate::domain::now_ms;
+    match op {
+        MemoryOp::NoOp => Ok(()),
+        MemoryOp::Delete { target: id } => {
+            mem.invalidate_scoped(reader, id.clone()).await?;
+            Ok(())
+        }
+        MemoryOp::Update { target: id } => {
+            let now = now_ms();
+            mem.invalidate_bitemporal(id.clone(), now, now).await?;
+            mem.remember_scoped(
+                reader,
+                target,
+                fact,
+                source_session_id,
+                tags,
+                "turn_user_input",
+                false,
+            )
+            .await
+            .map(|_| ())
+        }
+        MemoryOp::Add => mem
+            .remember_scoped(
+                reader,
+                target,
+                fact,
+                source_session_id,
+                tags,
+                "turn_user_input",
+                false,
+            )
+            .await
+            .map(|_| ()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +269,13 @@ mod tests {
             layer: "episodic".into(),
             valid_from: 1,
             valid_to: None,
+            scope: crate::domain::MemoryScope::Global,
+            workspace_id: None,
+            session_id: None,
+            origin_memory_id: None,
+            grant_id: None,
+            last_recalled_at: None,
+            invalidated_at: None,
         }
     }
 
@@ -276,5 +333,73 @@ mod tests {
         let cs = vec![candidate("m1", "likes rust")];
         assert_eq!(decide(None, "m", "new fact", &cs).await, MemoryOp::Add);
         assert_eq!(decide(None, "m", "new fact", &[]).await, MemoryOp::Add);
+    }
+    /// ADR-0048 D13: an UPDATE closes the superseded row with world-time end
+    /// plus a separate system-discovery timestamp (Zep's T / T' split).
+    #[tokio::test]
+    async fn update_closes_the_superseded_row_bitemporally() {
+        use crate::domain::{MemoryReader, MemoryScope};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("decide.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            crate::store::migrations::run(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, title, created_at, updated_at, workspace_id)
+                 VALUES ('s1', 't', 0, 0, 'ws1')",
+                [],
+            )
+            .unwrap();
+        }
+        let svc = MemoryService::new(path.to_string_lossy().to_string());
+        let reader = MemoryReader::role("ws1", "s1", "role-a");
+        let first = svc
+            .remember_scoped(
+                &reader,
+                MemoryScope::Session,
+                "likes rust".into(),
+                Some("s1".into()),
+                vec![],
+                "note",
+                false,
+            )
+            .await
+            .unwrap();
+        let op = parse_decision(
+            &format!(r#"{{"op":"update","target":"{}"}}"#, first.id),
+            std::slice::from_ref(&first),
+        );
+        apply_scoped(
+            &svc,
+            &op,
+            &reader,
+            MemoryScope::Session,
+            "likes python".into(),
+            Some("s1".into()),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let live = svc.list_scoped(&reader, 10).await.unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].content, "likes python");
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let (valid_to, invalidated_at): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT valid_to, invalidated_at FROM memory_entries WHERE id = ?1",
+                [&first.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            valid_to.is_some(),
+            "superseded row must close its world-time window"
+        );
+        assert!(
+            invalidated_at.is_some(),
+            "system discovery time must be recorded"
+        );
     }
 }

@@ -331,6 +331,7 @@ export const ipc = {
     userProfile: boolean,
     roleId?: string | null,
     sourceSessionId?: string | null,
+    scope?: string | null,
   ) =>
     unwrap(
       current.rememberMemory(
@@ -340,6 +341,7 @@ export const ipc = {
         userProfile,
         roleId ?? null,
         sourceSessionId ?? null,
+        scope ?? null,
       ),
     ),
   recallMemory: (
@@ -356,8 +358,12 @@ export const ipc = {
         limit,
       ),
     ),
-  listMemory: (roleId?: string | null, limit: number = 100) =>
-    unwrap(current.listMemory(roleId ?? null, limit)),
+  listMemory: (roleId?: string | null, limit: number = 100, scope?: string | null) =>
+    unwrap(current.listMemory(roleId ?? null, limit, scope ?? null)),
+  listMemoryGrants: (workspaceId?: string | null) =>
+    unwrap(current.listMemoryGrants(workspaceId ?? null)),
+  decideMemoryGrant: (grantId: string, approve: boolean) =>
+    unwrap(current.decideMemoryGrant(grantId, approve)),
   deleteMemory: (id: string) => unwrap(current.deleteMemory(id)),
   memoryEmbeddingCoverage: () => unwrap(current.memoryEmbeddingCoverage()),
   getEvolutionSettings: () => unwrap(current.getEvolutionSettings()),
