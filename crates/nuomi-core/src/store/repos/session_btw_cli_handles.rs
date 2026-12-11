@@ -96,7 +96,11 @@ mod tests {
         // Upsert replaces the id (a BTW fork may hand back a new session).
         upsert(&conn, &handle("s1", "r1", Some("btw-sess-b"))).unwrap();
         assert_eq!(
-            get(&conn, "s1", "r1").unwrap().unwrap().cli_session_id.as_deref(),
+            get(&conn, "s1", "r1")
+                .unwrap()
+                .unwrap()
+                .cli_session_id
+                .as_deref(),
             Some("btw-sess-b")
         );
 
@@ -121,8 +125,9 @@ mod tests {
 
         upsert(&conn, &handle("s1", "r1", Some("btw-sess"))).unwrap();
 
-        let main =
-            crate::store::repos::session_cli_handles::get(&conn, "s1", "r1").unwrap().unwrap();
+        let main = crate::store::repos::session_cli_handles::get(&conn, "s1", "r1")
+            .unwrap()
+            .unwrap();
         assert_eq!(main.cli_session_id.as_deref(), Some("main-sess"));
     }
 }

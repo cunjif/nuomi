@@ -1277,8 +1277,7 @@ mod tests {
         );
         assert!(has);
 
-        let (args, has) =
-            resolve_args(&serde_json::json!(["--json"]), "do it", &[], &[]).unwrap();
+        let (args, has) = resolve_args(&serde_json::json!(["--json"]), "do it", &[], &[]).unwrap();
         assert_eq!(args, vec!["--json".to_string()]);
         assert!(!has);
     }

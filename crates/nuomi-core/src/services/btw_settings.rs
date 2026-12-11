@@ -136,7 +136,12 @@ mod tests {
 
     fn seed() -> (tempfile::TempDir, Db) {
         let dir = tempfile::tempdir().unwrap();
-        let db_path: Arc<str> = Arc::from(dir.path().join("nuomi-test.db").to_string_lossy().to_string());
+        let db_path: Arc<str> = Arc::from(
+            dir.path()
+                .join("nuomi-test.db")
+                .to_string_lossy()
+                .to_string(),
+        );
         let db = Db::open(&db_path).unwrap();
         migrations::run(&db.0).unwrap();
         (dir, db)
@@ -165,7 +170,11 @@ mod tests {
         set(&db.0, MAX_SNAPSHOT_TOKENS_KEY, "4096");
         set(&db.0, MAX_STEPS_KEY, "3");
         set(&db.0, TIMEOUT_MS_KEY, "5000");
-        set(&db.0, DENY_TOOLS_KEY, "[\"write_file\", \" \", \"delete_path\"]");
+        set(
+            &db.0,
+            DENY_TOOLS_KEY,
+            "[\"write_file\", \" \", \"delete_path\"]",
+        );
         let s = BtwSettings::load(&db.0);
         assert!(!s.enabled);
         assert_eq!(s.max_snapshot_tokens, 4096);

@@ -258,7 +258,10 @@ pub struct SideAnswer {
 /// Side effects are limited to: (a) streaming deltas on the `*.btw_delta`
 /// topic, (b) one audit event (`btw` / `steward.btw`). The main transcript,
 /// queue, busy flag, injections and memory are untouched by construction.
-pub async fn ask(db_path: &Arc<str>, req: SideQuestionRequest) -> Result<SideAnswer, SideQuestionError> {
+pub async fn ask(
+    db_path: &Arc<str>,
+    req: SideQuestionRequest,
+) -> Result<SideAnswer, SideQuestionError> {
     if !req.settings.enabled {
         return Err(SideQuestionError::Disabled);
     }
@@ -367,14 +370,16 @@ pub async fn ask(db_path: &Arc<str>, req: SideQuestionRequest) -> Result<SideAns
 
             for call in &response.tool_calls {
                 tool_calls.push(call.name.clone());
-                let content = clip(match req.tools.call(&call.name, &tool_ctx, &call.arguments).await {
-                    ToolResult::Ok { content, .. } => content,
-                    ToolResult::Err(error) => format!("[tool error] {}", error.to_json()),
-                    ToolResult::Suspend(_) => {
-                        "[tool error] confirmation tools are unavailable in a side question"
-                            .to_string()
-                    }
-                });
+                let content = clip(
+                    match req.tools.call(&call.name, &tool_ctx, &call.arguments).await {
+                        ToolResult::Ok { content, .. } => content,
+                        ToolResult::Err(error) => format!("[tool error] {}", error.to_json()),
+                        ToolResult::Suspend(_) => {
+                            "[tool error] confirmation tools are unavailable in a side question"
+                                .to_string()
+                        }
+                    },
+                );
                 messages.push(ChatMessage::tool_result(call.id.clone(), content));
             }
         }
@@ -517,7 +522,9 @@ pub async fn ask_for_session(
             overlay,
             ..
         } => (provider, model, overlay),
-        crate::services::SingleRoleContext::EnvFallback => (fallback_provider, fallback_model, None),
+        crate::services::SingleRoleContext::EnvFallback => {
+            (fallback_provider, fallback_model, None)
+        }
     };
 
     let role_id = if matches!(target.kind, crate::domain::AgentRefKind::Role) {
@@ -593,11 +600,7 @@ async fn is_message_event(db_path: &Arc<str>, session_id: &str, seq: i64) -> boo
             .and_then(|db| {
                 repos::events::list_by_aggregate(&db.0, "session", &sid, None)
                     .ok()
-                    .map(|events| {
-                        events
-                            .iter()
-                            .any(|e| e.seq == seq && e.kind == "message")
-                    })
+                    .map(|events| events.iter().any(|e| e.seq == seq && e.kind == "message"))
             })
             .unwrap_or(false)
     })
@@ -650,17 +653,22 @@ async fn load_participants(
 ) -> Result<Vec<crate::services::ResolvedAgent>, SideQuestionError> {
     let path = Arc::clone(db_path);
     let sid = session_id.to_string();
-    tokio::task::spawn_blocking(move || -> Result<Vec<crate::services::ResolvedAgent>, StoreError> {
-        let db = Db::open(&path)?;
-        crate::services::resolve_participants(&db.0, &sid)
-    })
+    tokio::task::spawn_blocking(
+        move || -> Result<Vec<crate::services::ResolvedAgent>, StoreError> {
+            let db = Db::open(&path)?;
+            crate::services::resolve_participants(&db.0, &sid)
+        },
+    )
     .await
     .map_err(|e| SideQuestionError::Store(e.to_string()))?
     .map_err(|e| SideQuestionError::Store(e.to_string()))
 }
 
 /// Role → bound CLI agent profile, when the role binds one.
-async fn role_cli_profile(db_path: &Arc<str>, role_id: &str) -> Option<crate::domain::AgentProfile> {
+async fn role_cli_profile(
+    db_path: &Arc<str>,
+    role_id: &str,
+) -> Option<crate::domain::AgentProfile> {
     let path = Arc::clone(db_path);
     let rid = role_id.to_string();
     tokio::task::spawn_blocking(move || -> Option<crate::domain::AgentProfile> {
@@ -720,14 +728,10 @@ pub async fn ask_steward(
         }
     }
 
-    let snapshot = crate::steward::kernel::steward_timeline(
-        Arc::clone(db_path),
-        session_id,
-        200,
-        context_seq,
-    )
-    .await
-    .map_err(|e| SideQuestionError::Store(e.to_string()))?;
+    let snapshot =
+        crate::steward::kernel::steward_timeline(Arc::clone(db_path), session_id, 200, context_seq)
+            .await
+            .map_err(|e| SideQuestionError::Store(e.to_string()))?;
 
     let registry = ToolRegistry::new();
     crate::tools::adapter_steward::register_builtins(&registry)
@@ -850,7 +854,8 @@ fn merge_usage(acc: &mut Option<Usage>, next: Option<Usage>) {
             Some(current) => {
                 current.prompt_tokens += next.prompt_tokens;
                 current.completion_tokens += next.completion_tokens;
-                current.cache_read_tokens = opt_add(current.cache_read_tokens, next.cache_read_tokens);
+                current.cache_read_tokens =
+                    opt_add(current.cache_read_tokens, next.cache_read_tokens);
                 current.cache_write_tokens =
                     opt_add(current.cache_write_tokens, next.cache_write_tokens);
             }
@@ -936,7 +941,14 @@ async fn append_audit(
     let sid = session_id.to_string();
     let _ = tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
         let db = Db::open(&path)?;
-        repos::events::append(&db.0, aggregate, &sid, kind, &payload, crate::domain::now_ms())?;
+        repos::events::append(
+            &db.0,
+            aggregate,
+            &sid,
+            kind,
+            &payload,
+            crate::domain::now_ms(),
+        )?;
         Ok(())
     })
     .await;
@@ -1001,9 +1013,13 @@ mod tests {
         ))
         .await
         .unwrap();
-        reg.register(tool("half_migrated", Some(ToolAnnotations::undeclared()), false))
-            .await
-            .unwrap();
+        reg.register(tool(
+            "half_migrated",
+            Some(ToolAnnotations::undeclared()),
+            false,
+        ))
+        .await
+        .unwrap();
         reg.register(tool("undeclared", None, false)).await.unwrap();
         reg.register(tool(
             "ask_confirm",
@@ -1106,7 +1122,9 @@ mod tests {
             .unwrap();
         }
 
-        let snap = conversation_snapshot(&path, "s1", None, None).await.unwrap();
+        let snap = conversation_snapshot(&path, "s1", None, None)
+            .await
+            .unwrap();
         assert_eq!(snap.len(), 2);
         assert_eq!(snap[0].content, "main task");
         assert_eq!(snap[1].content, "working on it");
@@ -1185,7 +1203,10 @@ mod tests {
             )
             .unwrap();
         }
-        let live = vec![ChatMessage::user("old"), ChatMessage::user("in-flight task")];
+        let live = vec![
+            ChatMessage::user("old"),
+            ChatMessage::user("in-flight task"),
+        ];
         let snap = conversation_snapshot(&path, "s1", Some(live), None)
             .await
             .unwrap();
@@ -1263,11 +1284,7 @@ mod exec_tests {
             Some(ToolAnnotations::declared(true, false, true, false))
         }
 
-        async fn call(
-            &self,
-            _ctx: &ToolContext,
-            _args: &serde_json::Value,
-        ) -> ToolResult {
+        async fn call(&self, _ctx: &ToolContext, _args: &serde_json::Value) -> ToolResult {
             self.hits.fetch_add(1, Ordering::Relaxed);
             ToolResult::ok("file body")
         }
@@ -1352,7 +1369,9 @@ mod exec_tests {
         let provider = Arc::new(FakeLlm::new("fake", vec![FakeLlm::response("answer")]));
         let mut s = settings();
         s.enabled = false;
-        let err = ask(&path, req(provider, ToolRegistry::new(), s)).await.unwrap_err();
+        let err = ask(&path, req(provider, ToolRegistry::new(), s))
+            .await
+            .unwrap_err();
         assert!(matches!(err, SideQuestionError::Disabled));
         assert!(event_kinds(&path, "session", "s1").is_empty());
     }
@@ -1360,7 +1379,10 @@ mod exec_tests {
     #[tokio::test]
     async fn plain_answer_writes_only_a_btw_event_and_never_queues() {
         let (_dir, path) = temp_db();
-        let provider = Arc::new(FakeLlm::new("fake", vec![FakeLlm::response("quick answer")]));
+        let provider = Arc::new(FakeLlm::new(
+            "fake",
+            vec![FakeLlm::response("quick answer")],
+        ));
         let answer = ask(&path, req(provider, ToolRegistry::new(), settings()))
             .await
             .unwrap();
@@ -1373,10 +1395,9 @@ mod exec_tests {
 
         // Queue and busy flag are untouched.
         let db = Db::open(&path).unwrap();
-        let queued: i64 = db
-            .0
-            .query_row("SELECT COUNT(*) FROM message_queue", [], |r| r.get(0))
-            .unwrap();
+        let queued: i64 =
+            db.0.query_row("SELECT COUNT(*) FROM message_queue", [], |r| r.get(0))
+                .unwrap();
         assert_eq!(queued, 0);
     }
 
@@ -1386,13 +1407,18 @@ mod exec_tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let tools = ToolRegistry::new();
         tools
-            .register(Arc::new(ReadTool { hits: Arc::clone(&hits) }))
+            .register(Arc::new(ReadTool {
+                hits: Arc::clone(&hits),
+            }))
             .await
             .unwrap();
 
         let provider = Arc::new(FakeLlm::new(
             "fake",
-            vec![tool_call_response("c1", "read_file"), FakeLlm::response("done")],
+            vec![
+                tool_call_response("c1", "read_file"),
+                FakeLlm::response("done"),
+            ],
         ));
         let answer = ask(&path, req(provider.clone(), tools, settings()))
             .await
@@ -1433,9 +1459,12 @@ mod exec_tests {
         }
 
         let provider = Arc::new(FakeLlm::new("fake", vec![FakeLlm::response("third")]));
-        let answer = ask(&path, req(provider.clone(), ToolRegistry::new(), settings()))
-            .await
-            .unwrap();
+        let answer = ask(
+            &path,
+            req(provider.clone(), ToolRegistry::new(), settings()),
+        )
+        .await
+        .unwrap();
         assert_eq!(answer.answer, "third");
 
         let requests = provider.requests.lock().unwrap();
@@ -1445,7 +1474,9 @@ mod exec_tests {
         assert!(texts.contains(&"a1"), "{texts:?}");
         assert!(texts.iter().any(|t| t.contains("[BTW] q2")), "{texts:?}");
         // The new question is still the last user message.
-        assert!(texts.last().is_some_and(|t| t.contains("what is happening?")));
+        assert!(texts
+            .last()
+            .is_some_and(|t| t.contains("what is happening?")));
     }
 
     #[tokio::test]
@@ -1458,9 +1489,12 @@ mod exec_tests {
                 FakeLlm::response("cannot"),
             ],
         ));
-        let answer = ask(&path, req(provider.clone(), ToolRegistry::new(), settings()))
-            .await
-            .unwrap();
+        let answer = ask(
+            &path,
+            req(provider.clone(), ToolRegistry::new(), settings()),
+        )
+        .await
+        .unwrap();
         assert_eq!(answer.answer, "cannot");
 
         let requests = provider.requests.lock().unwrap();
@@ -1470,8 +1504,15 @@ mod exec_tests {
             .iter()
             .find(|m| m.role == MessageRole::Tool)
             .expect("tool result fed back");
-        assert!(tool_msg.content.contains("not registered"), "{}", tool_msg.content);
-        assert!(tool_msg.content.contains("permission_denied") || tool_msg.content.contains("not_found"));
+        assert!(
+            tool_msg.content.contains("not registered"),
+            "{}",
+            tool_msg.content
+        );
+        assert!(
+            tool_msg.content.contains("permission_denied")
+                || tool_msg.content.contains("not_found")
+        );
     }
 
     #[tokio::test]
@@ -1563,4 +1604,3 @@ mod exec_tests {
         assert!(matches!(err, SideQuestionError::StewardUnbound));
     }
 }
-
