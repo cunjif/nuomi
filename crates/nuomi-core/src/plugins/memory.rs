@@ -598,6 +598,27 @@ impl MemoryService {
             .await
     }
 
+    /// Scope-checked bitemporal invalidation (ADR-0048 D13 + §2): a row the
+    /// reader cannot see cannot be closed either, so the UPDATE branch of the
+    /// turn-end writer has the same guard as the DELETE branch.
+    pub async fn invalidate_bitemporal_scoped(
+        &self,
+        reader: &MemoryReader,
+        id: String,
+        valid_to: i64,
+        invalidated_at: i64,
+    ) -> Result<bool, MemoryError> {
+        let filter = MemoryFilter::for_reader(reader);
+        Ok(self
+            .with_db(move |c| {
+                if repos::memory::get_visible(c, &id, &filter)?.is_none() {
+                    return Ok(false);
+                }
+                repos::memory::invalidate_bitemporal(c, &id, valid_to, invalidated_at)
+            })
+            .await?)
+    }
+
     /// Scope-aware list (ADR-0048 §2).
     pub async fn list_scoped(
         &self,
@@ -656,14 +677,32 @@ impl MemoryService {
             .await
     }
 
-    /// Applies the retention policy: soft-retires entries older than
-    /// `retention_days`, then hard-purges rows that have been invalid for
-    /// longer than a 30-day grace period. Returns (retired, purged).
-    pub async fn enforce_retention(&self, retention_days: u32) -> Result<(u64, u64), StoreError> {
-        let cutoff = domain::now_ms() - (retention_days as i64) * 86_400_000;
-        let purge_cutoff = cutoff - 30 * 86_400_000;
-        self.with_db(move |c| {
-            let retired = repos::memory::retire_before(c, cutoff)?;
+    /// Applies the per-scope retention policy (ADR-0048 §4 / D11).
+    ///
+    /// Each scope uses its own window from the persisted policy. A TTL of 0
+    /// (global by default) is skipped entirely: global facts are only ever
+    /// closed by supersession or an explicit user erasure, never by a
+    /// background pass. Retires are soft (bitemporal), so history stays
+    /// queryable and only the long-invalid tail is purged.
+    pub async fn enforce_retention(&self) -> Result<(u64, u64), StoreError> {
+        self.with_db(|c| {
+            let policy = load_memory_policy(c);
+            let now = domain::now_ms();
+            let mut retired = 0u64;
+            for scope in [
+                MemoryScope::Session,
+                MemoryScope::Project,
+                MemoryScope::Global,
+            ] {
+                let days = policy.retention_days_for(scope);
+                if days == 0 {
+                    continue;
+                }
+                let cutoff = now - (days as i64) * 86_400_000;
+                retired += repos::memory::retire_before_scope(c, scope, cutoff)?;
+            }
+            let grace_days = policy.retention_days_for(MemoryScope::Project).max(1) as i64;
+            let purge_cutoff = now - grace_days * 86_400_000 - 30 * 86_400_000;
             let purged = repos::memory::purge_invalidated_before(c, purge_cutoff)?;
             Ok((retired, purged))
         })
@@ -1304,5 +1343,94 @@ mod tests {
         ];
         let out = rerank_by_decay(ranked, &policy, now, 2);
         assert_eq!(out[0].id, "first", "relevance order preserved");
+    }
+
+    fn aged_entry(scope: MemoryScope, id: &str, created: i64) -> MemoryEntry {
+        MemoryEntry {
+            id: id.into(),
+            content: format!("content {id}"),
+            source_session_id: None,
+            tags: vec![],
+            kind: "note".into(),
+            user_profile: false,
+            created_at: created,
+            updated_at: created,
+            role_id: None,
+            layer: "episodic".into(),
+            valid_from: created,
+            valid_to: None,
+            scope,
+            workspace_id: match scope {
+                MemoryScope::Global => None,
+                _ => Some("ws1".into()),
+            },
+            session_id: match scope {
+                MemoryScope::Session => Some("sess-1".into()),
+                _ => None,
+            },
+            origin_memory_id: None,
+            grant_id: None,
+            last_recalled_at: None,
+            invalidated_at: None,
+        }
+    }
+
+    /// ADR-0048 D11: retention is per scope, and a zero TTL (global) means never.
+    #[tokio::test]
+    async fn retention_is_per_scope_and_never_retires_global() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ret.db");
+        let svc = MemoryService::new(path.to_string_lossy().to_string());
+        let old = crate::domain::now_ms() - 200 * 86_400_000;
+        {
+            let db = crate::store::Db::open(path.to_string_lossy().as_ref()).unwrap();
+            crate::store::migrations::run(&db.0).unwrap();
+            for entry in [
+                aged_entry(MemoryScope::Global, "g", old),
+                aged_entry(MemoryScope::Project, "p", old),
+            ] {
+                crate::store::repos::memory::insert(&db.0, &entry).unwrap();
+            }
+        }
+        let (retired, _) = svc.enforce_retention().await.unwrap();
+        assert_eq!(retired, 1, "only the project row is past its 90-day window");
+        let steward = MemoryReader::steward("ws1", "sess-1", "role_steward_main");
+        let ids: Vec<String> = svc
+            .list_scoped(&steward, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec!["g".to_string()], "global must survive retention");
+    }
+
+    /// ADR-0048 §2: the UPDATE branch cannot close a row it cannot see.
+    #[tokio::test]
+    async fn invisible_rows_cannot_be_closed_bitemporally() {
+        let (_dir, svc) = temp_service();
+        let steward = MemoryReader::steward("ws1", "steward-sess", "role_steward_main");
+        let role = MemoryReader::role("ws1", "sess-1", "role-a");
+        let global = svc
+            .remember_scoped(
+                &steward,
+                MemoryScope::Global,
+                "global fact".into(),
+                None,
+                vec![],
+                "note",
+                false,
+            )
+            .await
+            .unwrap();
+        let now = crate::domain::now_ms();
+        assert!(!svc
+            .invalidate_bitemporal_scoped(&role, global.id.clone(), now, now)
+            .await
+            .unwrap());
+        assert!(svc
+            .invalidate_bitemporal_scoped(&steward, global.id.clone(), now, now)
+            .await
+            .unwrap());
     }
 }

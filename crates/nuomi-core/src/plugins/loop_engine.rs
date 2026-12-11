@@ -640,6 +640,13 @@ impl LoopEngine {
         self.mirror(&transcript);
 
         // Memory injection: recall by tag / first words of the task.
+        //
+        // ADR-0048 §7 check: the digest is inserted at `history_len` — after
+        // every previously sent message and before this turn's user message,
+        // so it lands in the *unsent* tail rather than inside the frozen
+        // prefix. Within one run it is inserted once, so later steps reuse the
+        // same bytes. The residual cache cost is transience, not position: the
+        // digest is never persisted, so the next turn cannot reproduce it.
         if let Some(mem) = memory {
             // Use the first few words (up to 3) as the recall query so FTS5
             // can match on multiple tokens; the Keyword (LIKE) path inside

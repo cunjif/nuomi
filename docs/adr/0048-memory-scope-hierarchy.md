@@ -303,3 +303,18 @@ WHERE source_session_id IS NOT NULL
 | `steward_ai.online_authorized` 列 | migration 0058 `DROP COLUMN`；`StewardAi` 去掉字段、repo SQL 与全部构造点/测试同步；新增迁移测试断言列消失且其余列值保留 |
 
 验证：clippy 三 crate 零警告；`store::` 304 + 迁移 30、`steward::` 256、`tools::` 88、`plugins::` 95、`nuomi-cli` 全通过；`pnpm typecheck`/`lint` 通过，vitest 1232 全绿。
+
+## 复核修正（2026-12-10，提交后审计）
+
+对 `4572b75` 做逐条代码核对，发现 6 处偏差并修复：
+
+| # | 问题 | 修正 |
+|---|---|---|
+| A | `group_chat` 把记忆 digest 拼进 **system prompt**（缓存前缀） | 改拼到 user 消息尾部（易变尾部）；`loop_engine` 经核对确认 digest 位于 `history_len`（历史之后、本轮 user 之前）即未发送尾部，补注释记录结论与"残余成本来自瞬态而非位置" |
+| B | `facade` 自动记忆在缺 workspace/role 时回落 legacy → 写 global（谁都不见） | 回退分支改为不写，只记 debug 日志 |
+| C | 面板 scope 筛选不限工作区：选「项目」列出所有工作区 | project/session 过滤绑定聚焦工作区；无聚焦工作区报 `memory.no_workspace` |
+| D | `apply_scoped` 的 UPDATE 分支只按 id 失效，不校验可见性 | 新增 `invalidate_bitemporal_scoped`（先 `get_visible` 再关窗），与 DELETE 分支对称 |
+| E | `enforce_retention` 仍全 scope 退役（会把 global 一起退役） | 改为按 `retention_days_for` 逐 scope 执行，TTL=0 直接跳过；签名去掉外部天数 |
+| F | `deleteMemory` 无 scope 校验 | 明确为「用户擦除」系统面并在代码注释记账（面板展示全 scope，人要求删除不应被要求证明 scope） |
+
+新增测试：`retention_is_per_scope_and_never_retires_global`、`invisible_rows_cannot_be_closed_bitemporally`。验证：clippy 三 crate 零警告；`plugins::` 97、`orchestrator::` 33、`steward::` 256、`tools::` 88、`store::` 305、`facade::` 17 全通过；前端 typecheck/lint 通过、vitest 1232 绿。

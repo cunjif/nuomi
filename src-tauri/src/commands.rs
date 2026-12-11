@@ -3823,11 +3823,7 @@ pub async fn impl_remember_memory(
     scope: Option<String>,
 ) -> Result<MemoryEntryDto, IpcError> {
     let mem = nuomi_core::plugins::MemoryService::new(state.db_path.clone());
-    let entry = match scope
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let entry = match scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         // Pre-0048 behaviour: manual entries default to global.
         None | Some("global") => mem
             .remember(
@@ -3940,9 +3936,23 @@ pub async fn impl_list_memory(
                     format!("unknown scope '{raw}' (global|project|session)"),
                 )
             })?;
+            // Project/session rows only make sense inside one workspace. The
+            // settings panel is workspace-agnostic, so bind the filter to the
+            // focused workspace and refuse when there is none — silently
+            // listing every workspace's rows under a "project" label is the
+            // kind of false precision this filter exists to avoid.
+            let workspace_id = match scope {
+                nuomi_core::domain::MemoryScope::Global => None,
+                _ => Some(focused_workspace_id(&state.db_path).ok_or_else(|| {
+                    IpcError::new(
+                        "memory.no_workspace",
+                        "no focused workspace: project/session filters need an open workspace",
+                    )
+                })?),
+            };
             let filter = nuomi_core::store::repos::memory::MemoryFilter {
                 scopes: Some(vec![scope]),
-                workspace_id: None,
+                workspace_id,
                 session_id: None,
                 role: match role_id {
                     Some(rid) => nuomi_core::store::repos::memory::RoleFilter::GlobalOr(Some(rid)),
@@ -3950,6 +3960,8 @@ pub async fn impl_list_memory(
                 },
                 exclude_settings: true,
             };
+            // Session rows are narrowed to the workspace, not to one session:
+            // the panel has no conversation context (see ADR-0048 P3).
             mem.list_filtered(filter, limit)
                 .await
                 .map_err(|e| IpcError::new("memory.list_failed", e.to_string()))?
@@ -3992,6 +4004,10 @@ pub async fn impl_decide_memory_grant(
     result.map_err(|e| IpcError::new("memory.grant_decide_failed", e.to_string()))
 }
 
+/// Hard delete from the settings panel (ADR-0048 §4 "delete 管权利"): this is
+/// the user-erasure path, so it is deliberately a system surface — the panel
+/// shows every scope, and a human asking to erase a row should not have to
+/// prove which scope it lives in. Agent paths use invalidate_scoped.
 pub async fn impl_delete_memory(state: &AppState, id: String) -> Result<bool, IpcError> {
     let mem = nuomi_core::plugins::MemoryService::new(state.db_path.clone());
     let deleted = mem

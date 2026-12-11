@@ -408,14 +408,15 @@ impl GroupChatExecutor {
             role.name, HANDOFF_TOOL
         ));
 
-        let mut system = role
+        let system = role
             .system_prompt_override
             .clone()
             .unwrap_or_else(|| format!("You are {} in a group discussion.", role.name));
 
-        // Per-agent memory recall: inject the speaker's private + global
-        // memories into the system prompt so each agent brings its own
-        // cross-session knowledge to the discussion.
+        // Per-agent memory recall. ADR-0048 D10 / ADR-0043 §2: the digest is
+        // query-dependent, so it must ride the volatile tail (the user message
+        // built below), never the system prompt — the system prompt is the
+        // cacheable prefix and must stay byte-stable across turns.
         if let Some(mem) = memory {
             let keyword = input.task.split_whitespace().next().map(str::to_string);
             // ADR-0048 P1: scope the recall to the speaker's project + this
@@ -437,7 +438,7 @@ impl GroupChatExecutor {
                         .map(|m| format!("- {}", m.content))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    system.push_str(&format!("\n\nRelevant long-term memories:\n{digest}"));
+                    convo.push_str(&format!("\n\nRelevant long-term memories:\n{digest}\n"));
                 }
             }
         }

@@ -1333,7 +1333,6 @@ impl NuomiKernel {
                 let mem = self.memory.clone();
                 let sid = session_id.to_string();
                 let tags = mc.tags.clone();
-                let rid = overlay_role_id.clone();
                 let task_text = task.to_string();
                 // ADR-0043 P3: decide ADD/UPDATE/DELETE/NOOP instead of
                 // appending every turn. No candidate → local ADD (no LLM);
@@ -1342,13 +1341,23 @@ impl NuomiKernel {
                 let decide_model = self.model.clone();
                 // Session scope is the turn-end default; promotion to project
                 // or global is an explicit grant (ADR-0048 D2/D4).
+                // No workspace/role binding → no legal scope for this write.
+                // Writing global here is exactly the silent black hole the
+                // scope model exists to remove (ADR-0048), so the turn simply
+                // remembers nothing in that case.
                 let reader = match (session_workspace.clone(), overlay_role_id.clone()) {
                     (Some(ws), Some(role)) => Some(crate::domain::MemoryReader::role(
                         ws,
                         session_id.to_string(),
                         role,
                     )),
-                    _ => None,
+                    _ => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            "auto_remember skipped: turn has no workspace/role binding"
+                        );
+                        None
+                    }
                 };
                 tokio::spawn(async move {
                     let facts = crate::plugins::memory_decide::extract_facts(&task_text);
@@ -1367,10 +1376,6 @@ impl NuomiKernel {
                                     false,
                                 )
                                 .await;
-                        } else {
-                            let _ = mem
-                                .remember(task_text, Some(sid), tags, "turn_user_input", false, rid)
-                                .await;
                         }
                         return;
                     }
@@ -1380,10 +1385,7 @@ impl NuomiKernel {
                                 .recall_scoped(reader, Some(fact.clone()), None, 5)
                                 .await
                                 .unwrap_or_default(),
-                            None => mem
-                                .recall(Some(fact.clone()), None, rid.clone(), 5)
-                                .await
-                                .unwrap_or_default(),
+                            None => Vec::new(),
                         };
                         let op = crate::plugins::memory_decide::decide(
                             Some(decide_provider.as_ref()),
@@ -1392,30 +1394,17 @@ impl NuomiKernel {
                             &candidates,
                         )
                         .await;
-                        match &reader {
-                            Some(reader) => {
-                                let _ = crate::plugins::memory_decide::apply_scoped(
-                                    &mem,
-                                    &op,
-                                    reader,
-                                    crate::domain::MemoryScope::Session,
-                                    fact,
-                                    Some(sid.clone()),
-                                    tags.clone(),
-                                )
-                                .await;
-                            }
-                            None => {
-                                let _ = crate::plugins::memory_decide::apply(
-                                    &mem,
-                                    &op,
-                                    fact,
-                                    Some(sid.clone()),
-                                    tags.clone(),
-                                    rid.clone(),
-                                )
-                                .await;
-                            }
+                        if let Some(reader) = &reader {
+                            let _ = crate::plugins::memory_decide::apply_scoped(
+                                &mem,
+                                &op,
+                                reader,
+                                crate::domain::MemoryScope::Session,
+                                fact,
+                                Some(sid.clone()),
+                                tags.clone(),
+                            )
+                            .await;
                         }
                     }
                 });

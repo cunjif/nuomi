@@ -223,7 +223,8 @@ pub async fn apply_scoped(
         }
         MemoryOp::Update { target: id } => {
             let now = now_ms();
-            mem.invalidate_bitemporal(id.clone(), now, now).await?;
+            mem.invalidate_bitemporal_scoped(reader, id.clone(), now, now)
+                .await?;
             mem.remember_scoped(
                 reader,
                 target,
