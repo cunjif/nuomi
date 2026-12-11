@@ -572,20 +572,6 @@ impl MemoryService {
             .await;
     }
 
-    /// Bitemporal invalidation (ADR-0048 D13): world-time end of truth plus
-    /// the system time it was noticed. Used by the turn-end memory writer.
-    pub async fn invalidate_bitemporal(
-        &self,
-        id: String,
-        valid_to: i64,
-        invalidated_at: i64,
-    ) -> Result<bool, StoreError> {
-        self.with_db(move |c| {
-            repos::memory::invalidate_bitemporal(c, &id, valid_to, invalidated_at)
-        })
-        .await
-    }
-
     /// Lists rows behind an explicit filter (settings-panel scope filter).
     /// Unlike `list_scoped` the caller supplies the predicate, so this stays
     /// for UI surfaces that are not an agent identity.

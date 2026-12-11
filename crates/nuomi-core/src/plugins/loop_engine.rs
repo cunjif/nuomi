@@ -659,10 +659,12 @@ impl LoopEngine {
                     Some(words.join(" "))
                 }
             };
-            // ADR-0048: with a full identity (workspace + session + role) the
-            // read is scope-filtered; otherwise the pre-0048 rule applies
-            // (headless runs and tests keep their behaviour).
-            let scoped = match (
+            // ADR-0048 D2: an agent turn needs a full identity
+            // (workspace + session + role) to have a legal read scope. The
+            // pre-0048 fallback carried no scope predicate at all, so it handed
+            // global rows to a RoleAgent; an unbound loop now recalls nothing
+            // rather than reading across scopes.
+            let reader = match (
                 self.config.workspace_id.clone(),
                 self.config.session_id.clone(),
                 self.config.role_id.clone(),
@@ -670,37 +672,29 @@ impl LoopEngine {
                 (Some(ws), Some(sid), Some(rid)) => {
                     Some(crate::domain::MemoryReader::role(ws, sid, rid))
                 }
-                _ => None,
-            };
-            let hits_result = match &scoped {
-                Some(reader) => mem
-                    .recall_scoped(reader, keyword, self.config.memory_tag.clone(), 5)
-                    .await
-                    .map_err(|e| crate::store::StoreError::NotFound {
-                        entity: "memory",
-                        id: e.to_string(),
-                    }),
-                None => {
-                    mem.recall(
-                        keyword,
-                        self.config.memory_tag.clone(),
-                        self.config.role_id.clone(),
-                        5,
-                    )
-                    .await
+                _ => {
+                    tracing::debug!(
+                        "memory recall skipped: loop has no workspace/session/role binding"
+                    );
+                    None
                 }
             };
-            if let Ok(hits) = hits_result {
-                if !hits.is_empty() {
-                    let digest = hits
-                        .iter()
-                        .map(|m| format!("- {}", m.content))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    transcript.insert(
-                        history_len,
-                        ChatMessage::system(format!("Relevant long-term memories:\n{digest}")),
-                    );
+            if let Some(reader) = &reader {
+                if let Ok(hits) = mem
+                    .recall_scoped(reader, keyword, self.config.memory_tag.clone(), 5)
+                    .await
+                {
+                    if !hits.is_empty() {
+                        let digest = hits
+                            .iter()
+                            .map(|m| format!("- {}", m.content))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        transcript.insert(
+                            history_len,
+                            ChatMessage::system(format!("Relevant long-term memories:\n{digest}")),
+                        );
+                    }
                 }
             }
         }
@@ -1353,13 +1347,63 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path: Arc<str> = Arc::from(dir.path().join("t.db").to_string_lossy().to_string());
         let mem = MemoryService::new(db_path.clone());
-        mem.remember(
+        // ADR-0048: the loop only recalls with a full identity, and the row
+        // must live in a scope that identity can see.
+        let reader = crate::domain::MemoryReader::role("ws1", "s1", "role-a");
+        mem.remember_scoped(
+            &reader,
+            crate::domain::MemoryScope::Session,
             "user prefers rust".into(),
             None,
             vec![],
             "note",
             false,
+        )
+        .await
+        .unwrap();
+
+        let provider = Arc::new(FakeLlm::new("fake", vec![FakeLlm::response("done")]));
+        let ctx = Context::default();
+        let tools = ToolRegistry::new();
+        let engine = LoopEngine::new(
+            provider.clone(),
+            LoopConfig {
+                workspace_id: Some("ws1".into()),
+                session_id: Some("s1".into()),
+                role_id: Some("role-a".into()),
+                ..LoopConfig::default()
+            },
+        );
+        let _ = engine
+            .run(&ctx, &tools, None, Some(&mem), "rust question")
+            .await
+            .unwrap();
+        let reqs = provider.requests.lock().unwrap();
+        assert!(!reqs.is_empty());
+        let has_memory = reqs[0]
+            .messages
+            .iter()
+            .any(|m| m.role == MessageRole::System && m.content.contains("prefers rust"));
+        assert!(has_memory);
+    }
+
+    /// ADR-0048 D2: a loop without workspace/session/role has no legal read
+    /// scope, so global rows must not reach it through a legacy fallback.
+    #[tokio::test]
+    async fn unbound_loop_recalls_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path: Arc<str> = Arc::from(dir.path().join("u.db").to_string_lossy().to_string());
+        let mem = MemoryService::new(db_path.clone());
+        let steward =
+            crate::domain::MemoryReader::steward("ws1", "steward-sess", "role_steward_main");
+        mem.remember_scoped(
+            &steward,
+            crate::domain::MemoryScope::Global,
+            "user prefers rust".into(),
             None,
+            vec![],
+            "note",
+            false,
         )
         .await
         .unwrap();
@@ -1373,12 +1417,11 @@ mod tests {
             .await
             .unwrap();
         let reqs = provider.requests.lock().unwrap();
-        assert!(!reqs.is_empty());
-        let has_memory = reqs[0]
+        let leaked = reqs[0]
             .messages
             .iter()
-            .any(|m| m.role == MessageRole::System && m.content.contains("prefers rust"));
-        assert!(has_memory);
+            .any(|m| m.content.contains("prefers rust"));
+        assert!(!leaked, "global memory must not reach an unbound loop");
     }
 
     #[tokio::test]
@@ -1444,21 +1487,33 @@ mod tests {
         }
         let memory = MemoryService::new(db_path);
         // The recall keyword is the first word of the task, so it must appear
-        // in the stored entry for the digest to be injected at all.
+        // in the stored entry for the digest to be injected at all. The row is
+        // session-scoped and the loop runs with the matching identity
+        // (ADR-0048: an unbound loop recalls nothing).
+        let reader = crate::domain::MemoryReader::role("ws1", "s1", "role-a");
         memory
-            .remember(
+            .remember_scoped(
+                &reader,
+                crate::domain::MemoryScope::Session,
                 "follow up: user prefers rust".into(),
                 None,
                 vec![],
                 "note",
                 false,
-                None,
             )
             .await
             .unwrap();
 
         let provider = Arc::new(FakeLlm::new("fake", vec![FakeLlm::response("ok")]));
-        let engine = LoopEngine::new(provider, LoopConfig::default());
+        let engine = LoopEngine::new(
+            provider,
+            LoopConfig {
+                workspace_id: Some("ws1".into()),
+                session_id: Some("s1".into()),
+                role_id: Some("role-a".into()),
+                ..LoopConfig::default()
+            },
+        );
         let ctx = Context::default();
         let tools = ToolRegistry::new();
         let history = vec![

@@ -318,3 +318,17 @@ WHERE source_session_id IS NOT NULL
 | F | `deleteMemory` 无 scope 校验 | 明确为「用户擦除」系统面并在代码注释记账（面板展示全 scope，人要求删除不应被要求证明 scope） |
 
 新增测试：`retention_is_per_scope_and_never_retires_global`、`invisible_rows_cannot_be_closed_bitemporally`。验证：clippy 三 crate 零警告；`plugins::` 97、`orchestrator::` 33、`steward::` 256、`tools::` 88、`store::` 305、`facade::` 17 全通过；前端 typecheck/lint 通过、vitest 1232 绿。
+### 复核修正第二轮（2026-12-10）
+
+第一轮只修了 `facade` 的写回退；同一失败模式在另外三处仍可达（`GroupChatInput.workspace_id` 注释明写 `None` = legacy/CLI path，`team_runner` 签名也是 `Option`）：
+
+| 位置 | 问题 | 修正 |
+|---|---|---|
+| `orchestrator/group_chat.rs` 发言写入 | 无 workspace 时回落 `remember` → 写 global（与 B 同类的静默黑洞） | 改为不写 + debug 日志 |
+| `orchestrator/group_chat.rs` system 召回 | 无 workspace 时回落 legacy `recall`（`MemoryFilter::legacy` 无 scope 谓词）→ **RoleAgent 读到 global**，违反 D2 | 改为不读 + debug 日志 |
+| `plugins/loop_engine.rs` 召回 | workspace/session/role 任一缺失即回落 legacy `recall`（facade 无 overlay role 时 `role_id=None`，必然命中）→ 同上违反 D2 | 改为不读 + debug 日志 |
+| `plugins/memory.rs` | 非 scoped `invalidate_bitemporal` 已无生产调用方，仍是 `pub`（与 E 同类的陷阱 API） | 删除；repo 层函数保留，仅由 scoped 包装调用 |
+
+测试：两个依赖 legacy 召回的 loop_engine 用例改为 scoped 身份播种；新增 `unbound_loop_recalls_nothing`（全局行不得进入无绑定 loop 的请求）。验证：clippy 三 crate 零警告；`plugins::` 98、`orchestrator::` 33、`facade::` 17、`steward::` 256 全通过。
+
+**读回退为什么必须删而不是保留**：legacy 过滤器同时缺 scope 谓词与 `kind<>'setting'` 兜底，它不是"更宽的兼容读"，而是"绕过可见性模型"。保留它等于给每个未绑定路径留一条 D2 旁路。

@@ -253,39 +253,32 @@ impl GroupChatExecutor {
                         let tags = mc.tags.clone();
                         let rid = role.id.clone();
                         let text = response.content.clone();
-                        // ADR-0048 P1: the utterance lands in SESSION scope
-                        // for this role; without a workspace binding the
-                        // pre-0048 global path still applies.
+                        // ADR-0048: the utterance lands in SESSION scope for
+                        // this role. Without a workspace binding there is no
+                        // legal scope, and writing global would create a row no
+                        // agent can recall — so an unbound run writes nothing.
                         let reader = input.workspace_id.clone().map(|ws| {
                             crate::domain::MemoryReader::role(ws, sid.clone(), rid.clone())
                         });
+                        if reader.is_none() {
+                            tracing::debug!(
+                                role_id = %rid,
+                                "group chat memory write skipped: run has no workspace binding"
+                            );
+                        }
                         tokio::spawn(async move {
-                            match &reader {
-                                Some(reader) => {
-                                    let _ = mem
-                                        .remember_scoped(
-                                            reader,
-                                            crate::domain::MemoryScope::Session,
-                                            text,
-                                            Some(sid),
-                                            tags,
-                                            "group_chat_utterance",
-                                            false,
-                                        )
-                                        .await;
-                                }
-                                None => {
-                                    let _ = mem
-                                        .remember(
-                                            text,
-                                            Some(sid),
-                                            tags,
-                                            "group_chat_utterance",
-                                            false,
-                                            Some(rid),
-                                        )
-                                        .await;
-                                }
+                            if let Some(reader) = &reader {
+                                let _ = mem
+                                    .remember_scoped(
+                                        reader,
+                                        crate::domain::MemoryScope::Session,
+                                        text,
+                                        Some(sid),
+                                        tags,
+                                        "group_chat_utterance",
+                                        false,
+                                    )
+                                    .await;
                             }
                         });
                     }
@@ -419,17 +412,22 @@ impl GroupChatExecutor {
         // cacheable prefix and must stay byte-stable across turns.
         if let Some(mem) = memory {
             let keyword = input.task.split_whitespace().next().map(str::to_string);
-            // ADR-0048 P1: scope the recall to the speaker's project + this
-            // session; no workspace binding keeps the pre-0048 role rule.
+            // ADR-0048 D2: scope the recall to the speaker's project + this
+            // session. Without a workspace binding there is no legal scope —
+            // the pre-0048 fallback had no scope predicate and would surface
+            // global rows to a RoleAgent, so an unbound run recalls nothing.
             let reader = input.workspace_id.clone().map(|ws| {
                 crate::domain::MemoryReader::role(ws, input.session_id.clone(), role.id.clone())
             });
+            if reader.is_none() {
+                tracing::debug!(
+                    role_id = %role.id,
+                    "group chat memory recall skipped: run has no workspace binding"
+                );
+            }
             let hits_result = match &reader {
                 Some(reader) => mem.recall_scoped(reader, keyword, None, 5).await.ok(),
-                None => mem
-                    .recall(keyword, None, Some(role.id.clone()), 5)
-                    .await
-                    .ok(),
+                None => None,
             };
             if let Some(hits) = hits_result {
                 if !hits.is_empty() {
