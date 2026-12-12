@@ -228,6 +228,14 @@ const FileIcon: Glyph = (p) => (
     <path d="M13 3.5v5h5" />
   </svg>
 );
+// Work directory (terminal bottom nav). Hand-drawn tab + body, matching the
+// sketched file glyph's stroke language.
+const FolderIcon: Glyph = (p) => (
+  <svg {...p}>
+    <path d="M3.5 6.5h6l2 2.5h9v10.5h-17z" />
+    <path d="M3.5 9.5h17" />
+  </svg>
+);
 const TerminalIcon: Glyph = (p) => (
   <svg {...p}>
     <rect x="2" y="3" width="20" height="18" rx="2" />
@@ -399,6 +407,7 @@ export const iconRegistry = {
   tool: ToolIcon,
   terminal: TerminalIcon,
   file: FileIcon,
+  folder: FolderIcon,
   users: UsersIcon,
   sparkles: SparklesIcon,
   wand: WandIcon,

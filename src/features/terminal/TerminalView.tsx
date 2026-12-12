@@ -9,6 +9,12 @@
  * buffered per id and replayed once the create call resolves — otherwise the
  * first screenful is silently dropped and the terminal looks stuck while
  * initialising.
+ *
+ * Keep-alive: the terminal area mounts every live terminal of the workspace
+ * and hides the inactive ones with `visibility: hidden` (layout is preserved,
+ * so xterm keeps a real viewport). This component therefore never unmounts on
+ * a tab/directory switch — the PTY keeps running. `visible` only triggers a
+ * re-fit so xterm's metrics are correct the moment the tab is shown.
  */
 import type { ReactNode } from "react";
 import { useEffect, useRef } from "react";
@@ -28,16 +34,28 @@ export function TerminalView({
   terminalId,
   cwd,
   initialCommand,
+  visible = true,
   onBackendReady,
 }: {
   terminalId: string;
   cwd?: string;
   initialCommand?: string;
-  /** Reports the backend (PTY) id so the tab strip can kill the right process. */
-  onBackendReady?: (backendId: string) => void;
+  /** Whether this terminal is the visible one (keep-alive refit trigger). */
+  visible?: boolean;
+  /**
+   * Reports the backend (PTY) id, the cwd the backend actually resolved
+   * (it may fall back to $HOME) and how it was chosen.
+   */
+  onBackendReady?: (
+    backendId: string,
+    cwd: string,
+    cwdSource: "workspace" | "home" | "explicit",
+  ) => void;
 }): ReactNode {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const backendIdRef = useRef<string | null>(null);
   // Kept in a ref so a new callback identity from the parent never re-creates
   // the PTY (which would drop the user's shell session).
   const onBackendReadyRef = useRef(onBackendReady);
@@ -59,6 +77,7 @@ export function TerminalView({
     term.open(containerRef.current);
     fitAddon.fit();
     termRef.current = term;
+    fitRef.current = fitAddon;
 
     let backendId: string | null = null;
     let unlistenFn: (() => void) | undefined;
@@ -83,12 +102,14 @@ export function TerminalView({
           else earlyChunks.set(id, [data]);
         });
 
-        backendId = (await ipc.terminalCreate(cwd)).id;
+        const created = await ipc.terminalCreate(cwd);
+        backendId = created.id;
+        backendIdRef.current = backendId;
         if (disposed) {
           void ipc.terminalKill(backendId).catch(() => undefined);
           return;
         }
-        onBackendReadyRef.current?.(backendId);
+        onBackendReadyRef.current?.(backendId, created.cwd, created.cwd_source);
 
         // Wire stdin/resize BEFORE replaying buffered output. Windows ConPTY
         // emits `ESC[6n` (cursor position report) while starting the shell and
@@ -140,10 +161,34 @@ export function TerminalView({
       ro.disconnect();
       unlistenFn?.();
       if (backendId) void ipc.terminalKill(backendId).catch(() => undefined);
+      backendIdRef.current = null;
+      fitRef.current = null;
       term.dispose();
       termRef.current = null;
     };
   }, [terminalId, cwd, initialCommand]);
+
+  // Keep-alive: the container keeps its layout size while hidden, but a
+  // visibility transition can still leave xterm measuring stale cells. Refit
+  // and push the new size the moment this tab becomes the visible one.
+  // `visible` must stay out of the mount effect's deps — including it there
+  // would re-create the PTY on every tab switch.
+  useEffect(() => {
+    if (!visible) return;
+    const term = termRef.current;
+    const fit = fitRef.current;
+    if (term === null || fit === null) return;
+    try {
+      fit.fit();
+    } catch {
+      return;
+    }
+    if (backendIdRef.current !== null) {
+      void ipc
+        .terminalResize(backendIdRef.current, term.cols, term.rows)
+        .catch(() => undefined);
+    }
+  }, [visible]);
 
   return <div ref={containerRef} className="h-full w-full" />;
 }

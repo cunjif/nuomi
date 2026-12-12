@@ -9,7 +9,8 @@ import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "../../../components/ui/Button";
 import { ipc } from "../../../lib/ipc/client";
-import { useUiStore, type TerminalInstance } from "../../../lib/store/uiStore";
+import { useUiStore } from "../../../lib/store/uiStore";
+import { createTerminalInstance } from "../../terminal/createTerminal";
 import { useActiveFileRunSource } from "./useActiveFileRunSource";
 import { detectBuildCommand } from "./languageToRuntime";
 import { SDK_CONFIGS_KEY, parseSdkConfigs } from "./sdkConfigs";
@@ -47,16 +48,18 @@ export function RunEntryButtons(): ReactNode {
 
   function createRunTerminal(cmd: string, title: string): void {
     if (activeWorkspaceId === null) return;
-    const id = `term-${Date.now()}`;
-    const instance: TerminalInstance = {
-      id,
+    const workspaceId = activeWorkspaceId;
+    const bucket = useUiStore.getState().terminalByWorkspace[workspaceId];
+    void createTerminalInstance({
+      workspaceId,
+      dirId: bucket?.activeDirId ?? undefined,
+      existing: bucket?.terminals ?? [],
       title,
-      createdAt: Date.now(),
-      cwdSource: "workspace",
       initialCommand: cmd,
-    };
-    addTerminal(activeWorkspaceId, instance);
-    setActiveArea("terminal");
+    }).then((instance) => {
+      addTerminal(workspaceId, instance);
+      setActiveArea("terminal");
+    });
   }
 
   return (

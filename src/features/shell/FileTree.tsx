@@ -11,7 +11,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { ipc } from "../../lib/ipc/client";
 import { describeError } from "../../i18n";
-import { treeBucketKey, useUiStore, type TerminalInstance } from "../../lib/store/uiStore";
+import { treeBucketKey, useUiStore } from "../../lib/store/uiStore";
+import { createTerminalInstance } from "../terminal/createTerminal";
 import { useOpenWorkspace } from "../../lib/store/workspaceQueries";
 import { ContextMenu, type ContextMenuItem } from "../../components/ui/ContextMenu";
 import { languageForPath } from "./editorLanguage";
@@ -104,16 +105,19 @@ export function FileTree({ workspaceId }: { workspaceId: string }): ReactNode {
 
   function createRunTerminal(cmd: string, title: string): void {
     if (workspaceId === null) return;
-    const id = `term-${Date.now()}`;
-    const instance: TerminalInstance = {
-      id,
+    // Bind to the directory currently selected in the terminal bottom nav
+    // (`undefined` lets createTerminalInstance pick the workspace default).
+    const bucket = useUiStore.getState().terminalByWorkspace[workspaceId];
+    void createTerminalInstance({
+      workspaceId,
+      dirId: bucket?.activeDirId ?? undefined,
+      existing: bucket?.terminals ?? [],
       title,
-      createdAt: Date.now(),
-      cwdSource: "workspace",
       initialCommand: cmd,
-    };
-    addTerminal(workspaceId, instance);
-    setActiveArea("terminal");
+    }).then((instance) => {
+      addTerminal(workspaceId, instance);
+      setActiveArea("terminal");
+    });
   }
 
   const [menu, setMenu] = useState<{ x: number; y: number; path: string; isDir: boolean } | null>(null);

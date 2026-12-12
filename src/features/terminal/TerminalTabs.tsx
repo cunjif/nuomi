@@ -1,7 +1,10 @@
 /**
  * TerminalTabs (ADR-0024 Part B): multi-terminal tab strip, mirrors the
- * workbench FileTabs pattern. Each tab is a terminal instance in the
- * per-workspace bucket; [+] spawns a new one, × kills it.
+ * workbench FileTabs pattern. Shows **only the selected work directory's**
+ * terminals; [+] spawns a new one in that directory, × kills it.
+ *
+ * The strip is always rendered (even with zero tabs) so the [+] stays
+ * reachable — the empty hint lives in the terminal column below.
  *
  * Tabs are drag-reorderable via native HTML5 DnD (drag the tab onto another
  * tab) — a pure display-order change, the PTY session keeps running. When a
@@ -15,12 +18,18 @@ import { ipc } from "../../lib/ipc/client";
 import { useUiStore, type TerminalInstance } from "../../lib/store/uiStore";
 import { Icon } from "../../components/ui/Icon/Icon";
 import { TerminalCwdBadge } from "./TerminalCwdBadge";
-import { resolveTerminalCwd } from "./resolveTerminalCwd";
-import { nextTerminalTitle } from "./terminalTitle";
+import { createTerminalInstance } from "./createTerminal";
+import { activeTerminalOfDir, terminalsOfDir } from "./terminalDirs";
 
 const DRAG_MIME = "text/terminal-id";
 
-export function TerminalTabs({ workspaceId }: { workspaceId: string }): ReactNode {
+export function TerminalTabs({
+  workspaceId,
+  dirId,
+}: {
+  workspaceId: string;
+  dirId: string | null;
+}): ReactNode {
   const { t } = useTranslation();
   const bucket = useUiStore((s) => s.terminalByWorkspace[workspaceId]);
   const addTerminal = useUiStore((s) => s.addTerminal);
@@ -29,8 +38,13 @@ export function TerminalTabs({ workspaceId }: { workspaceId: string }): ReactNod
   const renameTerminal = useUiStore((s) => s.renameTerminal);
   const reorderTerminal = useUiStore((s) => s.reorderTerminal);
 
-  const terminals = bucket?.terminals ?? [];
-  const activeId = bucket?.activeTerminalId ?? null;
+  const allTerminals = bucket?.terminals ?? [];
+  const terminals = terminalsOfDir(allTerminals, dirId);
+  const activeId = activeTerminalOfDir(
+    allTerminals,
+    bucket?.activeTerminalByDir ?? {},
+    dirId,
+  )?.id ?? null;
 
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -44,15 +58,11 @@ export function TerminalTabs({ workspaceId }: { workspaceId: string }): ReactNod
   }, [renamingId]);
 
   const handleNew = async (): Promise<void> => {
-    const { cwd, source } = await resolveTerminalCwd(workspaceId);
-    const id = `term-${Date.now()}`;
-    const instance: TerminalInstance = {
-      id,
-      title: nextTerminalTitle(terminals),
-      createdAt: Date.now(),
-      cwd,
-      cwdSource: source,
-    };
+    const instance = await createTerminalInstance({
+      workspaceId,
+      dirId,
+      existing: allTerminals,
+    });
     addTerminal(workspaceId, instance);
   };
 
@@ -93,10 +103,8 @@ export function TerminalTabs({ workspaceId }: { workspaceId: string }): ReactNod
     if (draggedId !== "") reorderTerminal(workspaceId, draggedId, targetId);
   };
 
-  if (terminals.length === 0) return null;
-
   return (
-    <div className="flex shrink-0 items-center gap-0.5 border-b border-ink-muted/30 bg-surface px-1 py-0.5 text-xs">
+    <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-ink-muted/30 bg-surface px-1 py-0.5 text-xs">
       {terminals.map((term) => (
         <div
           key={term.id}
@@ -110,7 +118,7 @@ export function TerminalTabs({ workspaceId }: { workspaceId: string }): ReactNod
           }}
           onDrop={(e) => handleDrop(e, term.id)}
           onClick={() => setActiveTerminal(workspaceId, term.id)}
-          className={`group flex cursor-pointer items-center gap-1 rounded px-2 py-0.5 ${
+          className={`group flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-0.5 ${
             term.id === activeId
               ? "bg-surface-overlay text-ink-accent"
               : "text-ink-muted hover:bg-surface-overlay"
@@ -150,7 +158,7 @@ export function TerminalTabs({ workspaceId }: { workspaceId: string }): ReactNod
               {term.title}
             </span>
           )}
-          <TerminalCwdBadge cwd={term.cwd} cwdSource={term.cwdSource} />
+          <TerminalCwdBadge cwd={term.resolvedCwd ?? term.cwd} cwdSource={term.cwdSource} />
           <button
             type="button"
             aria-label={t("terminal.close")}
@@ -165,7 +173,7 @@ export function TerminalTabs({ workspaceId }: { workspaceId: string }): ReactNod
         type="button"
         aria-label={t("terminal.new")}
         onClick={handleNew}
-        className="flex items-center rounded px-1.5 py-0.5 text-ink-muted hover:bg-surface-overlay hover:text-ink-accent"
+        className="flex shrink-0 items-center rounded px-1.5 py-0.5 text-ink-muted hover:bg-surface-overlay hover:text-ink-accent"
       >
         <Icon name="plus" size={10} />
       </button>

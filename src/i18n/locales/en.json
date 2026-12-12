@@ -1234,7 +1234,8 @@
       "previewPdf": "PDF preview",
       "previewOffice": "Office info panel",
       "hoverDocs": "Hover docs & annotations",
-      "codebaseIndex": "Codebase index"
+      "codebaseIndex": "Codebase index",
+      "lspBridge": "LSP code intelligence"
     },
     "hover": {
       "declaredIn": "Declared in **{{container}}** · `{{location}}`",
@@ -1495,7 +1496,11 @@
     "new": "New terminal",
     "close": "Close terminal",
     "rename": "Rename terminal",
-    "renameHint": "Drag to reorder · double-click to rename"
+    "renameHint": "Drag to reorder · double-click to rename",
+    "dirNavLabel": "Work directories",
+    "dirEmpty": "No terminal open in this directory",
+    "dirUnassigned": "Unassigned",
+    "dirUnassignedHint": "Terminals outside every work directory (home / explicit path / removed directory)"
   },
   "split": {
     "keepLeft": "Keep left",

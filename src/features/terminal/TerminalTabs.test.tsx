@@ -7,11 +7,16 @@ import { TerminalTabs } from "./TerminalTabs";
 import { nextTerminalTitle } from "./terminalTitle";
 
 const ws = "ws-term-test";
+const dir = "dir-a";
 
 function seed(terminals: TerminalInstance[]): void {
   useUiStore.setState({
     terminalByWorkspace: {
-      [ws]: { terminals, activeTerminalId: terminals[0]?.id ?? null },
+      [ws]: {
+        terminals,
+        activeDirId: dir,
+        activeTerminalByDir: { [dir]: terminals[0]?.id ?? null },
+      },
     },
   });
 }
@@ -23,6 +28,7 @@ function tab(over: Partial<TerminalInstance> = {}): TerminalInstance {
     createdAt: 1,
     cwd: "C:\\ws",
     cwdSource: "workspace",
+    dirId: dir,
     ...over,
   };
 }
@@ -34,7 +40,7 @@ function currentTitle(): string | undefined {
 describe("TerminalTabs — rename", () => {
   it("renames the tab inline on double-click + Enter", () => {
     seed([tab()]);
-    renderWithProviders(<TerminalTabs workspaceId={ws} />);
+    renderWithProviders(<TerminalTabs workspaceId={ws} dirId={dir} />);
 
     fireEvent.doubleClick(screen.getByText("Terminal 1"));
     const input = screen.getByRole("textbox") as HTMLInputElement;
@@ -48,7 +54,7 @@ describe("TerminalTabs — rename", () => {
 
   it("commits the draft on blur", () => {
     seed([tab()]);
-    renderWithProviders(<TerminalTabs workspaceId={ws} />);
+    renderWithProviders(<TerminalTabs workspaceId={ws} dirId={dir} />);
 
     fireEvent.doubleClick(screen.getByText("Terminal 1"));
     const input = screen.getByRole("textbox");
@@ -60,7 +66,7 @@ describe("TerminalTabs — rename", () => {
 
   it("keeps the old name on Escape", () => {
     seed([tab()]);
-    renderWithProviders(<TerminalTabs workspaceId={ws} />);
+    renderWithProviders(<TerminalTabs workspaceId={ws} dirId={dir} />);
 
     fireEvent.doubleClick(screen.getByText("Terminal 1"));
     const input = screen.getByRole("textbox");
@@ -73,7 +79,7 @@ describe("TerminalTabs — rename", () => {
 
   it("ignores a blank name", () => {
     seed([tab()]);
-    renderWithProviders(<TerminalTabs workspaceId={ws} />);
+    renderWithProviders(<TerminalTabs workspaceId={ws} dirId={dir} />);
 
     fireEvent.doubleClick(screen.getByText("Terminal 1"));
     const input = screen.getByRole("textbox");
@@ -100,7 +106,7 @@ describe("TerminalTabs — reorder", () => {
 
   it("reorders the tab list when a tab is dropped onto another", () => {
     seed([tab(), tab({ id: "term-2", title: "Terminal 2" })]);
-    renderWithProviders(<TerminalTabs workspaceId={ws} />);
+    renderWithProviders(<TerminalTabs workspaceId={ws} dirId={dir} />);
 
     const from = screen.getByText("Terminal 1").closest('[role="tab"]')!;
     const to = screen.getByText("Terminal 2").closest('[role="tab"]')!;
@@ -114,7 +120,7 @@ describe("TerminalTabs — reorder", () => {
 
   it("keeps the order when a tab is dropped onto itself", () => {
     seed([tab(), tab({ id: "term-2", title: "Terminal 2" })]);
-    renderWithProviders(<TerminalTabs workspaceId={ws} />);
+    renderWithProviders(<TerminalTabs workspaceId={ws} dirId={dir} />);
 
     const from = screen.getByText("Terminal 1").closest('[role="tab"]')!;
     const dt = dragTransfer("term-1");
@@ -126,7 +132,7 @@ describe("TerminalTabs — reorder", () => {
 
   it("ignores drops carrying an unknown drag id", () => {
     seed([tab(), tab({ id: "term-2", title: "Terminal 2" })]);
-    renderWithProviders(<TerminalTabs workspaceId={ws} />);
+    renderWithProviders(<TerminalTabs workspaceId={ws} dirId={dir} />);
 
     const to = screen.getByText("Terminal 2").closest('[role="tab"]')!;
     const dt = dragTransfer("term-ghost");
@@ -140,7 +146,26 @@ describe("TerminalTabs — reorder", () => {
     useUiStore.getState().reorderTerminal(ws, "term-2", "term-1");
 
     expect(order()).toEqual(["term-2", "term-1"]);
-    expect(useUiStore.getState().terminalByWorkspace[ws]!.activeTerminalId).toBe("term-1");
+    expect(useUiStore.getState().terminalByWorkspace[ws]!.activeTerminalByDir[dir]).toBe("term-1");
+  });
+});
+
+describe("TerminalTabs — directory scoping", () => {
+  it("renders only the selected directory's terminals", () => {
+    seed([tab(), tab({ id: "term-2", title: "Other directory", dirId: "dir-b" })]);
+    renderWithProviders(<TerminalTabs workspaceId={ws} dirId={dir} />);
+
+    expect(screen.getByText("Terminal 1")).toBeTruthy();
+    expect(screen.queryByText("Other directory")).toBeNull();
+  });
+
+  it("still renders the add button when the directory has no terminals", () => {
+    seed([tab({ id: "term-2", title: "Other directory", dirId: "dir-b" })]);
+    const { container } = renderWithProviders(<TerminalTabs workspaceId={ws} dirId={dir} />);
+
+    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(0);
+    // Exactly one control remains: the [+] button.
+    expect(container.querySelectorAll("button")).toHaveLength(1);
   });
 });
 

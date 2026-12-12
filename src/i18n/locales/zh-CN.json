@@ -1241,7 +1241,8 @@
       "previewPdf": "PDF 预览",
       "previewOffice": "Office 信息面板",
       "hoverDocs": "悬浮文档与注释",
-      "codebaseIndex": "代码库索引"
+      "codebaseIndex": "代码库索引",
+      "lspBridge": "LSP 代码智能"
     },
     "hover": {
       "declaredIn": "声明于 **{{container}}** · `{{location}}`",
@@ -1450,7 +1451,11 @@
     "new": "新建终端",
     "close": "关闭终端",
     "rename": "重命名终端",
-    "renameHint": "拖拽排序，双击重命名"
+    "renameHint": "拖拽排序，双击重命名",
+    "dirNavLabel": "工作目录",
+    "dirEmpty": "该工作目录尚未打开终端",
+    "dirUnassigned": "未归属",
+    "dirUnassignedHint": "不属于任何工作目录的终端（主目录 / 显式路径 / 目录已移除）"
   },
   "capability": {
     "reasoning": "推理",

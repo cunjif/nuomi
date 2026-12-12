@@ -227,6 +227,28 @@ function emptyEditorState(): WorkspaceEditorState {
 export const TREE_EXPANDED_SETTINGS_KEY = "workbench.tree.expanded";
 
 /**
+ * app_settings key holding the persisted terminal-session blob (one record
+ * for every workspace: its terminals, per-directory active tab and the
+ * selected work directory). Written debounced on every bucket change, read
+ * once per app run. `backendId` / `initialCommand` are deliberately NOT
+ * persisted: a PTY handle dies with the process, and replaying a run/build
+ * command on restore would re-execute it.
+ */
+export const TERMINAL_SESSIONS_SETTINGS_KEY = "terminal.sessions.v1";
+
+/**
+ * Pseudo-directory key for terminals that belong to no work directory —
+ * started in `$HOME`, at an explicit path, or whose directory was removed.
+ * Frontend-only grouping key: it is never written to `work_directories`.
+ */
+export const UNASSIGNED_DIR_KEY = "__unassigned__";
+
+/** Bucket key for a terminal's owning directory (`null` → unassigned). */
+export function terminalDirKey(dirId: string | null): string {
+  return dirId ?? UNASSIGNED_DIR_KEY;
+}
+
+/**
  * File-tree expansion buckets (P2-N). Key = `<workspaceId>::<dirId>` where
  * `dirId` is the focused work directory's id (the FileTree root points at
  * it), plus the special `<workspaceId>::products` bucket for the Products
@@ -260,7 +282,155 @@ export interface TerminalInstance {
    * `terminalKill` fails with `terminal.not_found` and leaks the shell.
    */
   backendId?: string;
+  /**
+   * Owning work directory (`WorkDirectoryDto.id`). `null` = unassigned —
+   * the terminal started in `$HOME`, at an explicit path, or its directory
+   * was removed. Terminals are grouped by this field for the bottom nav.
+   */
+  dirId: string | null;
+  /**
+   * Hydrated from the persisted session blob. Restored terminals carry no
+   * `backendId` and no `initialCommand`, and mount lazily (a shell is only
+   * spawned the first time the user actually visits the tab).
+   */
+  restored?: boolean;
+  /**
+   * cwd the PTY actually started in. The backend falls back to `$HOME` for
+   * sensitive/missing targets, so the tab badge prefers this over `cwd`.
+   * Display-only: never persisted, never a mount dependency.
+   */
+  resolvedCwd?: string;
 }
+
+/**
+ * One workspace's terminal state. `activeTerminalByDir` keeps the focused
+ * tab per work directory so switching directories and coming back restores
+ * exactly the tab the user left on (key = `terminalDirKey(dirId)`).
+ */
+export interface TerminalBucket {
+  terminals: TerminalInstance[];
+  /** Selected work directory in the bottom nav; `null` = not chosen yet. */
+  activeDirId: string | null;
+  /** Active terminal id per directory key (`terminalDirKey(dirId)`). */
+  activeTerminalByDir: Record<string, string | null>;
+}
+
+/** Empty bucket for a workspace that has no terminals yet. */
+export function emptyTerminalBucket(): TerminalBucket {
+  return { terminals: [], activeDirId: null, activeTerminalByDir: {} };
+}
+
+interface PersistedTerminal {
+  id: string;
+  title: string;
+  createdAt: number;
+  dirId: string | null;
+  cwd?: string;
+  cwdSource?: "workspace" | "home" | "explicit";
+}
+
+interface PersistedBucket {
+  activeDirId: string | null;
+  activeTerminalByDir: Record<string, string | null>;
+  terminals: PersistedTerminal[];
+}
+
+interface PersistedTerminalSessions {
+  version: 1;
+  workspaces: Record<string, PersistedBucket>;
+}
+
+/**
+ * Serialises every workspace bucket for app_settings. `backendId` (a live
+ * PTY handle) and `initialCommand` (re-running a build/run command on
+ * restore would execute it twice) are deliberately dropped.
+ */
+function serializeTerminalSessions(
+  all: Record<string, TerminalBucket>,
+): PersistedTerminalSessions {
+  const workspaces: Record<string, PersistedBucket> = {};
+  for (const [wsId, bucket] of Object.entries(all)) {
+    workspaces[wsId] = {
+      activeDirId: bucket.activeDirId,
+      activeTerminalByDir: bucket.activeTerminalByDir,
+      terminals: bucket.terminals.map((t) => ({
+        id: t.id,
+        title: t.title,
+        createdAt: t.createdAt,
+        dirId: t.dirId,
+        ...(t.cwd !== undefined ? { cwd: t.cwd } : {}),
+        ...(t.cwdSource !== undefined ? { cwdSource: t.cwdSource } : {}),
+      })),
+    };
+  }
+  return { version: 1, workspaces };
+}
+
+/** Parses the persisted blob; `null` means unusable (version/JSON mismatch). */
+function parseTerminalSessions(raw: string): Record<string, TerminalBucket> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object") return null;
+  if ((parsed as { version?: unknown }).version !== 1) return null;
+  const workspaces = (parsed as { workspaces?: unknown }).workspaces;
+  if (workspaces === null || typeof workspaces !== "object") return null;
+
+  const result: Record<string, TerminalBucket> = {};
+  for (const [wsId, value] of Object.entries(workspaces as Record<string, unknown>)) {
+    if (value === null || typeof value !== "object") continue;
+    const bucket = value as Record<string, unknown>;
+    if (!Array.isArray(bucket.terminals)) continue;
+
+    const terminals: TerminalInstance[] = [];
+    for (const entry of bucket.terminals) {
+      if (entry === null || typeof entry !== "object") continue;
+      const t = entry as Record<string, unknown>;
+      if (typeof t.id !== "string" || typeof t.title !== "string") continue;
+      if (typeof t.createdAt !== "number") continue;
+      const cwdSource =
+        t.cwdSource === "workspace" || t.cwdSource === "home" || t.cwdSource === "explicit"
+          ? t.cwdSource
+          : undefined;
+      terminals.push({
+        id: t.id,
+        title: t.title,
+        createdAt: t.createdAt,
+        dirId: typeof t.dirId === "string" ? t.dirId : null,
+        ...(typeof t.cwd === "string" ? { cwd: t.cwd } : {}),
+        ...(cwdSource !== undefined ? { cwdSource } : {}),
+        // Restored terminals start without a PTY and never replay a command.
+        restored: true,
+      });
+    }
+    if (terminals.length === 0) continue;
+
+    const activeTerminalByDir: Record<string, string | null> = {};
+    const rawActive = bucket.activeTerminalByDir;
+    if (rawActive !== null && typeof rawActive === "object") {
+      for (const [key, id] of Object.entries(rawActive as Record<string, unknown>)) {
+        if (typeof id === "string") activeTerminalByDir[key] = id;
+      }
+    }
+    const knownIds = new Set(terminals.map((t) => t.id));
+    for (const [key, id] of Object.entries(activeTerminalByDir)) {
+      if (id !== null && !knownIds.has(id)) activeTerminalByDir[key] = null;
+    }
+
+    result[wsId] = {
+      terminals,
+      activeDirId: typeof bucket.activeDirId === "string" ? bucket.activeDirId : null,
+      activeTerminalByDir,
+    };
+  }
+  return result;
+}
+
+/** Debounce handle for the terminal-session write (one timer per process). */
+let terminalPersistTimer: ReturnType<typeof setTimeout> | null = null;
 
 /**
  * A workspace-level action (switch away / close) intercepted by the unsaved
@@ -343,9 +513,10 @@ interface UiState {
   activeTempFile: string | null;
   /**
    * ADR-0024 Part B: per-workspace terminal instances (multi-tab). Each
-   * workspace owns an independent set of terminals. Keyed by workspace id.
+   * workspace owns an independent set of terminals, grouped by work
+   * directory in the bottom nav. Keyed by workspace id.
    */
-  terminalByWorkspace: Record<string, { terminals: TerminalInstance[]; activeTerminalId: string | null }>;
+  terminalByWorkspace: Record<string, TerminalBucket>;
   /**
    * P2-N: file-tree expansion buckets keyed by `treeBucketKey`
    * (`<workspaceId>::<dirId>` / `<workspaceId>::products`). Persisted to
@@ -358,6 +529,11 @@ interface UiState {
    * state (which is newer than the blob).
    */
   treeExpandedHydrated: boolean;
+  /**
+   * Guards the one-shot terminal-session hydration — the terminal area reads
+   * the persisted blob once per app run; later mounts keep memory state.
+   */
+  terminalHydrated: boolean;
   /**
    * ADR-0031: cross-tab navigation history (VSCode navigateBack/Forward).
    * `back` holds jump origins (where a navigation started); `forward` holds
@@ -526,6 +702,18 @@ interface UiState {
     backendId: string,
   ) => void;
   /**
+   * Records the cwd the backend actually started the PTY in. `terminalCreate`
+   * may fall back to `$HOME` (sensitive/missing target), so the tab badge
+   * prefers this over the requested `cwd`. Kept in a separate field on
+   * purpose: `cwd` is a TerminalView mount dependency, and overwriting it
+   * would tear down the running PTY.
+   */
+  setTerminalResolvedCwd: (
+    workspaceId: string,
+    terminalId: string,
+    resolvedCwd: string,
+  ) => void;
+  /**
    * ADR-0024 Part B: move `draggedId` into `targetId`'s position (drag
    * reorder). Pure display-order change: `activeTerminalId`, PTY ids and cwd
    * bindings are untouched, so a dragged terminal never restarts.
@@ -544,6 +732,29 @@ interface UiState {
     terminalId: string,
     title: string,
   ) => void;
+  /**
+   * Selects the work directory shown in the terminal bottom nav. Pure
+   * frontend view switch — it never calls `workspaceFocusDirectory`, so the
+   * FileTree root / sandbox root are untouched.
+   */
+  setActiveTerminalDir: (workspaceId: string, dirId: string | null) => void;
+  /**
+   * Drops every terminal belonging to one work directory (the directory was
+   * removed). Callers kill the PTYs first; this only clears the bucket.
+   */
+  removeTerminalsOfDir: (workspaceId: string, dirId: string | null) => void;
+  /**
+   * One-shot read of the persisted terminal-session blob into
+   * `terminalByWorkspace` (memory wins: an existing bucket is never
+   * overwritten). Restored terminals are stripped of `backendId` and
+   * `initialCommand` and marked `restored`.
+   */
+  hydrateTerminalSessions: () => Promise<void>;
+  /**
+   * Debounced best-effort write of the whole terminal-session blob to
+   * app_settings. A failed write only costs cross-restart restoration.
+   */
+  persistTerminalSessions: () => void;
   /**
    * Switches to another workspace (single-open transition): the backend
    * saves the outgoing snapshot, closes it and opens the target. Editor
@@ -616,6 +827,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   terminalByWorkspace: {},
   expandedByDir: {},
   treeExpandedHydrated: false,
+  terminalHydrated: false,
   jumpBackStack: [],
   jumpForwardStack: [],
   previousArea: null,
@@ -1041,45 +1253,63 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
   clearPendingCreateWorkspaceDir: () => set({ pendingCreateWorkspaceDir: null }),
   addTerminal: (workspaceId, terminal) => {
-    const bucket = get().terminalByWorkspace[workspaceId] ?? { terminals: [], activeTerminalId: null };
+    const bucket = get().terminalByWorkspace[workspaceId] ?? emptyTerminalBucket();
+    const key = terminalDirKey(terminal.dirId);
     set({
       terminalByWorkspace: {
         ...get().terminalByWorkspace,
         [workspaceId]: {
+          ...bucket,
           terminals: [...bucket.terminals, terminal],
-          activeTerminalId: terminal.id,
+          // First terminal of a workspace also picks its directory.
+          activeDirId: bucket.activeDirId ?? terminal.dirId,
+          activeTerminalByDir: { ...bucket.activeTerminalByDir, [key]: terminal.id },
         },
       },
     });
+    get().persistTerminalSessions();
   },
   removeTerminal: (workspaceId, terminalId) => {
     const bucket = get().terminalByWorkspace[workspaceId];
     if (!bucket) return;
+    const removed = bucket.terminals.find((t) => t.id === terminalId);
+    if (removed === undefined) return;
+    const key = terminalDirKey(removed.dirId);
     const remaining = bucket.terminals.filter((t) => t.id !== terminalId);
-    const activeTerminalId =
-      bucket.activeTerminalId === terminalId
-        ? (remaining[remaining.length - 1]?.id ?? null)
-        : bucket.activeTerminalId;
+    const activeTerminalByDir = { ...bucket.activeTerminalByDir };
+    if (activeTerminalByDir[key] === terminalId) {
+      const siblings = remaining.filter((t) => terminalDirKey(t.dirId) === key);
+      activeTerminalByDir[key] = siblings[siblings.length - 1]?.id ?? null;
+    }
     set({
       terminalByWorkspace: {
         ...get().terminalByWorkspace,
-        [workspaceId]: { terminals: remaining, activeTerminalId },
+        [workspaceId]: { ...bucket, terminals: remaining, activeTerminalByDir },
       },
     });
+    get().persistTerminalSessions();
   },
   setActiveTerminal: (workspaceId, terminalId) => {
     const bucket = get().terminalByWorkspace[workspaceId];
     if (!bucket) return;
+    const target = bucket.terminals.find((t) => t.id === terminalId);
+    if (target === undefined) return;
+    const key = terminalDirKey(target.dirId);
     set({
       terminalByWorkspace: {
         ...get().terminalByWorkspace,
-        [workspaceId]: { ...bucket, activeTerminalId: terminalId },
+        [workspaceId]: {
+          ...bucket,
+          activeTerminalByDir: { ...bucket.activeTerminalByDir, [key]: terminalId },
+        },
       },
     });
+    get().persistTerminalSessions();
   },
   setTerminalBackendId: (workspaceId, terminalId, backendId) => {
     const bucket = get().terminalByWorkspace[workspaceId];
     if (!bucket) return;
+    // backendId is a live PTY handle — never persisted, so no write here.
     set({
       terminalByWorkspace: {
         ...get().terminalByWorkspace,
@@ -1087,6 +1317,25 @@ export const useUiStore = create<UiState>((set, get) => ({
           ...bucket,
           terminals: bucket.terminals.map((t) =>
             t.id === terminalId ? { ...t, backendId } : t,
+          ),
+        },
+      },
+    });
+  },
+  setTerminalResolvedCwd: (workspaceId, terminalId, resolvedCwd) => {
+    const bucket = get().terminalByWorkspace[workspaceId];
+    if (!bucket) return;
+    const target = bucket.terminals.find((t) => t.id === terminalId);
+    if (target === undefined || target.resolvedCwd === resolvedCwd) return;
+    // Display-only derived value: never persisted (a restored terminal spawns
+    // a fresh shell and re-resolves its own cwd).
+    set({
+      terminalByWorkspace: {
+        ...get().terminalByWorkspace,
+        [workspaceId]: {
+          ...bucket,
+          terminals: bucket.terminals.map((t) =>
+            t.id === terminalId ? { ...t, resolvedCwd } : t,
           ),
         },
       },
@@ -1108,6 +1357,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         },
       },
     });
+    get().persistTerminalSessions();
   },
   reorderTerminal: (workspaceId, draggedId, targetId) => {
     const bucket = get().terminalByWorkspace[workspaceId];
@@ -1125,6 +1375,66 @@ export const useUiStore = create<UiState>((set, get) => ({
         [workspaceId]: { ...bucket, terminals },
       },
     });
+    get().persistTerminalSessions();
+  },
+  setActiveTerminalDir: (workspaceId, dirId) => {
+    const bucket = get().terminalByWorkspace[workspaceId];
+    if (!bucket) return;
+    set({
+      terminalByWorkspace: {
+        ...get().terminalByWorkspace,
+        [workspaceId]: { ...bucket, activeDirId: dirId },
+      },
+    });
+    get().persistTerminalSessions();
+  },
+  removeTerminalsOfDir: (workspaceId, dirId) => {
+    const bucket = get().terminalByWorkspace[workspaceId];
+    if (!bucket) return;
+    const key = terminalDirKey(dirId);
+    const terminals = bucket.terminals.filter((t) => terminalDirKey(t.dirId) !== key);
+    if (terminals.length === bucket.terminals.length) return;
+    const activeTerminalByDir = { ...bucket.activeTerminalByDir };
+    delete activeTerminalByDir[key];
+    set({
+      terminalByWorkspace: {
+        ...get().terminalByWorkspace,
+        [workspaceId]: {
+          terminals,
+          activeDirId: bucket.activeDirId === dirId ? null : bucket.activeDirId,
+          activeTerminalByDir,
+        },
+      },
+    });
+    get().persistTerminalSessions();
+  },
+  hydrateTerminalSessions: async () => {
+    if (get().terminalHydrated) return;
+    set({ terminalHydrated: true });
+    try {
+      const raw = await ipc.appSettingGet(TERMINAL_SESSIONS_SETTINGS_KEY);
+      if (raw === null) return;
+      const parsed = parseTerminalSessions(raw);
+      if (parsed === null) return;
+      // Memory wins: a bucket already present in this run is newer than the blob.
+      const merged = { ...get().terminalByWorkspace };
+      for (const [wsId, bucket] of Object.entries(parsed)) {
+        if (merged[wsId] === undefined) merged[wsId] = bucket;
+      }
+      set({ terminalByWorkspace: merged });
+    } catch {
+      // Corrupted/unavailable blob: start from the in-memory (empty) state.
+    }
+  },
+  persistTerminalSessions: () => {
+    if (terminalPersistTimer !== null) clearTimeout(terminalPersistTimer);
+    terminalPersistTimer = setTimeout(() => {
+      terminalPersistTimer = null;
+      const blob = serializeTerminalSessions(get().terminalByWorkspace);
+      void ipc.appSettingSet(TERMINAL_SESSIONS_SETTINGS_KEY, JSON.stringify(blob)).catch(() => {
+        // Best-effort persistence: memory state stays authoritative.
+      });
+    }, 300);
   },
   switchToWorkspace: async (id) => {
     await measureAsync(
