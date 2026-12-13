@@ -1,20 +1,18 @@
-/**
- * One-shot read-only viewer for an EXTERNAL file (absolute path outside
- * every workspace sandbox — the source-navigation "external file" branch,
- * chat_rich_bind spec 5.2.1-6 / D10). Memory-only tab state: destroyed on
- * workspace switch and app exit; never added to work_directories or the
- * persistent editor buckets.
- */
 import type { ReactNode } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import { ipc } from "../../lib/ipc/client";
 import { useUiStore } from "../../lib/store/uiStore";
+import { ContextMenu, type ContextMenuItem } from "../../components/ui/ContextMenu";
+import { writeClipboardText } from "../../lib/clipboard";
 
 export function TempFileTab(): ReactNode {
   const { t } = useTranslation();
   const tempFileTab = useUiStore((s) => s.tempFileTab);
   const closeTempFile = useUiStore((s) => s.closeTempFile);
+  const preRef = useRef<HTMLPreElement | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; selection: string } | null>(null);
 
   const contentQuery = useQuery({
     queryKey: ["externalFile", tempFileTab?.absPath],
@@ -24,6 +22,41 @@ export function TempFileTab(): ReactNode {
   });
 
   if (tempFileTab === null) return null;
+
+  const items: ContextMenuItem[] = menu === null ? [] : [
+    {
+      type: "item",
+      id: "copy",
+      label: t("editor.menu.copy"),
+      shortcut: "Ctrl+C",
+      disabled: menu.selection === "",
+      onSelect: () => {
+        if (menu.selection !== "") writeClipboardText(menu.selection);
+      },
+    },
+    {
+      type: "item",
+      id: "selectAll",
+      label: t("editor.menu.selectAll"),
+      shortcut: "Ctrl+A",
+      onSelect: () => {
+        const pre = preRef.current;
+        if (pre === null) return;
+        const range = document.createRange();
+        range.selectNodeContents(pre);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      },
+    },
+    { type: "separator" },
+    {
+      type: "item",
+      id: "copyPath",
+      label: t("editor.menu.copyPath"),
+      onSelect: () => writeClipboardText(tempFileTab.absPath),
+    },
+  ];
 
   return (
     <div data-testid="temp-file-tab" className="flex min-h-0 flex-1 flex-col">
@@ -52,10 +85,29 @@ export function TempFileTab(): ReactNode {
       ) : contentQuery.isError ? (
         <div className="p-4 text-sm text-ink-muted">{t("chat.sources.readFailed")}</div>
       ) : (
-        <pre className="min-h-0 flex-1 overflow-auto p-3 text-xs leading-5 text-ink">
+        <pre
+          ref={preRef}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            const selection = window.getSelection();
+            setMenu({
+              x: event.clientX,
+              y: event.clientY,
+              selection: selection !== null && !selection.isCollapsed ? selection.toString() : "",
+            });
+          }}
+          className="min-h-0 flex-1 overflow-auto p-3 text-xs leading-5 text-ink"
+        >
           {contentQuery.data}
         </pre>
       )}
+      <ContextMenu
+        open={menu !== null}
+        x={menu?.x ?? 0}
+        y={menu?.y ?? 0}
+        items={items}
+        onClose={() => setMenu(null)}
+      />
     </div>
   );
 }

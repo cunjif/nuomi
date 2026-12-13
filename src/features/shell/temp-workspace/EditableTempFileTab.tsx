@@ -34,6 +34,9 @@ import { defineNuomiThemes, monacoThemeFor } from "../monacoThemes";
 import { monoFontStack } from "../../../lib/theme/monoFont";
 import { useTheme } from "../../../lib/store/useTheme";
 import { SaveTargetDialog } from "./SaveTargetDialog";
+import { ContextMenu } from "../../../components/ui/ContextMenu";
+import { buildMonacoMenu } from "../editor-menu/monacoMenu";
+import { toast } from "../../../lib/store/toastStore";
 
 const MonacoEditor = lazy(async () => {
   await import("../monacoSetup");
@@ -51,6 +54,11 @@ export function EditableTempFileTab({ entry }: { entry: TempFileEntry }): ReactN
   const extVersion = useEditorExtVersion();
   const [saveOpen, setSaveOpen] = useState(false);
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
+  const [menuPoint, setMenuPoint] = useState<{ x: number; y: number } | null>(null);
+  const [editorApi, setEditorApi] = useState<{
+    editor: Monaco.editor.IStandaloneCodeEditor;
+    monaco: typeof Monaco;
+  } | null>(null);
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
   const monacoRef = useRef<typeof Monaco | null>(null);
 
@@ -180,6 +188,22 @@ export function EditableTempFileTab({ entry }: { entry: TempFileEntry }): ReactN
             onMount={(editor, monaco) => {
               editorRef.current = editor;
               monacoRef.current = monaco;
+              setEditorApi({ editor, monaco });
+              const containerDom = editor.getContainerDomNode();
+              const handleDomContextMenu = (event: MouseEvent): void => {
+                event.preventDefault();
+                event.stopPropagation();
+                const target = editor.getTargetAtClientPoint(event.clientX, event.clientY);
+                const position = target?.position ?? null;
+                if (position !== null) {
+                  const selection = editor.getSelection();
+                  if (selection === null || selection.isEmpty() || !selection.containsPosition(position)) {
+                    editor.setPosition(position);
+                  }
+                }
+                setMenuPoint({ x: event.clientX, y: event.clientY });
+              };
+              containerDom.addEventListener("contextmenu", handleDomContextMenu, true);
               const model = editor.getModel();
               if (model !== null && model.getLanguageId() !== language) {
                 monaco.editor.setModelLanguage(model, language);
@@ -206,6 +230,9 @@ export function EditableTempFileTab({ entry }: { entry: TempFileEntry }): ReactN
                 true,
               );
               editor.onDidDispose(() => {
+                containerDom.removeEventListener("contextmenu", handleDomContextMenu, true);
+                setEditorApi(null);
+                setMenuPoint(null);
                 if (editorRef.current === editor) {
                   editorRef.current = null;
                   monacoRef.current = null;
@@ -229,6 +256,7 @@ export function EditableTempFileTab({ entry }: { entry: TempFileEntry }): ReactN
               smoothScrolling: true,
               scrollBeyondLastLine: false,
               gotoLocation: { multipleDefinitions: "peek", multipleReferences: "peek" },
+              contextmenu: false,
               readOnly,
             }}
           />
@@ -249,6 +277,26 @@ export function EditableTempFileTab({ entry }: { entry: TempFileEntry }): ReactN
             closeTempFileTab(entry.absPath);
           }}
           onCancel={() => setConfirmCloseOpen(false)}
+        />
+      )}
+      {menuPoint !== null && editorApi !== null && (
+        <ContextMenu
+          open
+          x={menuPoint.x}
+          y={menuPoint.y}
+          items={buildMonacoMenu({
+            editor: editorApi.editor,
+            t: (key) => t(key),
+            absolutePath: entry.absPath,
+            relativePath: entry.absPath,
+            readOnly,
+            onSave: handleSave,
+            onPasteUnavailable: () => toast.info(t("editor.menu.pasteUnavailable")),
+          })}
+          onClose={() => {
+            setMenuPoint(null);
+            editorApi.editor.focus();
+          }}
         />
       )}
     </div>

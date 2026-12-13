@@ -74,6 +74,33 @@ export function FileTree({ workspaceId }: { workspaceId: string }): ReactNode {
   useEffect(() => {
     void useUiStore.getState().hydrateTreeExpanded();
   }, []);
+  const revealRequest = useUiStore((s) => s.revealRequest);
+  // Editor context-menu "Reveal in Explorer": expand every ancestor first,
+  // then select/scroll once the lazily queried directory rows have rendered.
+  useEffect(() => {
+    if (revealRequest === null || revealRequest.workspaceId !== workspaceId || bucketKey === null) return;
+    const path = revealRequest.path;
+    const parts = path.split("/");
+    const ancestors = parts.slice(0, -1).map((_, index) => parts.slice(0, index + 1).join("/"));
+    useUiStore.getState().expandTreePaths(bucketKey, ancestors);
+    useUiStore.getState().setSelectedPaths([path], workspaceId);
+    let attempts = 0;
+    const timer = setInterval(() => {
+      const node = Array.from(document.querySelectorAll<HTMLElement>("[data-path]")).find(
+        (el) => el.dataset.path === path,
+      );
+      if (node !== undefined) {
+        if (typeof node.scrollIntoView === "function") node.scrollIntoView({ block: "center" });
+        useUiStore.getState().clearRevealRequest();
+        clearInterval(timer);
+      } else if (attempts >= 10) {
+        useUiStore.getState().clearRevealRequest();
+        clearInterval(timer);
+      }
+      attempts += 1;
+    }, 100);
+    return () => clearInterval(timer);
+  }, [revealRequest, workspaceId, bucketKey]);
   const rootQuery = useQuery({ queryKey: ["dir", workspaceId, ""], queryFn: () => ipc.listDir("", workspaceId), enabled: hasDirectories });
   const sdkQuery = useQuery({ queryKey: ["app-setting", SDK_CONFIGS_KEY], queryFn: () => ipc.appSettingGet(SDK_CONFIGS_KEY) });
 

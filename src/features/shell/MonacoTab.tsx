@@ -4,7 +4,10 @@ import type * as Monaco from "monaco-editor";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Spinner } from "../../components/ui/Spinner";
+import { ContextMenu, type ContextMenuItem } from "../../components/ui/ContextMenu";
 import { useClickOutside } from "../../components/ui/useClickOutside";
+import { buildMonacoMenu } from "./editor-menu/monacoMenu";
+import { writeClipboardText } from "../../lib/clipboard";
 import { describeError } from "../../i18n";
 import {
   activateBuiltinEditorExtensions,
@@ -149,6 +152,16 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
   const value = draft ?? fileQuery.data ?? virtualContent ?? "";
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
   const monacoRef = useRef<typeof Monaco | null>(null);
+  // Context menu: the editor instance is mirrored into state once mounted so
+  // the menu can be rendered declaratively (refs alone do not re-render).
+  const [editorApi, setEditorApi] = useState<{
+    editor: Monaco.editor.IStandaloneCodeEditor;
+    monaco: typeof Monaco;
+  } | null>(null);
+  const [menuPoint, setMenuPoint] = useState<{ x: number; y: number } | null>(null);
+  const [previewMenu, setPreviewMenu] = useState<{ x: number; y: number; selection: string } | null>(null);
+  const previewRef = useRef<HTMLDivElement | null>(null);
+  const requestReveal = useUiStore((s) => s.requestReveal);
   // WYSIWYG imperative surface (outline reveal) for markdown files. State
   // (not a ref) so pending-jump/active-editor effects re-run once the
   // surface is really mounted (the file query resolves asynchronously).
@@ -401,6 +414,8 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
       onChange={applyEdit}
       toolbarContainer={wysiwygToolbarHost}
       onReady={setWysiwygApi}
+      onCopyPath={(absolute) => writeClipboardText(absolute ? statusPath : effectivePath)}
+      onToggleSource={() => setMdSourceMode(true)}
     />
   ) : (
     <Suspense
@@ -417,6 +432,29 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
         onMount={(editor, monaco) => {
           editorRef.current = editor;
           monacoRef.current = monaco;
+          setEditorApi({ editor, monaco });
+          // Context menu is owned by us (native Monaco menu disabled via
+          // options.contextmenu=false). Listen on the outer DOM because the
+          // editor's own onContextMenu is not guaranteed to fire once the
+          // native menu is switched off.
+          const containerDom = editor.getContainerDomNode();
+          const handleDomContextMenu = (event: MouseEvent): void => {
+            event.preventDefault();
+            event.stopPropagation();
+            const target = editor.getTargetAtClientPoint(event.clientX, event.clientY);
+            const position = target?.position ?? null;
+            if (position !== null) {
+              const selection = editor.getSelection();
+              if (selection === null || selection.isEmpty() || !selection.containsPosition(position)) {
+                editor.setPosition(position);
+              }
+            }
+            setMenuPoint({ x: event.clientX, y: event.clientY });
+          };
+          containerDom.addEventListener("contextmenu", handleDomContextMenu, true);
+          const removeDomContextMenu = (): void => {
+            containerDom.removeEventListener("contextmenu", handleDomContextMenu, true);
+          };
           const model = editor.getModel();
           if (model !== null && model.getLanguageId() !== language) {
             console.warn(`[MonacoTab] Language mismatch: model="${model.getLanguageId()}" expected="${language}" for path="${path}" — forcing correct language`);
@@ -468,6 +506,9 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
           // Editor disposed (tab switch / WYSIWYG swap / unmount): drop the
           // registrations so global chords never touch a dead editor.
           editor.onDidDispose(() => {
+            removeDomContextMenu();
+            setEditorApi(null);
+            setMenuPoint(null);
             if (editorRef.current === editor) {
               editorRef.current = null;
               monacoRef.current = null;
@@ -509,6 +550,9 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
           // targets (Monaco's default happens to be peek; declared
           // explicitly so a Monaco upgrade can't silently change it).
           gotoLocation: { multipleDefinitions: "peek", multipleReferences: "peek" },
+          // Native Monaco menu is replaced by the shared sketch-styled
+          // context menu (feature: 文件编辑 tab 统一右键).
+          contextmenu: false,
           readOnly: productId !== null || isVirtualDocument,
         }}
       />
@@ -521,6 +565,55 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
   // 源码不显示渲染).
   const previewNode =
     wysiwyg === null && preview !== null ? <preview.component key={preview.extId} path={path} content={value} /> : null;
+
+  // Read-only preview panes (image / PDF / Office) get the same sketch menu
+  // with only text-copy and path actions; editing verbs stay out of it.
+  const previewMenuItems: ContextMenuItem[] = previewMenu === null ? [] : [
+    {
+      type: "item",
+      id: "copy",
+      label: t("editor.menu.copy"),
+      shortcut: "Ctrl+C",
+      disabled: previewMenu.selection === "",
+      onSelect: () => {
+        if (previewMenu.selection !== "") writeClipboardText(previewMenu.selection);
+      },
+    },
+    {
+      type: "item",
+      id: "selectAll",
+      label: t("editor.menu.selectAll"),
+      shortcut: "Ctrl+A",
+      onSelect: () => {
+        const root = previewRef.current;
+        if (root === null) return;
+        const range = document.createRange();
+        range.selectNodeContents(root);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      },
+    },
+    { type: "separator" },
+    {
+      type: "item",
+      id: "copyPath",
+      label: t("editor.menu.copyPath"),
+      onSelect: () => writeClipboardText(statusPath),
+    },
+    {
+      type: "item",
+      id: "copyRelativePath",
+      label: t("editor.menu.copyRelativePath"),
+      onSelect: () => writeClipboardText(effectivePath),
+    },
+    {
+      type: "item",
+      id: "revealInTree",
+      label: t("editor.menu.revealInTree"),
+      onSelect: () => requestReveal(workspaceId, path),
+    },
+  ];
 
   const outlineList = (
     <ul className="space-y-0.5">
@@ -611,7 +704,30 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
             )}
           </div>
         )}
-        {previewNode}
+        {previewNode !== null && (
+          <div
+            ref={previewRef}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              const selection = window.getSelection();
+              setPreviewMenu({
+                x: event.clientX,
+                y: event.clientY,
+                selection: selection !== null && !selection.isCollapsed ? selection.toString() : "",
+              });
+            }}
+            className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+          >
+            {previewNode}
+            <ContextMenu
+              open={previewMenu !== null}
+              x={previewMenu?.x ?? 0}
+              y={previewMenu?.y ?? 0}
+              items={previewMenuItems}
+              onClose={() => setPreviewMenu(null)}
+            />
+          </div>
+        )}
       </div>
       {(showEditor || wysiwygActive) && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-t border-ink-muted/30 px-2 py-0.5 text-[10px] text-ink-muted">
@@ -651,6 +767,28 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
             )}
           </span>
         </div>
+      )}
+      {menuPoint !== null && editorApi !== null && (
+        <ContextMenu
+          open
+          x={menuPoint.x}
+          y={menuPoint.y}
+          items={buildMonacoMenu({
+            editor: editorApi.editor,
+            t: (key) => t(key),
+            absolutePath: statusPath,
+            relativePath: effectivePath,
+            readOnly: productId !== null || isVirtualDocument,
+            onSave: () => saveRef.current(),
+            onReveal: () => requestReveal(workspaceId, path),
+            onPasteUnavailable: () => toast.info(t("editor.menu.pasteUnavailable")),
+            onToggleSource: isMdFile ? () => setMdSourceMode(false) : undefined,
+          })}
+          onClose={() => {
+            setMenuPoint(null);
+            editorApi.editor.focus();
+          }}
+        />
       )}
     </section>
   );

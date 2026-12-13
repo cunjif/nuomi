@@ -1210,6 +1210,30 @@
   },
   "editor": {
     "languageLabel": "Language",
+    "menu": {
+      "undo": "Undo",
+      "redo": "Redo",
+      "cut": "Cut",
+      "copy": "Copy",
+      "paste": "Paste",
+      "selectAll": "Select All",
+      "gotoDefinition": "Go to Definition",
+      "peekDefinition": "Peek Definition",
+      "gotoTypeDefinition": "Go to Type Definition",
+      "gotoImplementation": "Go to Implementation",
+      "findReferences": "Find References",
+      "renameSymbol": "Rename Symbol",
+      "find": "Find",
+      "replace": "Replace",
+      "save": "Save",
+      "format": "Format Document",
+      "copyPath": "Copy Path",
+      "copyRelativePath": "Copy Relative Path",
+      "revealInTree": "Reveal in Explorer",
+      "toggleSource": "Switch to Source",
+      "toggleWysiwyg": "Switch to WYSIWYG",
+      "pasteUnavailable": "Clipboard access is unavailable — use Ctrl+V"
+    },
     "saveHint": "Ctrl+S to save",
     "openFileHint": "Open a file from the tree to start editing",
     "externalLibraryBadge": "Library",
@@ -1293,7 +1317,21 @@
   },
   "tab": {
     "unsavedTitle": "Unsaved changes",
-    "closeConfirm": "Confirm close"
+    "closeConfirm": "Confirm close",
+    "menu": {
+      "close": "Close",
+      "closeOthers": "Close Others",
+      "closeAll": "Close All",
+      "copyPath": "Copy Path",
+      "copyRelativePath": "Copy Relative Path",
+      "revealInTree": "Reveal in Explorer"
+    },
+    "dirtyClose": {
+      "title": "Unsaved Changes",
+      "body": "These files have unsaved changes that will be lost:",
+      "confirm": "Close Anyway",
+      "cancel": "Cancel"
+    }
   },
   "files": {
     "treeLabel": "Workspace files",

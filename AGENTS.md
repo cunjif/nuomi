@@ -135,6 +135,7 @@ pnpm coverage:rust           # Rust 行覆盖率 summary（cargo-llvm-cov；下�
 6. **提交纪律 / Commit discipline**: 仅在用户明确要求时 git 提交。Commit only when explicitly asked.
 7. **重大决策 / Major decisions**: 写 ADR 到 `docs/adr/`，等用户确认再动工。Write an ADR and wait for user confirmation.
 8. **实现原理沉淀 / Principle docs**: 每次完成核心功能编码后，把实现原理（设计思想、关键权衡、数据流/调用链）追加或更新到根目录 `principle.md`（该文件不入库）。After core feature coding, record implementation principles into the repo-root `principle.md` (gitignored).
+9. **原型先行 / Prototype-first**: 新增或重构核心交互前，先在 `prototypes/<slug>/` 产出可交互 HTML 原型与 `notes.md` 设计说明，经用户确认后再动 `src/`；原型不进入构建、测试与发布。Before implementing core interaction changes, produce an interactive HTML prototype plus `notes.md` under `prototypes/<slug>/` and wait for user approval; prototypes never enter build/test. 规约见 `prototypes/README.md`.
 
 ## 8. 开发团队 / AI Dev Team（`.opencode/agent/`）
 

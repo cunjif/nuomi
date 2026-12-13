@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -120,6 +120,22 @@ describe("MonacoTab — edit + Ctrl+S save flow (AC10)", () => {
     await waitFor(() =>
       expect((container.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toBe("body"),
     );
+  });
+
+  it("opens the WYSIWYG context menu and switches to source", async () => {
+    tdSeedFiles({ "menu.md": "# Title\n\nbody" });
+    const base = testDoubleCommands();
+    injectIpcCommands({ ...base });
+
+    renderTab("menu.md");
+    const container = await screen.findByTestId("wysiwyg-editor");
+    fireEvent.contextMenu(container);
+
+    const menu = await screen.findByRole("menu");
+    expect(within(menu).getByRole("menuitem", { name: /切换源码/ })).toBeInTheDocument();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /切换源码/ }));
+
+    await screen.findByLabelText("editor");
   });
 
   it("shows a toast when the path escapes the workspace", async () => {

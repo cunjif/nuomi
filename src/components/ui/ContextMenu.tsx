@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "./Icon/Icon";
@@ -11,6 +11,8 @@ export type ContextMenuItem =
       id: string;
       label: string;
       icon?: IconName;
+      /** Right-aligned keyboard hint (e.g. "Ctrl+C", "F12"). */
+      shortcut?: string;
       disabled?: boolean;
       danger?: boolean;
       onSelect: () => void;
@@ -32,6 +34,8 @@ export interface ContextMenuProps {
  */
 export function ContextMenu({ open, x, y, items, onClose }: ContextMenuProps): ReactNode {
   const ref = useRef<HTMLDivElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const wasOpenRef = useRef(false);
   const [pos, setPos] = useState({ left: x, top: y });
 
   useLayoutEffect(() => {
@@ -65,13 +69,60 @@ export function ContextMenu({ open, x, y, items, onClose }: ContextMenuProps): R
     };
   }, [open, onClose]);
 
+  // Focus the first enabled item once per open. `items` is rebuilt by callers
+  // on every render, so the transition guard keeps a parent re-render from
+  // stealing focus back to the top while the menu is open.
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    const first = itemRefs.current.find((el) => el !== null && el !== undefined && !el.disabled);
+    first?.focus({ preventScroll: true });
+  }, [open, items]);
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    // Escape is handled by the window-level listener installed while open;
+    // handling it here too would call onClose twice (the key event bubbles).
+    if (event.key === "Tab") {
+      onClose();
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") {
+      return;
+    }
+    const buttons = itemRefs.current.filter(
+      (el): el is HTMLButtonElement => el !== null && el !== undefined && !el.disabled,
+    );
+    if (buttons.length === 0) return;
+    event.preventDefault();
+    const current = document.activeElement;
+    const index = current instanceof HTMLButtonElement ? buttons.indexOf(current) : -1;
+    if (event.key === "Home") {
+      buttons[0]?.focus();
+    } else if (event.key === "End") {
+      buttons[buttons.length - 1]?.focus();
+    } else if (event.key === "ArrowDown") {
+      buttons[(index + 1) % buttons.length]?.focus();
+    } else {
+      buttons[index <= 0 ? buttons.length - 1 : index - 1]?.focus();
+    }
+  };
+
   if (!open) return null;
+
+  // Drop refs from the previous item list; ref callbacks below repopulate
+  // them during this commit (stale buttons would break keyboard navigation).
+  itemRefs.current.length = 0;
 
   return createPortal(
     <div
       ref={ref}
       role="menu"
       style={{ left: pos.left, top: pos.top }}
+      onKeyDown={handleKeyDown}
       className="sketch-card fixed z-50 min-w-[160px] animate-draw-in bg-surface-raised p-1 shadow-sketch-lg"
     >
       {items.map((item, idx) =>
@@ -80,6 +131,9 @@ export function ContextMenu({ open, x, y, items, onClose }: ContextMenuProps): R
         ) : (
           <button
             key={item.id}
+            ref={(el) => {
+              itemRefs.current[idx] = el;
+            }}
             type="button"
             role="menuitem"
             disabled={item.disabled}
@@ -98,6 +152,9 @@ export function ContextMenu({ open, x, y, items, onClose }: ContextMenuProps): R
           >
             {item.icon && <Icon name={item.icon} size={14} />}
             <span className="flex-1 truncate">{item.label}</span>
+            {item.shortcut !== undefined && (
+              <span className="shrink-0 pl-3 font-mono text-[10px] text-ink-muted">{item.shortcut}</span>
+            )}
           </button>
         ),
       )}

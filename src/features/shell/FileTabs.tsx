@@ -1,8 +1,15 @@
 import type { ReactNode } from "react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useQuery } from "@tanstack/react-query";
 import { Icon } from "../../components/ui/Icon/Icon";
+import { ContextMenu } from "../../components/ui/ContextMenu";
 import { useUiStore } from "../../lib/store/uiStore";
+import { ipc } from "../../lib/ipc/client";
+import { writeClipboardText } from "../../lib/clipboard";
+import { DirtyCloseDialog } from "./DirtyCloseDialog";
+import { absolutePathFor } from "./editor-menu/pathUtils";
+import { buildTabMenu } from "./editor-menu/tabMenu";
 
 /**
  * Open-file tab strip: workspace files + temp/library viewer tabs (external
@@ -18,6 +25,8 @@ export function FileTabs({ workspaceId }: { workspaceId: string }): ReactNode {
   const dirtyPaths = useUiStore((s) => s.editorByWorkspace[workspaceId]?.dirtyPaths ?? {});
   const setActiveFile = useUiStore((s) => s.setActiveFile);
   const closeFile = useUiStore((s) => s.closeFile);
+  const closeFiles = useUiStore((s) => s.closeFiles);
+  const requestReveal = useUiStore((s) => s.requestReveal);
   const tempFileTabs = useUiStore((s) => s.tempFileTabs);
   const activeTempFile = useUiStore((s) => s.activeTempFile);
   const focusTempFileTab = useUiStore((s) => s.focusTempFileTab);
@@ -25,6 +34,10 @@ export function FileTabs({ workspaceId }: { workspaceId: string }): ReactNode {
   /** path awaiting a second click on × (two-step confirm, keyboard friendly) */
   const [confirmingPath, setConfirmingPath] = useState<string | null>(null);
   const [confirmingTempPath, setConfirmingTempPath] = useState<string | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; path: string; temp: boolean } | null>(null);
+  const [closeRequest, setCloseRequest] = useState<{ workspacePaths: string[]; tempPaths: string[] } | null>(null);
+  const workspaceQuery = useQuery({ queryKey: ["workspace"], queryFn: ipc.getWorkspace, staleTime: 30_000 });
+  const workspaceRoot = workspaceQuery.data?.root ?? "";
 
   const requestClose = (path: string): void => {
     if (dirtyPaths[path]) setConfirmingPath(path);
@@ -36,6 +49,100 @@ export function FileTabs({ workspaceId }: { workspaceId: string }): ReactNode {
     else closeTempFileTab(absPath);
   };
 
+  const openTabMenu = (event: React.MouseEvent, path: string, temp: boolean): void => {
+    event.preventDefault();
+    event.stopPropagation();
+    setMenu({ x: event.clientX, y: event.clientY, path, temp });
+  };
+
+  const closeTargets = (workspacePaths: string[], tempPaths: string[]): void => {
+    const dirtyWorkspace = workspacePaths.filter((path) => dirtyPaths[path] === true);
+    const dirtyTemp = tempPaths.filter((path) => {
+      const entry = tempFileTabs.find((tab) => tab.absPath === path);
+      return entry?.dirty === true && entry.readOnly !== true;
+    });
+    if (dirtyWorkspace.length === 0 && dirtyTemp.length === 0) {
+      closeFiles(workspacePaths, workspaceId);
+      for (const path of tempPaths) closeTempFileTab(path);
+      return;
+    }
+    setCloseRequest({ workspacePaths, tempPaths });
+  };
+
+  const requestCloseFromMenu = (): void => {
+    if (menu === null) return;
+    if (menu.temp) {
+      closeTargets([], [menu.path]);
+    } else {
+      closeTargets([menu.path], []);
+    }
+  };
+
+  const requestCloseOthersFromMenu = (): void => {
+    if (menu === null) return;
+    closeTargets(
+      openFiles.filter((path) => path !== menu.path),
+      tempFileTabs.map((entry) => entry.absPath),
+    );
+  };
+
+  const requestCloseAllFromMenu = (): void => {
+    closeTargets(
+      [...openFiles],
+      tempFileTabs.map((entry) => entry.absPath),
+    );
+  };
+
+  const copyTabPath = (absolute: boolean): void => {
+    if (menu === null) return;
+    if (menu.temp) {
+      writeClipboardText(menu.path);
+      return;
+    }
+    writeClipboardText(absolute ? absolutePathFor(workspaceRoot, menu.path) : menu.path);
+  };
+
+  const revealTabInTree = (): void => {
+    if (menu === null || menu.temp) return;
+    requestReveal(workspaceId, menu.path);
+  };
+
+  const confirmCloseRequest = (): void => {
+    if (closeRequest === null) return;
+    closeFiles(closeRequest.workspacePaths, workspaceId);
+    for (const path of closeRequest.tempPaths) closeTempFileTab(path);
+    setCloseRequest(null);
+  };
+
+  const closeRequestDirty = closeRequest === null ? [] : [
+    ...closeRequest.workspacePaths.filter((path) => dirtyPaths[path] === true),
+    ...closeRequest.tempPaths.filter((path) => {
+      const entry = tempFileTabs.find((tab) => tab.absPath === path);
+      return entry?.dirty === true && entry.readOnly !== true;
+    }),
+  ];
+
+  const menuDirty = menu === null ? false : menu.temp
+    ? (() => {
+        const entry = tempFileTabs.find((tab) => tab.absPath === menu.path);
+        return entry?.dirty === true && entry.readOnly !== true;
+      })()
+    : dirtyPaths[menu.path] === true;
+
+  const menuItems = menu === null ? [] : buildTabMenu({
+    t: (key) => t(key),
+    path: menu.path,
+    dirty: menuDirty,
+    isTemp: menu.temp,
+    absolutePath: menu.temp ? menu.path : absolutePathFor(workspaceRoot, menu.path),
+    onClose: requestCloseFromMenu,
+    onCloseOthers: requestCloseOthersFromMenu,
+    onCloseAll: requestCloseAllFromMenu,
+    onCopyPath: copyTabPath,
+    onReveal: revealTabInTree,
+  });
+
+
   const workspaceTabActive = activeTempFile === null;
 
   return (
@@ -46,6 +153,7 @@ export function FileTabs({ workspaceId }: { workspaceId: string }): ReactNode {
         return (
           <div
             key={path}
+            onContextMenu={(e) => openTabMenu(e, path, false)}
             onKeyDown={(e) => {
               if (e.key === "Escape") setConfirmingPath(null);
             }}
@@ -107,6 +215,7 @@ export function FileTabs({ workspaceId }: { workspaceId: string }): ReactNode {
         return (
           <div
             key={`temp:${entry.absPath}`}
+            onContextMenu={(e) => openTabMenu(e, entry.absPath, true)}
             onKeyDown={(e) => {
               if (e.key === "Escape") setConfirmingTempPath(null);
             }}
@@ -163,6 +272,19 @@ export function FileTabs({ workspaceId }: { workspaceId: string }): ReactNode {
           </div>
         );
       })}
+      <ContextMenu
+        open={menu !== null}
+        x={menu?.x ?? 0}
+        y={menu?.y ?? 0}
+        items={menuItems}
+        onClose={() => setMenu(null)}
+      />
+      <DirtyCloseDialog
+        open={closeRequest !== null}
+        paths={closeRequestDirty}
+        onConfirm={confirmCloseRequest}
+        onCancel={() => setCloseRequest(null)}
+      />
     </div>
   );
 }

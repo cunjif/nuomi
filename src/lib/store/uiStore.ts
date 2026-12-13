@@ -523,6 +523,9 @@ interface UiState {
    * app_settings as one JSON blob (see `toggleTreeDir`).
    */
   expandedByDir: Record<string, string[]>;
+  /** One-shot request to reveal a workspace file in the tree (set by the
+   * editor context menu; FileTree consumes and clears it). */
+  revealRequest: { workspaceId: string; path: string } | null;
   /**
    * P2-N: guards the one-shot app_settings hydration — the first FileTree
    * mount reads the blob into `expandedByDir`; later mounts keep memory
@@ -628,8 +631,10 @@ interface UiState {
   /** Opens a product (by id) as a read-only tab. Uses `product:<id>:<label>`
    *  as the synthetic path so MonacoTab can detect it and call productRead. */
   openProduct: (productId: number, label: string, workspaceId: string) => void;
-  /** Closes a file in the given workspace's editor bucket. */
+  /** Closes one file in the given workspace's editor bucket. */
   closeFile: (path: string, workspaceId: string) => void;
+  /** Closes several files atomically (close others / close all). */
+  closeFiles: (paths: string[], workspaceId: string) => void;
   /** Sets the active file within the given workspace's bucket. */
   setActiveFile: (path: string, workspaceId: string) => void;
   setSelectedPaths: (paths: string[], workspaceId: string) => void;
@@ -799,6 +804,11 @@ interface UiState {
    * cross-restart restoration, never the in-memory state).
    */
   toggleTreeDir: (bucketKey: string, path: string) => void;
+  /** Expands every ancestor of a path (best-effort reveal). */
+  expandTreePaths: (bucketKey: string, paths: string[]) => void;
+  /** Parks a reveal request for FileTree to consume. */
+  requestReveal: (workspaceId: string, path: string) => void;
+  clearRevealRequest: () => void;
   /**
    * P2-N: reads the persisted expansion blob from app_settings into
    * `expandedByDir` (once per app run; corrupted JSON is dropped).
@@ -826,6 +836,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   activeTempFile: null,
   terminalByWorkspace: {},
   expandedByDir: {},
+  revealRequest: null,
   treeExpandedHydrated: false,
   terminalHydrated: false,
   jumpBackStack: [],
@@ -1057,15 +1068,18 @@ export const useUiStore = create<UiState>((set, get) => ({
         activeArea: "workbench",
       };
     }),
-  closeFile: (path, workspaceId) =>
+  closeFiles: (paths, workspaceId) =>
     set((s) => {
       const bucket = s.editorByWorkspace[workspaceId];
-      if (!bucket) return s;
-      const openFiles = bucket.openFiles.filter((p) => p !== path);
+      if (!bucket || paths.length === 0) return s;
+      const closing = new Set(paths);
+      const openFiles = bucket.openFiles.filter((p) => !closing.has(p));
       const dirtyPaths = { ...bucket.dirtyPaths };
-      delete dirtyPaths[path];
+      for (const path of paths) delete dirtyPaths[path];
       const activeFile =
-        bucket.activeFile === path ? (openFiles.at(-1) ?? null) : bucket.activeFile;
+        bucket.activeFile !== null && closing.has(bucket.activeFile)
+          ? (openFiles.at(-1) ?? null)
+          : bucket.activeFile;
       return {
         editorByWorkspace: {
           ...s.editorByWorkspace,
@@ -1073,6 +1087,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         },
       };
     }),
+  closeFile: (path, workspaceId) => get().closeFiles([path], workspaceId),
   setActiveFile: (path, workspaceId) =>
     set((s) => {
       const bucket = s.editorByWorkspace[workspaceId] ?? emptyEditorState();
@@ -1557,6 +1572,22 @@ export const useUiStore = create<UiState>((set, get) => ({
     void ipc.appSettingSet(TREE_EXPANDED_SETTINGS_KEY, JSON.stringify(expandedByDir)).catch(() => {
       // Best-effort persistence: memory state stays authoritative.
     });
+  },
+  expandTreePaths: (bucketKey, paths) => {
+    const current = get().expandedByDir[bucketKey] ?? [];
+    const merged = Array.from(new Set([...current, ...paths]));
+    if (merged.length === current.length) return;
+    const expandedByDir = { ...get().expandedByDir, [bucketKey]: merged };
+    set({ expandedByDir });
+    void ipc.appSettingSet(TREE_EXPANDED_SETTINGS_KEY, JSON.stringify(expandedByDir)).catch(() => {
+      // Best-effort persistence: memory state stays authoritative.
+    });
+  },
+  requestReveal: (workspaceId, path) => {
+    set({ revealRequest: { workspaceId, path } });
+  },
+  clearRevealRequest: () => {
+    set({ revealRequest: null });
   },
   hydrateTreeExpanded: async () => {
     if (get().treeExpandedHydrated) return;

@@ -1,0 +1,1039 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper-light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>nuomi · 糯米 — 文件编辑右键菜单（交互原型 v1）</title>
+<!-- 手绘字体：与 src/main.tsx 引入的 @fontsource 同源，直接引用仓库内字体文件。 -->
+<style>
+@font-face{font-family:"Patrick Hand";src:url("../../node_modules/@fontsource/patrick-hand/files/patrick-hand-latin-400-normal.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"Kalam";src:url("../../node_modules/@fontsource/kalam/files/kalam-latin-400-normal.woff2") format("woff2");font-weight:400;font-display:swap}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   设计令牌 —— 复制自 src/styles/global.css（2026-12-13），只取原型需要的子集。
+   修改生产令牌后，原型允许滞后；以 global.css 为唯一事实源。
+   ═══════════════════════════════════════════════════════════════════════ */
+:root{
+  --surface:#f4efe1; --raised:#fffdf5; --overlay:#eee8d9; --scrim:rgba(15,23,42,.35);
+  --ink:#2a2520; --muted:#6b6358; --accent:#9c3f0a;
+  --ok:#166a2a; --warn:#8a6508; --danger:#bd2626;
+  --divider:rgba(107,99,88,.28); --sel-ink:#fffdf5;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  --grain:none;
+}
+.dark{
+  --surface:#000000; --raised:#0d0d0d; --overlay:#141414; --scrim:rgba(0,0,0,.6);
+  --ink:#e8e8e8; --muted:#9aa3ad; --accent:#5b9bf8;
+  --ok:#9ece6a; --warn:#e0af68; --danger:#f7768e;
+  --divider:rgba(154,163,173,.26); --sel-ink:#000000;
+}
+[data-theme="grid-notebook"]{
+  --surface:#f8f9fa; --raised:#ffffff; --overlay:#eceef2; --ink:#1f2430; --muted:#5b6572;
+  --accent:#3150cb; --ok:#166a2a; --warn:#8a6508; --danger:#bd2626;
+  --divider:rgba(91,101,114,.28); --sel-ink:#ffffff;
+}
+[data-theme="eink-paper"]{
+  --surface:#e8e8e6; --raised:#f6f6f4; --overlay:#e2e2e0; --ink:#1a1a1a; --muted:#55575a;
+  --accent:#1a1a1a; --ok:#1e5f41; --warn:#80600a; --danger:#ab2222;
+  --divider:rgba(85,87,90,.28); --sel-ink:#f6f6f4;
+}
+[data-theme="high-contrast"]{
+  --surface:#000000; --raised:#0a0a0a; --overlay:#141414; --ink:#ffffff; --muted:#cccccc;
+  --accent:#ffff00; --ok:#00ff00; --warn:#ffff00; --danger:#ff0000;
+  --divider:rgba(204,204,204,.5); --sel-ink:#000000;
+}
+
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0; background:var(--surface); color:var(--ink); overflow:hidden;
+  font-family:"Kalam","Patrick Hand",system-ui,-apple-system,"Segoe UI",sans-serif;
+  font-size:14px;
+}
+button{font:inherit;color:inherit}
+::selection{background:var(--accent);color:var(--sel-ink)}
+
+.app{height:100%;display:flex;flex-direction:column;gap:7px;padding:10px 12px 12px;background-image:var(--grain)}
+.topbar{display:flex;align-items:center;gap:9px;min-height:32px}
+.brand{font-family:"Patrick Hand",cursive;font-size:23px;letter-spacing:.01em;white-space:nowrap}
+.chip{border:1px dashed var(--muted);border-radius:255px 10px 225px 10px/10px 225px 10px 255px;padding:1px 8px;font-size:12px;color:var(--muted);white-space:nowrap}
+.spacer{flex:1}
+.hint{font-size:12px;color:var(--muted)}
+.control{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)}
+select{
+  background:var(--raised);color:var(--ink);border:1px dashed var(--muted);border-radius:6px;
+  padding:3px 6px;font:inherit;font-size:12px;outline:none;
+}
+select:focus-visible{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 55%,transparent)}
+
+.nav{display:flex;align-items:center;gap:2px;border-bottom:1px dashed var(--divider);padding-bottom:4px}
+.nav button{border:0;background:transparent;padding:4px 10px;border-radius:6px;font-size:13px;color:var(--muted)}
+.nav button.active{background:var(--overlay);color:var(--ink);box-shadow:2px 2px 0 color-mix(in srgb,var(--muted) 40%,transparent)}
+.nav button:hover{color:var(--ink)}
+
+.toolbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.btn{
+  border:1px solid var(--muted);border-radius:255px 12px 225px 12px/12px 225px 12px 255px;
+  background:transparent;padding:3px 9px;font-size:12px;color:var(--ink);
+}
+.btn:hover{background:var(--overlay)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--sel-ink)}
+.btn.danger{color:var(--danger);border-color:var(--danger);border-radius:12px 225px 12px 255px/255px 12px 225px 12px}
+.btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+.tabstrip{display:flex;align-items:center;gap:4px;overflow-x:auto;min-height:32px;padding-bottom:2px}
+.tab{
+  display:flex;align-items:center;gap:6px;flex:none;max-width:260px;padding:3px 5px 3px 8px;
+  border:1px solid transparent;border-radius:7px 3px 8px 4px;font-size:12px;color:var(--muted);
+  cursor:default;user-select:none;
+}
+.tab:hover{background:color-mix(in srgb,var(--overlay) 70%,transparent)}
+.tab.active{background:var(--raised);border-color:var(--divider);color:var(--ink);box-shadow:2px 2px 0 color-mix(in srgb,var(--muted) 35%,transparent)}
+.tab .name{max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tab .dot{width:6px;height:6px;border-radius:50%;background:var(--warn);flex:none}
+.tab .x{border:0;background:transparent;color:var(--muted);padding:0 2px;font-size:13px;line-height:1}
+.tab .x:hover{color:var(--danger)}
+.tab .ext{font-size:9px;border:1px solid var(--divider);border-radius:3px;padding:0 3px;color:var(--muted)}
+.tab-empty{font-size:12px;color:var(--muted);padding:4px 2px}
+
+.main{flex:1;min-height:0;display:flex;gap:8px}
+.editor-col{
+  position:relative;flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden;
+  background:var(--raised);border:1px solid var(--divider);
+  border-radius:10px 4px 12px 6px;box-shadow:3px 3px 0 color-mix(in srgb,var(--muted) 22%,transparent);
+}
+.breadcrumb{display:flex;align-items:center;gap:6px;padding:5px 10px;font-size:12px;color:var(--muted);border-bottom:1px dashed var(--divider);white-space:nowrap;overflow:hidden}
+.breadcrumb b{color:var(--ink);font-weight:400}
+.code-pane{flex:1;overflow:auto;padding:7px 0;counter-reset:line;font-family:var(--font-mono);font-size:13px;line-height:22px;outline:none}
+.line{display:flex;border-left:2px solid transparent;padding-right:16px}
+.line .ln{flex:none;width:46px;padding-right:11px;text-align:right;color:var(--muted);opacity:.65;font-size:12px;user-select:none}
+.line .ln::before{counter-increment:line;content:counter(line)}
+.line .code{flex:1;white-space:pre}
+.line:hover{background:color-mix(in srgb,var(--overlay) 55%,transparent)}
+.line.active{background:color-mix(in srgb,var(--accent) 8%,transparent);border-left-color:color-mix(in srgb,var(--accent) 55%,transparent)}
+.line.flash{animation:flash 1.5s ease-out}
+@keyframes flash{0%{background:color-mix(in srgb,var(--accent) 30%,transparent)}100%{background:transparent}}
+.tok-kw{color:var(--accent);font-weight:600}
+.tok-str{color:var(--ok)}
+.tok-com{color:var(--muted);font-style:italic}
+.tok-fn{color:var(--accent)}
+.tok-type{color:var(--warn)}
+.sym-flash{background:color-mix(in srgb,var(--warn) 35%,transparent);border-radius:2px;animation:symflash 1.4s ease-out}
+@keyframes symflash{0%{background:color-mix(in srgb,var(--warn) 60%,transparent)}100%{background:transparent}}
+
+.md-pane{flex:1;overflow:auto;padding:16px 20px}
+.md-doc{max-width:760px;min-height:100%;outline:none;line-height:1.75;color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14px}
+.md-doc h1{font-family:"Patrick Hand",cursive;font-size:28px;margin:0 0 10px;letter-spacing:.01em}
+.md-doc h2{font-size:17px;margin:18px 0 6px}
+.md-doc p{margin:0 0 10px;color:var(--ink)}
+.md-doc blockquote{margin:10px 0;padding:6px 12px;border-left:3px solid var(--accent);color:var(--muted);background:color-mix(in srgb,var(--overlay) 45%,transparent)}
+.md-doc code{font-family:var(--font-mono);font-size:12.5px;background:var(--overlay);border:1px solid var(--divider);border-radius:4px;padding:1px 4px}
+.md-doc pre{background:var(--overlay);border:1px dashed var(--divider);border-radius:6px;padding:9px 11px;overflow:auto}
+.md-doc pre code{border:0;background:transparent;padding:0}
+.md-doc ul{margin:0 0 10px;padding-left:20px}
+.md-doc li{margin:2px 0;color:var(--muted)}
+.md-doc .md-raw{white-space:pre-wrap;font-family:var(--font-mono);font-size:13px}
+
+.statusbar{display:flex;align-items:center;gap:14px;padding:3px 10px;border-top:1px dashed var(--divider);font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden}
+.statusbar .right{margin-left:auto;display:flex;gap:14px}
+.empty-editor{padding:30px;color:var(--muted);font-size:13px}
+
+.explorer{flex:none;width:280px;display:flex;flex-direction:column;overflow:hidden;background:var(--raised);border:1px solid var(--divider);border-radius:12px 4px 10px 6px}
+.explorer-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 9px;border-bottom:1px dashed var(--divider);font-size:12px;color:var(--muted)}
+.tree{flex:1;overflow:auto;padding:5px;font-size:12.5px}
+.tree-row{display:flex;align-items:center;gap:5px;padding:3px 5px;border:1px solid transparent;border-radius:5px;cursor:default;user-select:none;white-space:nowrap;color:var(--ink)}
+.tree-row:hover{background:color-mix(in srgb,var(--overlay) 70%,transparent)}
+.tree-row.selected{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,transparent)}
+.tree-row .tw{width:12px;flex:none;color:var(--muted);font-size:10px}
+.tree-row.folder{font-weight:600}
+.tree-row .ext{font-size:9px;color:var(--muted);border:1px solid var(--divider);border-radius:3px;padding:0 3px}
+.tree-children{padding-left:15px}
+
+.logbar{flex:none;height:88px;overflow:auto;padding:5px 10px;background:var(--raised);border:1px dashed var(--divider);border-radius:8px;font-family:var(--font-mono);font-size:11.5px;color:var(--muted)}
+.logbar.collapsed{height:30px;overflow:hidden;padding-top:5px}
+.logbar.collapsed #logList{display:none}
+.log-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:2px}
+.log-toggle{border:1px solid var(--divider);background:transparent;color:var(--muted);font:inherit;font-size:11px;padding:0 6px;border-radius:4px}
+.log-toggle:hover{background:var(--overlay);color:var(--ink)}
+.logbar b{color:var(--ink);font-weight:600}
+.logbar div{margin-top:2px}
+.logbar time{color:var(--muted);opacity:.75;margin-right:6px}
+
+.menu{
+  position:fixed;z-index:100;min-width:258px;max-height:calc(100vh - 16px);overflow:auto;
+  padding:4px;outline:none;user-select:none;
+  background:var(--raised);border:1px dashed var(--muted);
+  border-radius:12px 4px 14px 6px;
+  box-shadow:5px 5px 0 color-mix(in srgb,var(--muted) 55%,transparent);
+}
+.menu-item{
+  display:flex;align-items:center;gap:8px;width:100%;padding:4px 7px;border:0;border-radius:4px;
+  background:transparent;color:var(--ink);text-align:left;cursor:default;font-size:13px;
+}
+.menu-item:hover,.menu-item:focus{background:var(--overlay);outline:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 35%,transparent)}
+.menu-item.disabled{color:color-mix(in srgb,var(--muted) 42%,transparent);pointer-events:none}
+.menu-item.danger{color:var(--danger)}
+.menu-item .ic{width:16px;flex:none;text-align:center;color:var(--muted);font-size:11px}
+.menu-item.danger .ic{color:var(--danger)}
+.menu-item .label{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.menu-item .shortcut{padding-left:18px;font-family:var(--font-mono);font-size:10.5px;color:var(--muted);white-space:nowrap}
+.menu-sep{height:0;border-top:1px dashed color-mix(in srgb,var(--muted) 45%,transparent);margin:4px 8px}
+.menu-title{display:flex;align-items:center;justify-content:space-between;padding:2px 7px 4px;font-size:11px;color:var(--muted)}
+
+.toast-stack{position:fixed;right:16px;bottom:16px;z-index:200;display:flex;flex-direction:column;gap:6px;align-items:flex-end;pointer-events:none}
+.toast{
+  max-width:380px;padding:6px 10px;font-size:12.5px;background:var(--raised);
+  border:1px solid var(--accent);border-left:4px solid var(--accent);border-radius:5px;
+  box-shadow:3px 3px 0 color-mix(in srgb,var(--muted) 45%,transparent);color:var(--ink);
+}
+.toast.warn{border-color:var(--warn);border-left-color:var(--warn)}
+.toast.danger{border-color:var(--danger);border-left-color:var(--danger)}
+
+.modal-scrim{position:fixed;inset:0;z-index:150;display:flex;align-items:center;justify-content:center;background:var(--scrim)}
+.modal{
+  width:430px;padding:16px 18px;background:var(--raised);border:1px dashed var(--muted);
+  border-radius:12px 4px 14px 6px;box-shadow:6px 6px 0 color-mix(in srgb,var(--muted) 55%,transparent);
+}
+.modal h3{margin:0 0 8px;font-family:"Patrick Hand",cursive;font-size:21px;font-weight:400}
+.modal p{margin:0 0 14px;font-size:13px;line-height:1.6;color:var(--muted)}
+.modal p b{color:var(--ink)}
+.modal-actions{display:flex;justify-content:flex-end;gap:8px}
+
+.peek{
+  position:absolute;z-index:90;width:430px;padding:8px 10px;background:var(--raised);
+  border:1px solid var(--accent);border-radius:8px 3px 10px 4px;
+  box-shadow:4px 4px 0 color-mix(in srgb,var(--muted) 45%,transparent);
+}
+.peek-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:5px;font-size:12px;color:var(--accent);font-weight:600}
+.peek pre{margin:0;font-family:var(--font-mono);font-size:11.5px;line-height:1.55;white-space:pre-wrap;color:var(--ink)}
+
+@media (max-width:1100px){
+  .explorer{display:none}
+  .topbar .hint{display:none}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">nuomi · 糯米</div>
+    <span class="chip">交互原型</span>
+    <span class="chip">已实现 · v1 · 2026-12-13</span>
+    <span class="spacer"></span>
+    <span class="hint">右键代码 / 标签 / Markdown / 文件树</span>
+    <label class="control">主题
+      <select id="themeSelect" aria-label="切换主题">
+        <option value="paper-light">纸张 · 亮</option>
+        <option value="grid-notebook">方格本</option>
+        <option value="eink-paper">墨水屏</option>
+        <option value="chalkboard-dark">黑板 · 暗</option>
+        <option value="high-contrast">高对比</option>
+      </select>
+    </label>
+  </header>
+
+  <div class="nav" role="navigation" aria-label="主区域切换（原型）">
+    <button type="button">对话</button>
+    <button type="button" class="active">文件编辑</button>
+    <button type="button">工作台</button>
+    <button type="button">终端</button>
+  </div>
+
+  <div class="toolbar">
+    <button type="button" class="btn">切换工作区</button>
+    <button type="button" class="btn">注释</button>
+    <button type="button" class="btn">扩展</button>
+    <span class="spacer"></span>
+    <span class="hint">一键演示：</span>
+    <button type="button" class="btn" data-scenario="editor">源码编辑器</button>
+    <button type="button" class="btn" data-scenario="tab">标签页</button>
+    <button type="button" class="btn" data-scenario="md">Markdown</button>
+    <button type="button" class="btn" data-scenario="tree">文件树</button>
+  </div>
+
+  <div class="tabstrip" id="tabStrip" role="tablist" aria-label="打开的文件" data-surface="tabs"></div>
+
+  <div class="main">
+    <section class="editor-col" id="editorCol">
+      <div class="breadcrumb" id="breadcrumb"><span>src</span><span>›</span><span>features</span><span>›</span><span>shell</span><span>›</span><b>MonacoTab.tsx</b></div>
+      <div class="code-pane" id="codePane" data-surface="editor" role="textbox" aria-label="代码编辑器（原型）" aria-multiline="true"></div>
+      <div class="md-pane" id="mdPane" hidden>
+        <div class="md-doc" id="mdDoc" contenteditable="true" spellcheck="false" data-surface="wysiwyg" aria-label="Markdown 所见即所得（原型）">
+          <h1>nuomi 编辑器右键体验</h1>
+          <p>右键菜单应当像 VS Code 一样：不打断阅读，直接把当前上下文需要的动作放在指针旁边。糯米的手绘视觉保留，但操作密度向 VS Code 看齐。</p>
+          <blockquote>本段可直接右键：撤销、剪切、复制、粘贴、全选、复制路径、切换源码。</blockquote>
+          <h2>为什么统一为一套菜单</h2>
+          <ul>
+            <li>源码编辑器、Markdown、标签页、文件树共享同一套键盘规则与视觉。</li>
+            <li>禁用项保留位置，用户不需要记忆“哪个表面有什么”。</li>
+            <li>复制、粘贴、代码跳转的动作语义在三个表面完全一致。</li>
+          </ul>
+          <p>例如菜单构建器 <code>buildMenuItems(target)</code> 会根据表面返回不同条目，但渲染与交互只有一个组件。</p>
+          <pre><code>const items = buildMenuItems(target);
+return &lt;ContextMenu items={items} /&gt;;</code></pre>
+          <p>先选中一段文字再右键，剪切/复制才可用；这与 VS Code 的启用规则一致。</p>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span id="statusPos">Ln 12, Col 8</span>
+        <span>UTF-8</span>
+        <span id="statusLang">TypeScript</span>
+        <span class="right"><span>空格: 2</span><span>LSP · 就绪</span></span>
+      </div>
+      <div class="peek" id="peek" hidden></div>
+    </section>
+
+    <aside class="explorer" id="explorer">
+      <div class="explorer-head"><span>工作区文件</span><span>nuomi</span></div>
+      <div class="tree" id="tree" data-surface="tree">
+        <div class="tree-row folder" data-dir="src"><span class="tw">▾</span>src</div>
+        <div class="tree-children">
+          <div class="tree-row folder" data-dir="src/features"><span class="tw">▾</span>features</div>
+          <div class="tree-children">
+            <div class="tree-row folder" data-dir="src/features/shell"><span class="tw">▾</span>shell</div>
+            <div class="tree-children">
+              <div class="tree-row file" data-path="src/features/shell/MonacoTab.tsx"><span class="tw"> </span><span class="ext">TSX</span>MonacoTab.tsx</div>
+              <div class="tree-row file" data-path="src/features/shell/FileTabs.tsx"><span class="tw"> </span><span class="ext">TSX</span>FileTabs.tsx</div>
+              <div class="tree-row file" data-path="src/features/shell/EditorArea.tsx"><span class="tw"> </span><span class="ext">TSX</span>EditorArea.tsx</div>
+            </div>
+          </div>
+          <div class="tree-row folder" data-dir="src/components"><span class="tw">▾</span>components</div>
+          <div class="tree-children">
+            <div class="tree-row file" data-path="src/components/ui/ContextMenu.tsx"><span class="tw"> </span><span class="ext">TSX</span>ContextMenu.tsx</div>
+          </div>
+        </div>
+        <div class="tree-row file" data-path="README.md"><span class="tw"> </span><span class="ext">MD</span>README.md</div>
+        <div class="tree-row file" data-path="package.json"><span class="tw"> </span><span class="ext">JSON</span>package.json</div>
+      </div>
+    </aside>
+  </div>
+
+  <div class="logbar collapsed" id="logBar">
+    <div class="log-head"><b>原型调试日志</b><button type="button" class="log-toggle" id="logToggle" aria-expanded="false">展开</button></div>
+    <div id="logList"></div>
+  </div>
+</div>
+<div id="menuRoot"></div>
+<div id="toastRoot" class="toast-stack" aria-live="polite"></div>
+<div id="modalRoot"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ── 基础引用 ─────────────────────────────────────────────────────── */
+  var htmlEl = document.documentElement;
+  var tabStrip = document.getElementById("tabStrip");
+  var codePane = document.getElementById("codePane");
+  var mdPane = document.getElementById("mdPane");
+  var mdDoc = document.getElementById("mdDoc");
+  var tree = document.getElementById("tree");
+  var breadcrumb = document.getElementById("breadcrumb");
+  var statusPos = document.getElementById("statusPos");
+  var statusLang = document.getElementById("statusLang");
+  var menuRoot = document.getElementById("menuRoot");
+  var toastRoot = document.getElementById("toastRoot");
+  var modalRoot = document.getElementById("modalRoot");
+  var peekEl = document.getElementById("peek");
+  var logList = document.getElementById("logList");
+  var editorCol = document.getElementById("editorCol");
+
+  /* ── 原型状态（全部 mock） ────────────────────────────────────────── */
+  var state = {
+    tabs: [
+      { path: "src/features/shell/MonacoTab.tsx", name: "MonacoTab.tsx", kind: "code", dirty: false },
+      { path: "README.md", name: "README.md", kind: "md", dirty: true },
+      { path: "package.json", name: "package.json", kind: "code", dirty: false },
+      { path: "notes.md", name: "notes.md", kind: "code", badge: "临时", dirty: false }
+    ],
+    activeTab: "src/features/shell/MonacoTab.tsx",
+    activeLine: 12,
+    surface: null,
+    selection: "",
+    clipboard: "",
+    mdMode: "rendered",
+    rawMd: "",
+    menuEl: null,
+    peekOpen: false
+  };
+
+  var codeLines = [
+    '<span class="tok-kw">import</span> <span class="tok-kw">type</span> { ReactNode } <span class="tok-kw">from</span> <span class="tok-str">"react"</span>;',
+    '<span class="tok-kw">import</span> { useState } <span class="tok-kw">from</span> <span class="tok-str">"react"</span>;',
+    '<span class="tok-kw">import</span> { ContextMenu } <span class="tok-kw">from</span> <span class="tok-str">"../../components/ui/ContextMenu"</span>;',
+    '',
+    '<span class="tok-kw">type</span> <span class="tok-type">MenuTarget</span> =',
+    '  | { surface: <span class="tok-str">"editor"</span>; x: <span class="tok-type">number</span>; y: <span class="tok-type">number</span> }',
+    '  | { surface: <span class="tok-str">"tab"</span>; path: <span class="tok-type">string</span> };',
+    '',
+    '<span class="tok-com">/** 为一处右键构建 VS Code 式菜单项。 */</span>',
+    '<span class="tok-kw">export function</span> <span class="sym" data-sym="buildMenuItems"><span class="tok-fn">buildMenuItems</span></span>(target: <span class="tok-type">MenuTarget</span>): <span class="tok-type">ContextMenuItem</span>[] {',
+    '  <span class="tok-kw">const</span> items: <span class="tok-type">ContextMenuItem</span>[] = [];',
+    '  items.<span class="tok-fn">push</span>({ id: <span class="tok-str">"copy"</span>, label: t(<span class="tok-str">"menu.copy"</span>), shortcut: <span class="tok-str">"Ctrl+C"</span> });',
+    '  items.<span class="tok-fn">push</span>({ id: <span class="tok-str">"paste"</span>, label: t(<span class="tok-str">"menu.paste"</span>), shortcut: <span class="tok-str">"Ctrl+V"</span> });',
+    '  items.<span class="tok-fn">push</span>({ type: <span class="tok-str">"separator"</span> });',
+    '  items.<span class="tok-fn">push</span>({ id: <span class="tok-str">"definition"</span>, label: t(<span class="tok-str">"menu.gotoDefinition"</span>), shortcut: <span class="tok-str">"F12"</span> });',
+    '  <span class="tok-kw">return</span> items;',
+    '}',
+    '',
+    '<span class="tok-kw">export function</span> <span class="tok-fn">EditorMenu</span>(): <span class="tok-type">ReactNode</span> {',
+    '  <span class="tok-kw">const</span> [menu, setMenu] = <span class="tok-fn">useState</span>&lt;<span class="tok-type">MenuTarget</span> | <span class="tok-type">null</span>&gt;(<span class="tok-type">null</span>);',
+    '  <span class="tok-kw">return</span> &lt;ContextMenu target={menu} items={menu ? <span class="sym" data-sym="buildMenuItems">buildMenuItems</span>(menu) : []} /&gt;;',
+    '}',
+    '',
+    '<span class="tok-com">// 右键入口由各表面统一调用</span>'
+  ];
+
+  /* ── 渲染 ─────────────────────────────────────────────────────────── */
+  function renderTabs() {
+    if (state.tabs.length === 0) {
+      tabStrip.innerHTML = '<span class="tab-empty">没有打开的文件（原型：编辑区保留最后内容）</span>';
+      return;
+    }
+    tabStrip.innerHTML = state.tabs.map(function (t) {
+      var active = t.path === state.activeTab;
+      return '<div class="tab' + (active ? " active" : "") + '" data-path="' + t.path + '" role="tab" aria-selected="' + active + '">' +
+        (t.badge ? '<span class="ext">' + t.badge + '</span>' : "") +
+        '<span class="name">' + t.name + '</span>' +
+        (t.dirty ? '<span class="dot" title="未保存"></span>' : "") +
+        '<button type="button" class="x" aria-label="关闭" tabindex="-1">×</button>' +
+        '</div>';
+    }).join("");
+  }
+
+  function renderCode() {
+    codePane.innerHTML = codeLines.map(function (line, i) {
+      return '<div class="line" data-line="' + (i + 1) + '"><span class="ln"></span><span class="code">' + line + '</span></div>';
+    }).join("");
+    var active = codePane.querySelector('.line[data-line="' + state.activeLine + '"]');
+    if (active) active.classList.add("active");
+  }
+
+  function activateTab(path) {
+    var tab = state.tabs.find(function (t) { return t.path === path; });
+    if (!tab) return;
+    state.activeTab = path;
+    var isMd = tab.kind === "md";
+    codePane.hidden = isMd;
+    mdPane.hidden = !isMd;
+    breadcrumb.innerHTML = '<span>' + tab.path.split("/").slice(0, -1).join("</span><span>›</span><span>") + '</span><span>›</span><b>' + tab.name + '</b>';
+    statusLang.textContent = isMd ? "Markdown" : "TypeScript";
+    if (isMd && state.mdMode === "rendered") {
+      state.rawMd = mdDoc.innerHTML;
+    }
+    renderTabs();
+    log("切换到标签 " + tab.name);
+  }
+
+  /* ── 日志 / Toast / 剪贴板 ────────────────────────────────────────── */
+  function log(msg) {
+    var row = document.createElement("div");
+    var time = document.createElement("time");
+    time.textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    row.appendChild(time);
+    row.appendChild(document.createTextNode(msg));
+    logList.appendChild(row);
+    logList.parentElement.scrollTop = logList.parentElement.scrollHeight;
+  }
+
+  function toast(msg, kind) {
+    var el = document.createElement("div");
+    el.className = "toast" + (kind ? " " + kind : "");
+    el.textContent = msg;
+    toastRoot.appendChild(el);
+    setTimeout(function () { el.remove(); }, 2800);
+  }
+
+  function writeClipboard(text) {
+    state.clipboard = text;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(function () {});
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  /* ── 菜单渲染与定位 ──────────────────────────────────────────────── */
+  function openMenu(surface, x, y, target) {
+    closeMenu(false);
+    state.surface = surface;
+    state.selection = getSelectionText(surface, target);
+    if (surface === "editor") {
+      var lineEl = target && target.closest ? target.closest(".line") : null;
+      if (lineEl) setActiveLine(Number(lineEl.getAttribute("data-line")));
+    }
+    var items = buildItems(surface, target);
+    renderMenu(items, x, y, surface);
+    log("打开菜单 · " + surfaceLabel(surface));
+  }
+
+  function surfaceLabel(surface) {
+    if (surface === "editor") return "源码编辑器";
+    if (surface === "tab") return "标签页";
+    if (surface === "wysiwyg") return "Markdown";
+    if (surface === "tree") return "文件树";
+    return surface;
+  }
+
+  function getSelectionText(surface, target) {
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.anchorNode) return "";
+    var root = surface === "wysiwyg" ? mdDoc : surface === "editor" ? codePane : null;
+    if (root && root.contains(sel.anchorNode)) return sel.toString();
+    return "";
+  }
+
+  function renderMenu(items, x, y, surface) {
+    var el = document.createElement("div");
+    el.className = "menu";
+    el.setAttribute("role", "menu");
+    el.setAttribute("aria-label", surfaceLabel(surface) + "右键菜单");
+    el.tabIndex = -1;
+
+    items.forEach(function (it) {
+      if (it.sep) {
+        var sep = document.createElement("div");
+        sep.className = "menu-sep";
+        el.appendChild(sep);
+        return;
+      }
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "menu-item" + (it.disabled ? " disabled" : "") + (it.danger ? " danger" : "");
+      btn.setAttribute("role", "menuitem");
+      btn.disabled = Boolean(it.disabled);
+      btn.innerHTML = '<span class="ic" aria-hidden="true">' + (it.icon || "") + '</span>' +
+        '<span class="label">' + it.label + '</span>' +
+        (it.shortcut ? '<span class="shortcut">' + it.shortcut + '</span>' : "");
+      btn.addEventListener("click", function () {
+        if (it.disabled) return;
+        closeMenu();
+        if (it.run) it.run();
+      });
+      el.appendChild(btn);
+    });
+
+    menuRoot.appendChild(el);
+    var rect = el.getBoundingClientRect();
+    var left = x;
+    var top = y;
+    if (left + rect.width > window.innerWidth - 8) left = x - rect.width;
+    if (top + rect.height > window.innerHeight - 8) top = y - rect.height;
+    left = Math.max(8, Math.min(left, window.innerWidth - rect.width - 8));
+    top = Math.max(8, Math.min(top, window.innerHeight - rect.height - 8));
+    el.style.left = left + "px";
+    el.style.top = top + "px";
+
+    el.addEventListener("keydown", onMenuKey);
+    state.menuEl = el;
+    document.addEventListener("pointerdown", onDocPointer, true);
+    document.addEventListener("keydown", onDocKey, true);
+    window.addEventListener("scroll", onAnyScroll, true);
+
+    requestAnimationFrame(function () {
+      var first = el.querySelector(".menu-item:not(.disabled)");
+      if (first) first.focus({ preventScroll: true });
+    });
+  }
+
+  function onMenuKey(e) {
+    if (!state.menuEl) return;
+    var list = Array.prototype.slice.call(state.menuEl.querySelectorAll(".menu-item:not(.disabled)"));
+    if (!list.length) return;
+    var idx = list.indexOf(document.activeElement);
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      list[(idx + 1) % list.length].focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      list[(idx - 1 + list.length) % list.length].focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      list[0].focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      list[list.length - 1].focus();
+    }
+  }
+
+  function onDocKey(e) {
+    if (e.key !== "Escape") return;
+    if (Peek.isOpen()) {
+      Peek.close();
+      e.preventDefault();
+      return;
+    }
+    if (state.menuEl) {
+      closeMenu();
+      e.preventDefault();
+    }
+  }
+
+  function onDocPointer(e) {
+    if (state.menuEl && !state.menuEl.contains(e.target)) closeMenu();
+    if (Peek.isOpen() && !peekEl.contains(e.target)) Peek.close();
+  }
+
+  function onAnyScroll(e) {
+    if (state.menuEl && state.menuEl.contains(e.target)) return;
+    closeMenu();
+  }
+
+  function closeMenu(restoreFocus) {
+    if (!state.menuEl) return;
+    var el = state.menuEl;
+    state.menuEl = null;
+    el.remove();
+    document.removeEventListener("pointerdown", onDocPointer, true);
+    document.removeEventListener("keydown", onDocKey, true);
+    window.removeEventListener("scroll", onAnyScroll, true);
+    if (restoreFocus !== false) {
+      if (state.surface === "wysiwyg") mdDoc.focus({ preventScroll: true });
+      else if (state.surface === "editor") codePane.focus({ preventScroll: true });
+    }
+  }
+
+  /* ── 菜单内容 ────────────────────────────────────────────────────── */
+  function buildItems(surface, target) {
+    if (surface === "editor") return editorItems();
+    if (surface === "tab") return tabItems(target);
+    if (surface === "wysiwyg") return mdItems();
+    if (surface === "tree") return treeItems(target);
+    return [];
+  }
+
+  function editorItems() {
+    var hasSel = state.selection.length > 0;
+    return [
+      { icon: "↶", label: "撤销", shortcut: "Ctrl+Z", run: function () { toast("撤销（演示）"); log("撤销"); } },
+      { icon: "↷", label: "重做", shortcut: "Ctrl+Shift+Z", run: function () { toast("重做（演示）"); log("重做"); } },
+      { sep: true },
+      { icon: "✂", label: "剪切", shortcut: "Ctrl+X", disabled: !hasSel, run: cutSelection },
+      { icon: "⧉", label: "复制", shortcut: "Ctrl+C", disabled: !hasSel, run: copySelection },
+      { icon: "⇩", label: "粘贴", shortcut: "Ctrl+V", run: pasteLine },
+      { icon: "▣", label: "全选", shortcut: "Ctrl+A", run: selectAllCode },
+      { sep: true },
+      { icon: "→", label: "转到定义", shortcut: "F12", run: gotoDefinition },
+      { icon: "◫", label: "查看定义", shortcut: "Alt+F12", run: peekDefinition },
+      { icon: "T", label: "转到类型定义", run: function () { toast("转到类型定义（演示）"); } },
+      { icon: "I", label: "转到实现", shortcut: "Ctrl+F12", run: function () { toast("转到实现（演示）"); } },
+      { icon: "≡", label: "查找引用", shortcut: "Shift+F12", run: findReferences },
+      { icon: "✎", label: "重命名符号", shortcut: "F2", run: function () { toast("重命名面板（生产环境走 LSP）"); } },
+      { sep: true },
+      { icon: "⌕", label: "查找", shortcut: "Ctrl+F", run: function () { toast("查找（演示）"); } },
+      { icon: "⇄", label: "替换", shortcut: "Ctrl+H", run: function () { toast("替换（演示）"); } },
+      { sep: true },
+      { icon: "▤", label: "保存", shortcut: "Ctrl+S", run: function () { toast("已保存 MonacoTab.tsx"); log("保存文件"); } },
+      { icon: "⇥", label: "格式化文档", shortcut: "Shift+Alt+F", run: function () { toast("已格式化（演示，无真实改动）"); } },
+      { sep: true },
+      { icon: "⌘", label: "复制路径", run: function () { copyPath(true, "src/features/shell/MonacoTab.tsx"); } },
+      { icon: "⌘", label: "复制相对路径", run: function () { copyPath(false, "src/features/shell/MonacoTab.tsx"); } },
+      { icon: "◎", label: "在文件树中显示", run: function () { revealInTree("src/features/shell/MonacoTab.tsx"); } }
+    ];
+  }
+
+  function tabItems(tabTarget) {
+    var path = tabTarget && tabTarget.getAttribute ? tabTarget.getAttribute("data-path") : state.activeTab;
+    var tab = state.tabs.find(function (t) { return t.path === path; });
+    var others = state.tabs.filter(function (t) { return t.path !== path; });
+    var closeDanger = Boolean(tab && tab.dirty);
+    var othersDanger = others.some(function (t) { return t.dirty; });
+    var allDanger = state.tabs.some(function (t) { return t.dirty; });
+    return [
+      { icon: "×", label: "关闭", shortcut: "Ctrl+W", danger: closeDanger, run: function () { requestClose(path); } },
+      { icon: "⊘", label: "关闭其他", danger: othersDanger, run: function () { requestCloseOthers(path); } },
+      { icon: "⊗", label: "关闭全部", danger: allDanger, run: requestCloseAll },
+      { sep: true },
+      { icon: "⌘", label: "复制路径", run: function () { copyPath(true, path); } },
+      { icon: "⌘", label: "复制相对路径", run: function () { copyPath(false, path); } },
+      { icon: "◎", label: "在文件树中显示", run: function () { revealInTree(path); } }
+    ];
+  }
+
+  function mdItems() {
+    var hasSel = state.selection.length > 0;
+    return [
+      { icon: "↶", label: "撤销", shortcut: "Ctrl+Z", run: function () { execMd("undo"); } },
+      { icon: "↷", label: "重做", shortcut: "Ctrl+Shift+Z", run: function () { execMd("redo"); } },
+      { sep: true },
+      { icon: "✂", label: "剪切", shortcut: "Ctrl+X", disabled: !hasSel, run: function () { execMd("cut"); } },
+      { icon: "⧉", label: "复制", shortcut: "Ctrl+C", disabled: !hasSel, run: function () { writeClipboard(state.selection); toast("已复制 " + state.selection.length + " 个字符"); } },
+      { icon: "⇩", label: "粘贴", shortcut: "Ctrl+V", run: pasteMd },
+      { icon: "▣", label: "全选", shortcut: "Ctrl+A", run: selectAllMd },
+      { sep: true },
+      { icon: "⌘", label: "复制路径", run: function () { copyPath(true, "README.md"); } },
+      { sep: true },
+      { icon: "‹›", label: state.mdMode === "rendered" ? "切换源码" : "切换所见即所得", run: toggleMdMode }
+    ];
+  }
+
+  function treeItems(target) {
+    var row = target && target.closest ? target.closest(".tree-row") : null;
+    var isDir = row ? row.classList.contains("folder") : true;
+    var path = row ? (row.getAttribute("data-path") || row.getAttribute("data-dir") || "") : "";
+    return [
+      { icon: "+", label: "新建文件", run: function () { toast("新建文件（沿用文件树现有逻辑）"); } },
+      { icon: "+", label: "新建文件夹", run: function () { toast("新建文件夹（沿用现有逻辑）"); } },
+      { sep: true },
+      { icon: "✎", label: "重命名", disabled: !row, run: function () { toast("重命名 " + path); } },
+      { icon: "⌫", label: "删除", danger: true, disabled: !row, run: function () { toast("删除 " + path + "（需确认）", "danger"); } },
+      { sep: true },
+      { icon: "⧉", label: "复制", disabled: !row, run: function () { toast("已复制到文件剪贴板"); } },
+      { icon: "✂", label: "剪切", disabled: !row, run: function () { toast("已剪切到文件剪贴板"); } },
+      { icon: "⇩", label: "粘贴", disabled: true, run: function () {} },
+      { sep: true },
+      { icon: "⌘", label: "复制路径", disabled: !path, run: function () { writeClipboard("/nuomi/" + path); toast("已复制路径"); } },
+      { icon: "▷", label: isDir ? "在沙箱中运行项目" : "在沙箱中运行", disabled: true, run: function () {} }
+    ];
+  }
+
+  /* ── 行为 ────────────────────────────────────────────────────────── */
+  function cutSelection() {
+    var text = state.selection;
+    if (!text) return;
+    writeClipboard(text);
+    var sel = window.getSelection();
+    if (sel && sel.rangeCount && codePane.contains(sel.anchorNode)) {
+      sel.deleteContents();
+      sel.removeAllRanges();
+    }
+    toast("已剪切 " + text.length + " 个字符");
+    log("剪切选区");
+  }
+
+  function copySelection() {
+    writeClipboard(state.selection);
+    toast("已复制 " + state.selection.length + " 个字符");
+    log("复制选区");
+  }
+
+  function pasteLine() {
+    var raw = state.clipboard || 'items.push({ id: "reveal", label: t("menu.revealInTree") });';
+    var pieces = raw.replace(/\r/g, "").split("\n");
+    if (!pieces.length || (pieces.length === 1 && pieces[0] === "")) pieces = ["（剪贴板为空）"];
+    var escaped = pieces.map(function (line) { return escapeHtml(line); });
+    codeLines.splice.apply(codeLines, [state.activeLine, 0].concat(escaped));
+    state.activeLine = state.activeLine + escaped.length;
+    renderCode();
+    flashLine(state.activeLine, false);
+    toast("已粘贴 " + escaped.length + " 行到第 " + state.activeLine + " 行（演示）");
+    log("粘贴 " + escaped.length + " 行");
+  }
+
+  function selectAllCode() {
+    var range = document.createRange();
+    range.selectNodeContents(codePane);
+    var sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    toast("已全选代码");
+  }
+
+  function gotoDefinition() {
+    flashLine(10, true);
+    toast("跳转到 buildMenuItems 定义 · L10（演示）");
+    log("转到定义 → L10");
+  }
+
+  function peekDefinition() {
+    Peek.open(10);
+    log("查看定义 · buildMenuItems");
+  }
+
+  function findReferences() {
+    var hits = codePane.querySelectorAll('.sym[data-sym="buildMenuItems"]');
+    hits.forEach(function (el) {
+      el.classList.remove("sym-flash");
+      void el.offsetWidth;
+      el.classList.add("sym-flash");
+    });
+    toast("找到 " + hits.length + " 处引用（演示）");
+    log("查找引用 · buildMenuItems");
+  }
+
+  function copyPath(absolute, path) {
+    var rel = path || "src/features/shell/MonacoTab.tsx";
+    var text = absolute ? "/Users/jamie/nuomi/" + rel : rel;
+    writeClipboard(text);
+    toast("已复制" + (absolute ? "绝对" : "相对") + "路径：" + text);
+    log("复制路径 · " + text);
+  }
+
+  function revealInTree(path) {
+    var row = tree.querySelector('[data-path="' + path + '"]');
+    if (!row) {
+      toast("原型中未找到该节点：" + path, "warn");
+      return;
+    }
+    tree.querySelectorAll(".tree-row.selected").forEach(function (el) { el.classList.remove("selected"); });
+    row.classList.add("selected");
+    row.scrollIntoView({ block: "center" });
+    toast("已在文件树中定位");
+    log("在文件树中显示 · " + path);
+  }
+
+  function setActiveLine(lineNo) {
+    state.activeLine = lineNo;
+    codePane.querySelectorAll(".line.active").forEach(function (x) { x.classList.remove("active"); });
+    var el = codePane.querySelector('.line[data-line="' + lineNo + '"]');
+    if (el) el.classList.add("active");
+    statusPos.textContent = "Ln " + lineNo + ", Col 1";
+  }
+
+  function flashLine(lineNo, scroll) {
+    var el = codePane.querySelector('.line[data-line="' + lineNo + '"]');
+    if (!el) return;
+    setActiveLine(lineNo);
+    el.classList.remove("flash");
+    void el.offsetWidth;
+    el.classList.add("flash");
+    if (scroll !== false) el.scrollIntoView({ block: "center" });
+    setTimeout(function () { el.classList.remove("flash"); }, 1600);
+  }
+
+  function execMd(cmd) {
+    try {
+      document.execCommand(cmd, false, null);
+      toast("Markdown " + cmd + "（演示）");
+      log("Markdown · " + cmd);
+    } catch (err) {
+      toast("当前浏览器不支持该命令", "warn");
+    }
+  }
+
+  function pasteMd() {
+    var insert = function (text) {
+      mdDoc.focus();
+      try {
+        document.execCommand("insertText", false, text);
+      } catch (err) {
+        mdDoc.textContent = mdDoc.textContent + text;
+      }
+      toast("已粘贴到 Markdown");
+      log("Markdown · 粘贴");
+    };
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      navigator.clipboard.readText().then(function (text) {
+        insert(text || state.clipboard || "（剪贴板为空）");
+      }).catch(function () {
+        insert(state.clipboard || "（剪贴板不可读，使用演示文本）");
+      });
+    } else {
+      insert(state.clipboard || "（剪贴板不可读，使用演示文本）");
+    }
+  }
+
+  function selectAllMd() {
+    var range = document.createRange();
+    range.selectNodeContents(mdDoc);
+    var sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    toast("已全选 Markdown");
+  }
+
+  function toggleMdMode() {
+    if (state.mdMode === "rendered") {
+      state.rawMd = mdDoc.innerHTML;
+      mdDoc.innerHTML = '<pre class="md-raw">' + escapeHtml(mdDoc.innerText) + '</pre>';
+      state.mdMode = "source";
+      toast("已切换到源码（原型为纯文本演示）");
+    } else {
+      mdDoc.innerHTML = state.rawMd;
+      state.mdMode = "rendered";
+      toast("已切换到所见即所得");
+    }
+    log("Markdown 视图切换 · " + state.mdMode);
+  }
+
+  /* ── 标签页关闭 ──────────────────────────────────────────────────── */
+  function requestClose(path) {
+    var tab = state.tabs.find(function (t) { return t.path === path; });
+    if (!tab) return;
+    if (tab.dirty) {
+      confirmDirty([tab], "关闭标签页", function () { closeTabs([path]); });
+    } else {
+      closeTabs([path]);
+    }
+  }
+
+  function requestCloseOthers(path) {
+    var others = state.tabs.filter(function (t) { return t.path !== path; });
+    var dirty = others.filter(function (t) { return t.dirty; });
+    if (dirty.length) {
+      confirmDirty(dirty, "关闭其他标签页", function () {
+        closeTabs(others.map(function (t) { return t.path; }));
+      });
+    } else {
+      closeTabs(others.map(function (t) { return t.path; }));
+    }
+  }
+
+  function requestCloseAll() {
+    var dirty = state.tabs.filter(function (t) { return t.dirty; });
+    if (dirty.length) {
+      confirmDirty(dirty, "关闭全部标签页", function () { closeTabs(state.tabs.map(function (t) { return t.path; })); });
+    } else {
+      closeTabs(state.tabs.map(function (t) { return t.path; }));
+    }
+  }
+
+  function closeTabs(paths) {
+    var closing = new Set(paths);
+    state.tabs = state.tabs.filter(function (t) { return !closing.has(t.path); });
+    if (closing.has(state.activeTab)) {
+      var next = state.tabs[0];
+      if (next) {
+        activateTab(next.path);
+      } else {
+        renderTabs();
+      }
+    } else {
+      renderTabs();
+    }
+    toast("已关闭 " + paths.length + " 个标签");
+    log("关闭标签 · " + paths.length);
+  }
+
+  function confirmDirty(dirtyTabs, title, onConfirm) {
+    var names = dirtyTabs.map(function (t) { return t.name; }).join("、");
+    modalRoot.innerHTML = '<div class="modal-scrim"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="dirtyTitle">' +
+      '<h3 id="dirtyTitle">' + title + '</h3>' +
+      '<p>以下文件有未保存的更改，关闭后将丢失：<br><b>' + escapeHtml(names) + '</b></p>' +
+      '<div class="modal-actions"><button type="button" class="btn" data-act="cancel">取消</button>' +
+      '<button type="button" class="btn danger" data-act="confirm">确认关闭</button></div></div></div>';
+    var cancel = modalRoot.querySelector('[data-act="cancel"]');
+    var confirm = modalRoot.querySelector('[data-act="confirm"]');
+    cancel.addEventListener("click", closeModal);
+    confirm.addEventListener("click", function () { closeModal(); onConfirm(); });
+    document.addEventListener("keydown", modalKey, true);
+    cancel.focus();
+  }
+
+  function modalKey(e) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeModal();
+    }
+  }
+
+  function closeModal() {
+    modalRoot.innerHTML = "";
+    document.removeEventListener("keydown", modalKey, true);
+  }
+
+  /* ── 定义预览（Peek） ────────────────────────────────────────────── */
+  var Peek = {
+    isOpen: function () { return state.peekOpen; },
+    open: function (lineNo) {
+      var lineEl = codePane.querySelector('.line[data-line="' + lineNo + '"]');
+      if (!lineEl) return;
+      var rect = lineEl.getBoundingClientRect();
+      var host = editorCol.getBoundingClientRect();
+      var left = Math.max(8, Math.min(rect.left - host.left, host.width - 440));
+      var top = Math.min(rect.top - host.top + rect.height + 6, host.height - 170);
+      peekEl.style.left = left + "px";
+      peekEl.style.top = top + "px";
+      peekEl.innerHTML = '<div class="peek-head"><span>buildMenuItems · 定义</span><span class="hint">Esc 关闭</span></div>' +
+        '<pre>export function buildMenuItems(\n  target: MenuTarget\n): ContextMenuItem[] {\n  // 原型：展示 VS Code 式 Peek\n  // 生产环境由 Monaco peekDefinition 打开\n}</pre>';
+      peekEl.hidden = false;
+      state.peekOpen = true;
+    },
+    close: function () {
+      peekEl.hidden = true;
+      state.peekOpen = false;
+    }
+  };
+
+  /* ── 事件绑定 ────────────────────────────────────────────────────── */
+  document.addEventListener("contextmenu", function (e) {
+    var tab = e.target.closest ? e.target.closest(".tab") : null;
+    if (tab) {
+      e.preventDefault();
+      openMenu("tab", e.clientX, e.clientY, tab);
+      return;
+    }
+    var surfaceEl = e.target.closest ? e.target.closest("[data-surface]") : null;
+    if (!surfaceEl) return;
+    var surface = surfaceEl.getAttribute("data-surface");
+    if (surface === "tabs") return;
+    if (surface === "editor" || surface === "wysiwyg" || surface === "tree") {
+      e.preventDefault();
+      openMenu(surface, e.clientX, e.clientY, e.target);
+    }
+  });
+
+  tabStrip.addEventListener("click", function (e) {
+    var x = e.target.closest ? e.target.closest(".x") : null;
+    var tab = e.target.closest ? e.target.closest(".tab") : null;
+    if (!tab) return;
+    if (x) {
+      requestClose(tab.getAttribute("data-path"));
+    } else {
+      activateTab(tab.getAttribute("data-path"));
+    }
+  });
+
+  codePane.addEventListener("click", function (e) {
+    var line = e.target.closest ? e.target.closest(".line") : null;
+    if (!line) return;
+    setActiveLine(Number(line.getAttribute("data-line")));
+  });
+
+  document.querySelectorAll("[data-scenario]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var name = btn.getAttribute("data-scenario");
+      if (name === "editor") {
+        activateTab("src/features/shell/MonacoTab.tsx");
+        var line = codePane.querySelector('.line[data-line="14"]');
+        var rect = line.getBoundingClientRect();
+        openMenu("editor", rect.left + 120, rect.top + 12, line);
+      } else if (name === "tab") {
+        var tab = tabStrip.querySelector('.tab[data-path="README.md"]');
+        if (!tab) return;
+        var tr = tab.getBoundingClientRect();
+        openMenu("tab", tr.left + 28, tr.bottom + 4, tab);
+      } else if (name === "md") {
+        activateTab("README.md");
+        var mr = mdDoc.getBoundingClientRect();
+        openMenu("wysiwyg", mr.left + 120, mr.top + 70, mdDoc);
+      } else if (name === "tree") {
+        var row = tree.querySelector('[data-path="src/features/shell/MonacoTab.tsx"]');
+        var rr = row.getBoundingClientRect();
+        openMenu("tree", rr.left + 40, rr.top + 14, row);
+      }
+    });
+  });
+
+  var logBar = document.getElementById("logBar");
+  var logToggle = document.getElementById("logToggle");
+  logToggle.addEventListener("click", function () {
+    var collapsed = logBar.classList.toggle("collapsed");
+    logToggle.textContent = collapsed ? "展开" : "收起";
+    logToggle.setAttribute("aria-expanded", String(!collapsed));
+  });
+
+  var themeSelect = document.getElementById("themeSelect");
+  themeSelect.addEventListener("change", function () {
+    var value = themeSelect.value;
+    htmlEl.setAttribute("data-theme", value);
+    htmlEl.classList.toggle("dark", value === "chalkboard-dark" || value === "high-contrast");
+    log("切换主题 · " + value);
+  });
+
+  /* ── 启动 ────────────────────────────────────────────────────────── */
+  renderCode();
+  renderTabs();
+  state.rawMd = mdDoc.innerHTML;
+  activateTab(state.activeTab);
+  log("原型已加载 · 右键代码 / 标签 / Markdown / 文件树");
+})();
+</script>
+</body>
+</html>

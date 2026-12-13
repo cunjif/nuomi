@@ -1217,6 +1217,30 @@
   },
   "editor": {
     "languageLabel": "语言",
+    "menu": {
+      "undo": "撤销",
+      "redo": "重做",
+      "cut": "剪切",
+      "copy": "复制",
+      "paste": "粘贴",
+      "selectAll": "全选",
+      "gotoDefinition": "转到定义",
+      "peekDefinition": "查看定义",
+      "gotoTypeDefinition": "转到类型定义",
+      "gotoImplementation": "转到实现",
+      "findReferences": "查找引用",
+      "renameSymbol": "重命名符号",
+      "find": "查找",
+      "replace": "替换",
+      "save": "保存",
+      "format": "格式化文档",
+      "copyPath": "复制路径",
+      "copyRelativePath": "复制相对路径",
+      "revealInTree": "在文件树中显示",
+      "toggleSource": "切换源码",
+      "toggleWysiwyg": "切换所见即所得",
+      "pasteUnavailable": "当前环境无法读取剪贴板，请使用 Ctrl+V"
+    },
     "saveHint": "Ctrl+S 保存",
     "openFileHint": "从左侧文件树打开一个文件开始编辑",
     "externalLibraryBadge": "库文件",
@@ -1300,7 +1324,21 @@
   },
   "tab": {
     "unsavedTitle": "未保存的更改",
-    "closeConfirm": "确认关闭"
+    "closeConfirm": "确认关闭",
+    "menu": {
+      "close": "关闭",
+      "closeOthers": "关闭其他",
+      "closeAll": "关闭全部",
+      "copyPath": "复制路径",
+      "copyRelativePath": "复制相对路径",
+      "revealInTree": "在文件树中显示"
+    },
+    "dirtyClose": {
+      "title": "未保存的更改",
+      "body": "以下文件有未保存的更改，关闭后将丢失：",
+      "confirm": "确认关闭",
+      "cancel": "取消"
+    }
   },
   "files": {
     "treeLabel": "工作区文件",

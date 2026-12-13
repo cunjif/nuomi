@@ -22,6 +22,10 @@ import type { ReactNode } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { marked } from "marked";
+import { useTranslation } from "react-i18next";
+import { ContextMenu, type ContextMenuItem } from "../../../components/ui/ContextMenu";
+import { readClipboardText, writeClipboardText } from "../../clipboard";
+import { toast } from "../../store/toastStore";
 import type { EditorWysiwygApi, EditorWysiwygProps } from "../types";
 import { sanitizeMarkdownHtml } from "./sanitize";
 
@@ -35,6 +39,15 @@ interface BlockData {
 marked.setOptions({ gfm: true, breaks: true });
 
 /** Split a markdown document into top-level block raws (pure, unit-tested). */
+interface WysiwygMenuState {
+  x: number;
+  y: number;
+  selection: string;
+  start: number;
+  end: number;
+  textareaActive: boolean;
+}
+
 export function lexBlocks(source: string): string[] {
   return marked.lexer(source).map((t) => t.raw);
 }
@@ -108,8 +121,12 @@ export const WysiwygMarkdownEditor = ({
   onReady,
   toolbarExtra,
   toolbarContainer,
+  onCopyPath,
+  onToggleSource,
 }: EditorWysiwygProps): ReactNode => {
+  const { t } = useTranslation();
   const [blocks, setBlocks] = useState<BlockData[]>(() => toBlocks(content));
+  const [menu, setMenu] = useState<WysiwygMenuState | null>(null);
   // The focused block renders as raw markdown source (Typora model).
   const [focusIdx, setFocusIdx] = useState<number | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -227,6 +244,9 @@ export const WysiwygMarkdownEditor = ({
   };
 
   const onMouseDown = (e: React.MouseEvent): void => {
+    // Only the primary button enters block-source editing; right-click is
+    // reserved for the context menu and must not swap the block to a textarea.
+    if (e.button !== 0) return;
     const blockEl = (e.target as HTMLElement).closest<HTMLElement>("[data-block-index]");
     if (blockEl === null || blockEl.tagName === "TEXTAREA") return;
     e.preventDefault();
@@ -298,6 +318,141 @@ export const WysiwygMarkdownEditor = ({
       editBlock(i, ta.value);
     }
   };
+
+  // ── Context menu (文件编辑 tab 统一右键) ─────────────────────────────
+  const menuOpenRef = useRef(false);
+  menuOpenRef.current = menu !== null;
+
+  const closeContextMenu = (): void => {
+    const wasTextareaActive = menu?.textareaActive === true;
+    setMenu(null);
+    const ta = textareaRef.current;
+    if (wasTextareaActive && ta !== null) ta.focus();
+  };
+
+  const openContextMenu = (event: React.MouseEvent<HTMLDivElement>): void => {
+    event.preventDefault();
+    event.stopPropagation();
+    const ta = textareaRef.current;
+    const root = containerRef.current;
+    const textareaActive = focusIdxRef.current !== null && ta !== null && document.activeElement === ta;
+    let selection = "";
+    let start = 0;
+    let end = 0;
+    if (textareaActive && ta !== null) {
+      start = ta.selectionStart;
+      end = ta.selectionEnd;
+      selection = ta.value.slice(start, end);
+    } else {
+      const sel = window.getSelection();
+      if (sel !== null && !sel.isCollapsed && sel.anchorNode !== null && root !== null && root.contains(sel.anchorNode)) {
+        selection = sel.toString();
+      }
+    }
+    setMenu({ x: event.clientX, y: event.clientY, selection, start, end, textareaActive });
+  };
+
+  const withMenuTextarea = (run: (ta: HTMLTextAreaElement, index: number) => void): void => {
+    const ta = textareaRef.current;
+    const index = focusIdxRef.current;
+    if (ta === null || index === null) return;
+    ta.focus();
+    run(ta, index);
+  };
+
+  const currentMenu = menu;
+  const clipboardReadable =
+    typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function";
+  const menuItems: ContextMenuItem[] = currentMenu === null ? [] : [
+    {
+      type: "item", id: "undo", label: t("editor.menu.undo"), shortcut: "Ctrl+Z",
+      disabled: !currentMenu.textareaActive,
+      onSelect: () => { withMenuTextarea(() => document.execCommand("undo")); },
+    },
+    {
+      type: "item", id: "redo", label: t("editor.menu.redo"), shortcut: "Ctrl+Shift+Z",
+      disabled: !currentMenu.textareaActive,
+      onSelect: () => { withMenuTextarea(() => document.execCommand("redo")); },
+    },
+    { type: "separator" },
+    {
+      type: "item", id: "cut", label: t("editor.menu.cut"), shortcut: "Ctrl+X",
+      disabled: !currentMenu.textareaActive || currentMenu.selection === "",
+      onSelect: () => withMenuTextarea((ta, index) => {
+        writeClipboardText(currentMenu.selection);
+        ta.setRangeText("", currentMenu.start, currentMenu.end, "end");
+        editBlock(index, ta.value);
+      }),
+    },
+    {
+      type: "item", id: "copy", label: t("editor.menu.copy"), shortcut: "Ctrl+C",
+      disabled: currentMenu.selection === "",
+      onSelect: () => { if (currentMenu.selection !== "") writeClipboardText(currentMenu.selection); },
+    },
+    {
+      type: "item", id: "paste", label: t("editor.menu.paste"), shortcut: "Ctrl+V",
+      disabled: !currentMenu.textareaActive || !clipboardReadable,
+      onSelect: () => {
+        void (async () => {
+          const text = await readClipboardText();
+          if (text === null) {
+            toast.info(t("editor.menu.pasteUnavailable"));
+            return;
+          }
+          withMenuTextarea((ta, index) => {
+            ta.setRangeText(text, currentMenu.start, currentMenu.end, "end");
+            editBlock(index, ta.value);
+          });
+        })();
+      },
+    },
+    {
+      type: "item", id: "selectAll", label: t("editor.menu.selectAll"), shortcut: "Ctrl+A",
+      onSelect: () => {
+        if (currentMenu.textareaActive) {
+          const ta = textareaRef.current;
+          if (ta !== null) { ta.focus(); ta.select(); }
+          return;
+        }
+        const root = containerRef.current;
+        if (root === null) return;
+        const range = document.createRange();
+        range.selectNodeContents(root);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      },
+    },
+    { type: "separator" },
+    {
+      type: "item", id: "copyPath", label: t("editor.menu.copyPath"),
+      disabled: onCopyPath === undefined,
+      onSelect: () => onCopyPath?.(true),
+    },
+    {
+      type: "item", id: "copyRelativePath", label: t("editor.menu.copyRelativePath"),
+      disabled: onCopyPath === undefined,
+      onSelect: () => onCopyPath?.(false),
+    },
+  ];
+
+  if (onToggleSource !== undefined) {
+    menuItems.push({ type: "separator" });
+    menuItems.push({
+      type: "item", id: "toggleSource", label: t("editor.menu.toggleSource"),
+      onSelect: onToggleSource,
+    });
+  }
+
+  const contextMenuNode = currentMenu !== null ? (
+    <ContextMenu
+      open
+      x={currentMenu.x}
+      y={currentMenu.y}
+      items={menuItems}
+      onClose={closeContextMenu}
+    />
+  ) : null;
 
   // ── Toolbar: markdown string transforms over the focused source block ──
   const withTextarea = (run: (ta: HTMLTextAreaElement, i: number) => void): void => {
@@ -403,6 +558,9 @@ export const WysiwygMarkdownEditor = ({
         spellCheck={false}
         onChange={(e) => editBlock(i, e.target.value)}
         onBlur={() => {
+          // Keep the focused block mounted while the context menu owns
+          // focus; otherwise opening the menu would commit/blur the block.
+          if (menuOpenRef.current) return;
           if (focusIdxRef.current === i) commitBlock(i);
         }}
         onKeyDown={(e) => onSourceKeyDown(e, i)}
@@ -431,9 +589,11 @@ export const WysiwygMarkdownEditor = ({
           aria-label="editor"
           className="min-h-0 flex-1 overflow-y-auto px-6 py-4"
           onMouseDown={onMouseDown}
+          onContextMenu={openContextMenu}
         >
           {blockList}
         </div>
+        {contextMenuNode}
       </div>
     );
   }
@@ -452,6 +612,7 @@ export const WysiwygMarkdownEditor = ({
       >
         {blockList}
       </div>
+      {contextMenuNode}
     </div>
   );
 };

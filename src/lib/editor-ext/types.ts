@@ -86,6 +86,10 @@ export interface EditorWysiwygProps {
    * `undefined` = inline toolbar (default); `null` = host row not mounted yet.
    */
   toolbarContainer?: HTMLElement | null;
+  /** Copy this file's path (absolute vs. workspace-relative) from the menu. */
+  onCopyPath?: (absolute: boolean) => void;
+  /** Switch the host from WYSIWYG to Monaco source mode. */
+  onToggleSource?: () => void;
 }
 
 export type EditorWysiwygComponent = (props: EditorWysiwygProps) => ReactNode;
