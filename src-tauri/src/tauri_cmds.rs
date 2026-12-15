@@ -523,9 +523,20 @@ pub async fn list_commit_agents(
 #[specta::specta]
 pub async fn ai_commit_generate(
     state: tauri::State<'_, AppState>,
+    workspace_id: Option<String>,
     role_agent: Option<commands::AgentRefInput>,
+    request_id: Option<String>,
 ) -> Result<commands::AiCommitResultDto, IpcError> {
-    commands::impl_ai_commit_generate(&state, role_agent).await
+    commands::impl_ai_commit_generate(&state, workspace_id, role_agent, request_id).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn ai_commit_cancel(
+    state: tauri::State<'_, AppState>,
+    request_id: String,
+) -> Result<bool, IpcError> {
+    commands::impl_ai_commit_cancel(&state, request_id)
 }
 
 #[tauri::command]

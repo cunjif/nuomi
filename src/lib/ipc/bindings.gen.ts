@@ -398,9 +398,17 @@ async listCommitAgents() : Promise<Result<CommitAgentOptionDto[], IpcError>> {
     else return { status: "error", error: e  as any };
 }
 },
-async aiCommitGenerate(roleAgent: AgentRefInput | null) : Promise<Result<AiCommitResultDto, IpcError>> {
+async aiCommitGenerate(workspaceId: string | null, roleAgent: AgentRefInput | null, requestId: string | null) : Promise<Result<AiCommitResultDto, IpcError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("ai_commit_generate", { roleAgent }) };
+    return { status: "ok", data: await TAURI_INVOKE("ai_commit_generate", { workspaceId, roleAgent, requestId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async aiCommitCancel(requestId: string) : Promise<Result<boolean, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("ai_commit_cancel", { requestId }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

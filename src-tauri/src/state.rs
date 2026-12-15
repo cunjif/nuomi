@@ -123,6 +123,57 @@ impl SessionCancelRegistry {
     }
 }
 
+/// Tracks in-flight AI commit generations (`request_id → token`) so the
+/// Git page can cancel a long CLI turn without waiting for the overall
+/// timeout. The token is deregistered when the command settles.
+#[derive(Clone, Default)]
+pub struct AiCommitCancelRegistry {
+    tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+}
+
+impl AiCommitCancelRegistry {
+    /// Starts a generation for `request_id`, replacing (and cancelling) a
+    /// previous request with the same id.
+    pub(crate) fn begin(&self, request_id: &str) -> CancellationToken {
+        let token = CancellationToken::new();
+        let previous = self
+            .tokens
+            .lock()
+            .expect("ai commit cancel registry poisoned")
+            .insert(request_id.to_string(), token.clone());
+        if let Some(prev) = previous {
+            prev.cancel();
+        }
+        token
+    }
+
+    /// Signals the generation to stop at its next stream boundary; returns
+    /// whether a live token was found.
+    pub(crate) fn cancel(&self, request_id: &str) -> bool {
+        match self
+            .tokens
+            .lock()
+            .expect("ai commit cancel registry poisoned")
+            .remove(request_id)
+        {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Deregisters a finished generation. A no-op when it was cancelled
+    /// (the canceller already removed it).
+    pub(crate) fn finish(&self, request_id: &str) {
+        self.tokens
+            .lock()
+            .expect("ai commit cancel registry poisoned")
+            .remove(request_id);
+    }
+}
+
 /// Everything a command handler needs, testable without a Tauri runtime.
 #[derive(Clone)]
 pub struct AppState {
@@ -169,6 +220,8 @@ pub struct AppState {
         Arc<std::sync::RwLock<Option<nuomi_core::services::terminal_manager::TerminalManager>>>,
     /// LSP manager (ADR-0027). Manages Language Server processes per language.
     pub lsp_manager: Arc<LspManager>,
+    /// In-flight AI commit generations, cancelable from the Git page.
+    pub ai_commit_cancels: AiCommitCancelRegistry,
 }
 
 impl AppState {
@@ -344,6 +397,7 @@ impl AppState {
             secrets,
             run_cancels: RunCancelRegistry::default(),
             session_cancels: SessionCancelRegistry::default(),
+            ai_commit_cancels: AiCommitCancelRegistry::default(),
             integrations_reload_tx,
             integrations_reload,
             terminal_manager: Arc::new(std::sync::RwLock::new(None)),

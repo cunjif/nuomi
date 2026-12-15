@@ -100,12 +100,16 @@ pub use session_context::{
     SessionContextUsage,
 };
 pub use shadow_team::{create_shadow_team, ShadowTeam};
-pub use single_role_materializer::{materialize_single_role, RoleOverlay, SingleRoleContext};
+pub use single_role_materializer::{
+    materialize_single_role, materialize_single_role_read_only, RoleOverlay, SingleRoleContext,
+};
 pub use team_former::{
     draft_team_plan, form_team, form_team_from_plan, preview_team, FormedTeam, TeamPlan,
     TeamPlanDraft, TeamPlanDraftMember, TeamPlanMember,
 };
-pub use team_runner::{materialize, run_team, MaterializedProviders, TeamRunOutcome};
+pub use team_runner::{
+    materialize, materialize_with_mode, run_team, MaterializedProviders, TeamRunOutcome,
+};
 pub use workspace::{FileEntry, WorkspaceError, WorkspaceService};
 pub use workspace_guard::{canonicalize as guard_canonicalize, is_blacklisted, PathGuardError};
 pub use workspace_label::{derive_label, WorkspaceLabel};

@@ -194,8 +194,12 @@ export const ipc = {
   gitStagedDiff: (workspaceId?: string | null) =>
     unwrap(current.gitStagedDiff(workspaceId ?? null)),
   listCommitAgents: () => unwrap(current.listCommitAgents()),
-  aiCommitGenerate: (roleAgent?: { kind: string; id: string }) =>
-    unwrap(current.aiCommitGenerate(roleAgent ?? null)),
+  aiCommitGenerate: (
+    workspaceId: string | null,
+    roleAgent?: { kind: string; id: string },
+    requestId?: string,
+  ) => unwrap(current.aiCommitGenerate(workspaceId, roleAgent ?? null, requestId ?? null)),
+  aiCommitCancel: (requestId: string) => unwrap(current.aiCommitCancel(requestId)),
   getWorkspace: () => unwrap(current.getWorkspace()),
   setWorkspace: (path: string) => unwrap(current.setWorkspace(path)),
   createSchedule: (name: string, cronExpr: string, taskTitle: string, taskDescription: string) =>

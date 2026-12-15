@@ -2688,21 +2688,40 @@ pub async fn impl_list_commit_agents(
 
 pub async fn impl_ai_commit_generate(
     state: &AppState,
+    workspace_id: Option<String>,
     role_agent: Option<AgentRefInput>,
+    request_id: Option<String>,
 ) -> Result<AiCommitResultDto, IpcError> {
     let parsed = role_agent
         .as_ref()
         .and_then(|a| AgentRefKind::parse(&a.kind).map(|k| (k, a.id.clone())));
 
-    let git = state.git();
+    // The Git page may show a non-focused workspace; use the same
+    // workspace-scoped GitService as the status/diff/log commands.
+    let git = state.git_for(workspace_id.as_deref())?;
     let db_path = state.db_path.clone();
     let secrets = state.secrets.clone();
-    let cwd = Some(state.current_workspace());
+    let cwd = Some(git.repo_root().to_path_buf());
+    let cancel = request_id
+        .as_deref()
+        .map(|id| state.ai_commit_cancels.begin(id));
 
-    match nuomi_core::services::ai_commit_generate(parsed, db_path, secrets, cwd, &git).await {
+    let result =
+        nuomi_core::services::ai_commit_generate(parsed, db_path, secrets, cwd, &git, cancel).await;
+
+    if let Some(id) = request_id.as_deref() {
+        state.ai_commit_cancels.finish(id);
+    }
+
+    match result {
         Ok(result) => Ok(AiCommitResultDto::from(result)),
         Err(e) => Err(map_ai_commit_error(e)),
     }
+}
+
+/// Cancels an in-flight AI commit generation by its request id.
+pub fn impl_ai_commit_cancel(state: &AppState, request_id: String) -> Result<bool, IpcError> {
+    Ok(state.ai_commit_cancels.cancel(&request_id))
 }
 
 fn map_ai_commit_error(e: nuomi_core::services::AiCommitError) -> IpcError {
@@ -2720,6 +2739,7 @@ fn map_ai_commit_error(e: nuomi_core::services::AiCommitError) -> IpcError {
             "ai_commit.timeout",
             format!("generation timed out after {ms}ms"),
         ),
+        AiCommitError::Cancelled => IpcError::new("ai_commit.cancelled", "generation cancelled"),
         AiCommitError::Join(e) => IpcError::from(e),
         AiCommitError::Core(e) => IpcError::from(e),
     }

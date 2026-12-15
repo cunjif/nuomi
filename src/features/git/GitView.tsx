@@ -63,6 +63,7 @@ export function GitView({ workspaceId }: { workspaceId: string | null }): ReactN
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [activeFile, setActiveFile] = useState<string | null>(null);
   const [message, setMessage] = useState("");
+  const [aiGenerating, setAiGenerating] = useState(false);
   const [remote, setRemote] = useState("origin");
   const [branch, setBranch] = useState("main");
 
@@ -130,9 +131,16 @@ export function GitView({ workspaceId }: { workspaceId: string | null }): ReactN
             aria-label={t("git.message")}
             rows={2}
             value={message}
+            disabled={aiGenerating}
             onChange={(ev) => setMessage(ev.target.value)}
             onKeyDown={(e) => {
-              if (e.ctrlKey && e.key === "Enter" && message.trim() && !commitMut.isPending) {
+              if (
+                e.ctrlKey &&
+                e.key === "Enter" &&
+                message.trim() &&
+                !commitMut.isPending &&
+                !aiGenerating
+              ) {
                 commitMut.mutate();
               }
             }}
@@ -142,13 +150,18 @@ export function GitView({ workspaceId }: { workspaceId: string | null }): ReactN
             variant="solid"
             size="sm"
             className="mt-1.5 w-full"
-            disabled={message.trim().length === 0 || commitMut.isPending}
+            disabled={message.trim().length === 0 || commitMut.isPending || aiGenerating}
             onClick={() => commitMut.mutate()}
           >
             <Icon name="commit" size={14} />
             {t("git.commit")}
           </Button>
-          <AiCommitBar currentMessage={message} onMessageChange={setMessage} />
+          <AiCommitBar
+            currentMessage={message}
+            onMessageChange={setMessage}
+            workspaceId={workspaceId}
+            onGeneratingChange={setAiGenerating}
+          />
         </Card>
 
         <Card flush className="p-2">

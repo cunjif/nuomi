@@ -561,8 +561,11 @@ export function testDoubleCommands(): CommandSet {
     async listCommitAgents() {
       return ok([]);
     },
-    async aiCommitGenerate(_roleAgent) {
+    async aiCommitGenerate(_workspaceId, _roleAgent, _requestId) {
       return ok({ message: "", truncated: false, agentName: "", elapsedMs: 0 });
+    },
+    async aiCommitCancel(_requestId) {
+      return ok(true);
     },
     async getWorkspace() {
       return ok({ root: tdState.workspaceRoot, configured: tdState.workspaceConfigured });

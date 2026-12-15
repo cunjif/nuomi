@@ -89,6 +89,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         tauri_cmds::git_staged_diff,
         tauri_cmds::list_commit_agents,
         tauri_cmds::ai_commit_generate,
+        tauri_cmds::ai_commit_cancel,
         tauri_cmds::create_schedule,
         tauri_cmds::list_schedules,
         tauri_cmds::toggle_schedule,

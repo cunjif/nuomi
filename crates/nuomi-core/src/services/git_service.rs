@@ -145,14 +145,34 @@ impl GitService {
     }
 
     /// Recent commits, newest first.
+    ///
+    /// A freshly initialized repository has no HEAD, and git log exits 128
+    /// there. That is an empty history, not a Git failure — the AI commit
+    /// flow and the Git page both need to render a first commit.
     pub async fn log(&self, limit: u32) -> Result<Vec<CommitInfo>, GitError> {
-        let out = self
+        let out = match self
             .exec(&[
                 "log",
                 &format!("-n{limit}"),
                 "--pretty=format:%H%x09%an%x09%s",
             ])
-            .await?;
+            .await
+        {
+            Ok(out) => out,
+            Err(error @ GitError::CommandFailed { .. }) => {
+                // Distinguish "no commits yet" from a real log failure with a
+                // HEAD probe; --quiet keeps the probe from polluting stderr.
+                if self
+                    .exec(&["rev-parse", "--verify", "--quiet", "HEAD"])
+                    .await
+                    .is_err()
+                {
+                    return Ok(Vec::new());
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         Ok(out
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -665,6 +685,18 @@ mod tests {
         assert_eq!(wts.len(), 1);
         assert_eq!(wts[0].branch.as_deref(), Some("main"));
         assert!(wts[0].head.is_some());
+    }
+
+    #[tokio::test]
+    async fn log_on_repo_without_commits_returns_empty() {
+        if !git_available() {
+            eprintln!("git not on PATH — skipping real-repo test");
+            return;
+        }
+        let (_dir, svc) = init_repo().await;
+        // No commit yet: git log exits 128, but the page/commit flow needs an
+        // empty history instead of an error.
+        assert!(svc.log(10).await.unwrap().is_empty());
     }
 
     #[tokio::test]

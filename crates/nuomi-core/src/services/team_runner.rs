@@ -85,6 +85,18 @@ pub async fn materialize(
     secrets: Arc<dyn SecretStore>,
     cwd: Option<PathBuf>,
 ) -> Result<MaterializedProviders, CoreError> {
+    materialize_with_mode(db_path, secrets, cwd, false).await
+}
+
+/// Like materialize(), but builds every CLI client in one-shot read-only
+/// mode. Used by non-interactive surfaces (AI commit generation) that must
+/// not let a coding agent write to the repository.
+pub async fn materialize_with_mode(
+    db_path: Arc<str>,
+    secrets: Arc<dyn SecretStore>,
+    cwd: Option<PathBuf>,
+    read_only_cli: bool,
+) -> Result<MaterializedProviders, CoreError> {
     let (configs, profiles) = read_catalog(db_path).await?;
 
     let mut providers: HashMap<String, Arc<dyn LlmProvider>> = HashMap::new();
@@ -162,6 +174,9 @@ pub async fn materialize(
         };
         if let Some(dir) = &cwd {
             client = client.with_default_cwd(dir.clone());
+        }
+        if read_only_cli {
+            client = client.with_read_only(true);
         }
         // Informational only — the CLI client composes its own prompt and
         // ignores ChatRequest.model; the entry lets callers surface the

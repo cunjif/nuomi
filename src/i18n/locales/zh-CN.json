@@ -37,6 +37,10 @@
       "generationFailed": "AI 生成失败，请重试或手动输入",
       "emptyResult": "AI 未生成有效内容，请重试或手动输入",
       "timeout": "生成超时，请重试或手动输入",
+      "cancel": "取消",
+      "cancelling": "取消中...",
+      "cancelled": "已取消生成",
+      "generatedBy": "由 {{agent}} 生成 · {{seconds}}s",
       "defaultAgent": "默认",
       "bindingGuide": {
         "hint": "未绑定管家 Agent，请先在设置中创建或启用",

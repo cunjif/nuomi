@@ -8,12 +8,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use rusqlite::Connection;
+use tokio_util::sync::CancellationToken;
 
 use crate::domain::AgentRefKind;
-use crate::providers::{ChatRequest, SecretStore};
+use crate::providers::{
+    ChatRequest, ChatResponse, LlmProvider, ProviderError, SecretStore, StreamEvent,
+};
 use crate::services::{
-    is_role_ready, materialize_single_role, GitService, ResolvedAgent, RoleOverlay,
+    is_role_ready, materialize_single_role_read_only, GitService, ResolvedAgent, RoleOverlay,
     SingleRoleContext,
 };
 use crate::store::repos::{agent_profiles, roles, settings};
@@ -28,8 +32,28 @@ pub const AI_COMMIT_DEFAULT_AGENT_KEY: &str = "ai_commit.default_agent";
 /// hard-truncated and flagged with `truncated = true`.
 pub const AI_COMMIT_DIFF_LIMIT: usize = 20000;
 
-/// Timeout (ms) for the AI `complete` call.
-pub const AI_COMMIT_TIMEOUT_MS: u64 = 15000;
+/// Overall timeout (ms) for a non-CLI provider. Large diffs and reasoning
+/// models routinely exceed the old 15s budget.
+pub const AI_COMMIT_TIMEOUT_MS: u64 = 120_000;
+
+/// Overall timeout (ms) for a CLI agent turn. A CLI invocation includes
+/// process startup, model latency and possibly tool calls, so it needs a
+/// much larger budget than an HTTP completion.
+pub const AI_COMMIT_CLI_TIMEOUT_MS: u64 = 300_000;
+
+/// Idle timeout (ms) for CLI agents. Tool execution can leave gaps in the
+/// output stream, so the CLI idle window is wider; HTTP providers use the
+/// overall budget only (their wire path stays non-streaming).
+pub const AI_COMMIT_CLI_IDLE_TIMEOUT_MS: u64 = 120_000;
+
+/// Optional settings override for the overall timeout
+/// (`ai_commit.timeout_ms`). Values below 5s are ignored.
+pub const AI_COMMIT_TIMEOUT_KEY: &str = "ai_commit.timeout_ms";
+
+/// Windows command lines are capped near 32k UTF-16 units. When a CLI
+/// profile carries `{prompt}` in argv, the whole diff becomes one argument;
+/// this conservative cap leaves room for the system/history/role prompt.
+pub const AI_COMMIT_CLI_ARGV_DIFF_LIMIT: usize = 12_000;
 
 /// Number of recent commit subjects used as style reference.
 pub const AI_COMMIT_HISTORY_LIMIT: u32 = 10;
@@ -53,6 +77,8 @@ pub enum AiCommitError {
     EmptyResult,
     #[error("generation timed out after {0}ms")]
     Timeout(u64),
+    #[error("generation cancelled")]
+    Cancelled,
 }
 
 impl From<crate::services::GitError> for AiCommitError {
@@ -136,13 +162,14 @@ pub fn list_commit_agents(conn: &Connection) -> Result<Vec<CommitAgentOption>, S
 /// (or default) RoleAgent.
 ///
 /// Orchestrates: staged-check → diff-staged → truncate → log(10) →
-/// resolve-agent → materialize → complete(15s timeout) → validate → trace.
+/// resolve-agent → materialize → stream with idle/overall budget → validate.
 pub async fn generate(
     role_agent: Option<(AgentRefKind, String)>,
     db_path: Arc<str>,
     secrets: Arc<dyn SecretStore>,
     cwd: Option<PathBuf>,
     git: &GitService,
+    cancel: Option<CancellationToken>,
 ) -> Result<AiCommitResult, AiCommitError> {
     let status = git.status().await?;
     let has_staged = status.iter().any(|s| s.index_status != ' ');
@@ -156,14 +183,15 @@ pub async fn generate(
     let history = git.log(AI_COMMIT_HISTORY_LIMIT).await?;
     let history_samples: Vec<&str> = history.iter().map(|c| c.subject.as_str()).collect();
 
-    let resolved = resolve_role_agent(&db_path, role_agent).await?;
+    let context = resolve_context(&db_path, role_agent).await?;
+    let resolved = context.agent;
 
     let agent_display_name = resolved
         .as_ref()
         .map(|r| r.name.clone())
         .unwrap_or_default();
 
-    let ctx = materialize_single_role(db_path, secrets, cwd, resolved.as_ref()).await?;
+    let ctx = materialize_single_role_read_only(db_path, secrets, cwd, resolved.as_ref()).await?;
     let (provider, model, overlay) = match ctx {
         SingleRoleContext::Materialized {
             provider,
@@ -182,6 +210,9 @@ pub async fn generate(
         }
     };
 
+    let is_cli = provider.is_cli_agent();
+    let (diff_content, truncated) = apply_cli_argv_budget(diff_content, truncated, is_cli);
+
     let system_prompt = build_system_prompt(overlay.as_ref());
     let user_prompt = build_user_prompt(&diff_content, &history_samples);
     let mut req = ChatRequest::simple(&model, &system_prompt, &user_prompt);
@@ -191,25 +222,47 @@ pub async fn generate(
         }
     }
 
+    let timeout_ms = timeout_budget(is_cli, context.timeout_override_ms);
+    let idle_ms = if is_cli {
+        AI_COMMIT_CLI_IDLE_TIMEOUT_MS
+    } else {
+        0
+    };
+
     let start = Instant::now();
-    let outcome = tokio::time::timeout(
-        Duration::from_millis(AI_COMMIT_TIMEOUT_MS),
-        provider.complete(&req),
+    let outcome = complete_with_budget(
+        provider.as_ref(),
+        &req,
+        Duration::from_millis(timeout_ms),
+        Duration::from_millis(idle_ms),
+        cancel.as_ref(),
     )
     .await;
 
     match outcome {
-        Err(_) => {
+        Err(CompleteFailure::Timeout(elapsed_ms)) => {
             tracing::warn!(
                 agent = %agent_display_name,
                 diff_chars = diff.len(),
                 truncated,
-                timeout_ms = AI_COMMIT_TIMEOUT_MS,
+                elapsed_ms,
+                timeout_ms,
+                idle_ms,
+                is_cli,
                 "ai_commit: timed out"
             );
-            Err(AiCommitError::Timeout(AI_COMMIT_TIMEOUT_MS))
+            Err(AiCommitError::Timeout(elapsed_ms))
         }
-        Ok(Err(e)) => {
+        Err(CompleteFailure::Cancelled) => {
+            tracing::info!(
+                agent = %agent_display_name,
+                diff_chars = diff.len(),
+                truncated,
+                "ai_commit: cancelled"
+            );
+            Err(AiCommitError::Cancelled)
+        }
+        Err(CompleteFailure::Provider(e)) => {
             tracing::warn!(
                 agent = %agent_display_name,
                 diff_chars = diff.len(),
@@ -219,7 +272,7 @@ pub async fn generate(
             );
             Err(AiCommitError::GenerationFailed(e.to_string()))
         }
-        Ok(Ok(response)) => {
+        Ok(response) => {
             let elapsed_ms = start.elapsed().as_millis() as u64;
             let message = response.content.trim().to_string();
             if message.is_empty() {
@@ -238,6 +291,7 @@ pub async fn generate(
                 diff_chars = diff.len(),
                 truncated,
                 elapsed_ms,
+                is_cli,
                 "ai_commit: generation succeeded"
             );
 
@@ -260,6 +314,20 @@ fn truncate_diff(diff: &str) -> (String, bool) {
     } else {
         (diff.to_string(), false)
     }
+}
+
+/// Windows CLI profiles that carry `{prompt}` in argv put the whole diff into
+/// one command-line argument. Re-truncate to the argv-safe budget so the
+/// spawn cannot fail with a 32k command-line overflow. HTTP providers and
+/// non-Windows platforms keep the full diff budget.
+fn apply_cli_argv_budget(diff: String, truncated: bool, is_cli: bool) -> (String, bool) {
+    if !is_cli || !cfg!(windows) || diff.chars().count() <= AI_COMMIT_CLI_ARGV_DIFF_LIMIT {
+        return (diff, truncated);
+    }
+    (
+        diff.chars().take(AI_COMMIT_CLI_ARGV_DIFF_LIMIT).collect(),
+        true,
+    )
 }
 
 fn build_system_prompt(overlay: Option<&RoleOverlay>) -> String {
@@ -305,30 +373,158 @@ fn parse_agent_ref(s: &str) -> Option<(AgentRefKind, String)> {
         })
 }
 
-async fn resolve_role_agent(
+/// Overall budget for one generation: an explicit settings override wins,
+/// otherwise CLI agents get the larger turn budget.
+fn timeout_budget(is_cli: bool, override_ms: Option<u64>) -> u64 {
+    override_ms.unwrap_or(if is_cli {
+        AI_COMMIT_CLI_TIMEOUT_MS
+    } else {
+        AI_COMMIT_TIMEOUT_MS
+    })
+}
+
+/// Failure modes of the streaming completion helper.
+enum CompleteFailure {
+    /// The overall or idle budget expired; carries the actual elapsed ms.
+    Timeout(u64),
+    Cancelled,
+    Provider(ProviderError),
+}
+
+/// Drains the provider stream under an overall budget and an idle budget,
+/// and honours a cancellation token. A CLI agent emits text deltas while it
+/// works, so idle progress keeps a healthy long turn alive; a silent stream
+/// is aborted without waiting for the full CLI budget.
+async fn complete_with_budget(
+    provider: &dyn LlmProvider,
+    request: &ChatRequest,
+    overall: Duration,
+    idle: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Result<ChatResponse, CompleteFailure> {
+    if !provider.is_cli_agent() {
+        // HTTP providers keep the non-streaming wire path; the overall
+        // budget is the only control they need (and some compatible
+        // endpoints do not support SSE).
+        let started = Instant::now();
+        let call = provider.complete(request);
+        let result = if let Some(token) = cancel {
+            tokio::select! {
+                _ = token.cancelled() => return Err(CompleteFailure::Cancelled),
+                res = tokio::time::timeout(overall, call) => res,
+            }
+        } else {
+            tokio::time::timeout(overall, call).await
+        };
+        return match result {
+            Err(_) => Err(CompleteFailure::Timeout(elapsed_ms(started))),
+            Ok(Err(error)) => Err(CompleteFailure::Provider(error)),
+            Ok(Ok(response)) => Ok(response),
+        };
+    }
+
+    let started = Instant::now();
+    let mut stream = provider.stream(request);
+    let mut collected = String::new();
+
+    loop {
+        let remaining = overall.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(CompleteFailure::Timeout(elapsed_ms(started)));
+        }
+        let wait = remaining.min(idle);
+        let next = if let Some(token) = cancel {
+            tokio::select! {
+                _ = token.cancelled() => return Err(CompleteFailure::Cancelled),
+                event = tokio::time::timeout(wait, stream.next()) => event,
+            }
+        } else {
+            tokio::time::timeout(wait, stream.next()).await
+        };
+
+        match next {
+            Err(_) => return Err(CompleteFailure::Timeout(elapsed_ms(started))),
+            Ok(None) => {
+                return Err(CompleteFailure::Provider(ProviderError::Protocol {
+                    provider: "ai-commit",
+                    message: "stream ended without a completed response".into(),
+                }))
+            }
+            Ok(Some(Err(error))) => return Err(CompleteFailure::Provider(error)),
+            Ok(Some(Ok(StreamEvent::TextDelta(delta)))) => collected.push_str(&delta),
+            Ok(Some(Ok(StreamEvent::Completed(response)))) => {
+                // Some adapters deliver the final text only as deltas; fall
+                // back to the accumulator when the terminal record is empty.
+                if response.content.trim().is_empty() && !collected.trim().is_empty() {
+                    return Ok(ChatResponse {
+                        content: collected,
+                        ..response
+                    });
+                }
+                return Ok(response);
+            }
+        }
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis() as u64
+}
+
+/// Result of resolving the selected/default agent plus the optional timeout
+/// override read from settings.
+struct ResolvedContext {
+    agent: Option<ResolvedAgent>,
+    timeout_override_ms: Option<u64>,
+}
+
+async fn resolve_context(
     db_path: &Arc<str>,
     role_agent: Option<(AgentRefKind, String)>,
-) -> Result<Option<ResolvedAgent>, AiCommitError> {
+) -> Result<ResolvedContext, AiCommitError> {
     let db_path = db_path.clone();
-    tokio::task::spawn_blocking(move || -> Result<Option<ResolvedAgent>, StoreError> {
+    tokio::task::spawn_blocking(move || -> Result<ResolvedContext, AiCommitError> {
         let db = crate::store::Db::open(&db_path)?;
         crate::store::migrations::run(&db.0)?;
         let conn = &db.0;
 
+        let timeout_override_ms = settings::get(conn, AI_COMMIT_TIMEOUT_KEY)?
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|ms| *ms >= 5_000);
+
         if let Some((kind, id)) = role_agent {
-            return Ok(resolve_ref(conn, kind, &id));
+            return match resolve_ref(conn, kind, &id) {
+                Some(agent) => Ok(ResolvedContext {
+                    agent: Some(agent),
+                    timeout_override_ms,
+                }),
+                // An explicit selection that no longer resolves must not
+                // silently fall back to the default provider: the user would
+                // get a message from a different model than the UI shows.
+                None => Err(AiCommitError::AgentUnavailable(format!(
+                    "{}:{id}",
+                    kind.as_str()
+                ))),
+            };
         }
 
         if let Some(default) = settings::get(conn, AI_COMMIT_DEFAULT_AGENT_KEY)? {
             if let Some((kind, id)) = parse_agent_ref(&default) {
-                return Ok(resolve_ref(conn, kind, &id));
+                if let Some(agent) = resolve_ref(conn, kind, &id) {
+                    return Ok(ResolvedContext {
+                        agent: Some(agent),
+                        timeout_override_ms,
+                    });
+                }
             }
         }
 
-        Ok(None)
+        Ok(ResolvedContext {
+            agent: None,
+            timeout_override_ms,
+        })
     })
     .await?
-    .map_err(AiCommitError::from)
 }
 
 fn resolve_ref(conn: &Connection, kind: AgentRefKind, id: &str) -> Option<ResolvedAgent> {
@@ -397,6 +593,27 @@ mod tests {
     }
 
     #[test]
+    fn cli_argv_budget_truncates_only_on_windows_cli() {
+        let big: String = "x".repeat(AI_COMMIT_CLI_ARGV_DIFF_LIMIT + 10);
+
+        let (http, http_truncated) = apply_cli_argv_budget(big.clone(), false, false);
+        assert_eq!(http, big);
+        assert!(!http_truncated);
+
+        let (cli, cli_truncated) = apply_cli_argv_budget(big.clone(), false, true);
+        #[cfg(windows)]
+        {
+            assert_eq!(cli.chars().count(), AI_COMMIT_CLI_ARGV_DIFF_LIMIT);
+            assert!(cli_truncated);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(cli, big);
+            assert!(!cli_truncated);
+        }
+    }
+
+    #[test]
     fn parse_agent_ref_cli() {
         let result = parse_agent_ref("cli:abc123");
         assert_eq!(result, Some((AgentRefKind::Cli, "abc123".to_string())));
@@ -412,6 +629,18 @@ mod tests {
     fn parse_agent_ref_invalid() {
         assert_eq!(parse_agent_ref("invalid"), None);
         assert_eq!(parse_agent_ref(""), None);
+    }
+
+    #[test]
+    fn timeout_budget_prefers_settings_override() {
+        assert_eq!(timeout_budget(true, Some(42_000)), 42_000);
+        assert_eq!(timeout_budget(false, Some(42_000)), 42_000);
+    }
+
+    #[test]
+    fn timeout_budget_defaults_by_provider_kind() {
+        assert_eq!(timeout_budget(false, None), AI_COMMIT_TIMEOUT_MS);
+        assert_eq!(timeout_budget(true, None), AI_COMMIT_CLI_TIMEOUT_MS);
     }
 
     #[test]

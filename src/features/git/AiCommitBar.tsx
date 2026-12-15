@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { IpcCommandError, ipc } from "../../lib/ipc/client";
@@ -12,6 +12,14 @@ import { useCommitAgentPref } from "./useCommitAgentPref";
 interface AiCommitBarProps {
   currentMessage: string;
   onMessageChange: (message: string) => void;
+  workspaceId: string | null;
+  /** Lets the parent lock the message box/commit button while a turn runs. */
+  onGeneratingChange?: (generating: boolean) => void;
+}
+
+interface GenerateVars {
+  agent: { kind: string; id: string } | null;
+  requestId: string;
 }
 
 const AI_COMMIT_ERROR_KEYS: Record<string, string> = {
@@ -20,15 +28,33 @@ const AI_COMMIT_ERROR_KEYS: Record<string, string> = {
   "ai_commit.generation_failed": "git.aiCommit.generationFailed",
   "ai_commit.empty_result": "git.aiCommit.emptyResult",
   "ai_commit.timeout": "git.aiCommit.timeout",
+  "ai_commit.cancelled": "git.aiCommit.cancelled",
 };
 
-export function AiCommitBar({ currentMessage, onMessageChange }: AiCommitBarProps): ReactNode {
+function newRequestId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function AiCommitBar({
+  currentMessage,
+  onMessageChange,
+  workspaceId,
+  onGeneratingChange,
+}: AiCommitBarProps): ReactNode {
   const { t } = useTranslation();
   const pref = useCommitAgentPref();
   const setView = useUiStore((s) => s.setView);
   const setSettingsInitialTab = useUiStore((s) => s.setSettingsInitialTab);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [showTruncated, setShowTruncated] = useState(false);
+  const [elapsedMs, setElapsedMs] = useState<number | null>(null);
+  const [generatedBy, setGeneratedBy] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+
+  const requestIdRef = useRef<string | null>(null);
+  const messageAtStartRef = useRef("");
+  const cancelledRef = useRef(false);
+  const mountedRef = useRef(true);
 
   const agentsQuery = useQuery({
     queryKey: ["ai-commit-agents"],
@@ -36,18 +62,35 @@ export function AiCommitBar({ currentMessage, onMessageChange }: AiCommitBarProp
   });
 
   const generateMut = useMutation({
-    mutationFn: (agent: { kind: string; id: string } | null) =>
-      ipc.aiCommitGenerate(agent ?? undefined),
-    onSuccess: (result) => {
+    mutationFn: (vars: GenerateVars) =>
+      ipc.aiCommitGenerate(workspaceId, vars.agent ?? undefined, vars.requestId),
+    onSuccess: (result, vars) => {
+      if (!mountedRef.current || requestIdRef.current !== vars.requestId) return;
+      requestIdRef.current = null;
+      if (cancelledRef.current) {
+        cancelledRef.current = false;
+        return;
+      }
       setErrorCode(null);
-      if (currentMessage.trim().length > 0) {
+      // The box is locked while generating, so this is the content the user
+      // actually saw when they clicked Generate.
+      if (messageAtStartRef.current.trim().length > 0) {
         const ok = window.confirm(t("git.aiCommit.overwriteWarning"));
         if (!ok) return;
       }
       setShowTruncated(result.truncated);
+      setElapsedMs(result.elapsedMs);
+      setGeneratedBy(result.agentName);
       onMessageChange(result.message);
     },
-    onError: (e: unknown) => {
+    onError: (e: unknown, vars) => {
+      if (!mountedRef.current || requestIdRef.current !== vars.requestId) return;
+      requestIdRef.current = null;
+      if (cancelledRef.current) {
+        cancelledRef.current = false;
+        setErrorCode(null);
+        return;
+      }
       if (e instanceof IpcCommandError) {
         setErrorCode(e.code);
       } else {
@@ -55,6 +98,23 @@ export function AiCommitBar({ currentMessage, onMessageChange }: AiCommitBarProp
       }
     },
   });
+
+  useEffect(() => {
+    onGeneratingChange?.(generateMut.isPending);
+  }, [generateMut.isPending, onGeneratingChange]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const id = requestIdRef.current;
+      requestIdRef.current = null;
+      // Leaving the page must not leave a CLI agent running.
+      if (id != null) {
+        void ipc.aiCommitCancel(id).catch(() => undefined);
+      }
+    };
+  }, []);
 
   const agents = agentsQuery.data ?? [];
   const hasAgents = agents.length > 0;
@@ -66,6 +126,16 @@ export function AiCommitBar({ currentMessage, onMessageChange }: AiCommitBarProp
   const handleGenerate = () => {
     setErrorCode(null);
     setShowTruncated(false);
+    setElapsedMs(null);
+    setGeneratedBy(null);
+    cancelledRef.current = false;
+
+    if (selectedAgent != null && !selectedExists) {
+      // Do not silently fall back to the default provider: the user would
+      // get a message from a different agent than the one shown.
+      setErrorCode("ai_commit.agent_unavailable");
+      return;
+    }
 
     if (!pref.sensitiveAcknowledged) {
       const ok = window.confirm(t("git.aiCommit.sensitiveWarning"));
@@ -73,8 +143,23 @@ export function AiCommitBar({ currentMessage, onMessageChange }: AiCommitBarProp
       pref.markSensitiveAcknowledged();
     }
 
-    const agent = selectedExists ? selectedAgent : null;
-    generateMut.mutate(agent);
+    const requestId = newRequestId();
+    requestIdRef.current = requestId;
+    messageAtStartRef.current = currentMessage;
+    generateMut.mutate({ agent: selectedAgent, requestId });
+  };
+
+  const handleCancel = () => {
+    const id = requestIdRef.current;
+    if (id == null) return;
+    cancelledRef.current = true;
+    setCancelling(true);
+    void ipc
+      .aiCommitCancel(id)
+      .catch(() => undefined)
+      .finally(() => {
+        if (mountedRef.current) setCancelling(false);
+      });
   };
 
   const errorMessage =
@@ -128,6 +213,11 @@ export function AiCommitBar({ currentMessage, onMessageChange }: AiCommitBarProp
             ? t("git.aiCommit.loading")
             : t("git.aiCommit.generate")}
         </Button>
+        {generateMut.isPending && (
+          <Button variant="ghost" size="sm" disabled={cancelling} onClick={handleCancel}>
+            {cancelling ? t("git.aiCommit.cancelling") : t("git.aiCommit.cancel")}
+          </Button>
+        )}
       </div>
 
       {!hasAgents && agentsQuery.isFetched && <AgentBindingGuide />}
@@ -166,6 +256,16 @@ export function AiCommitBar({ currentMessage, onMessageChange }: AiCommitBarProp
 
       {showTruncated && (
         <p className="text-xs text-state-warn">{t("git.aiCommit.truncated")}</p>
+      )}
+
+      {generatedBy != null && elapsedMs != null && (
+        <p className="text-xs text-ink-muted">
+          {t("git.aiCommit.generatedBy", {
+            agent:
+              generatedBy.length > 0 ? generatedBy : t("git.aiCommit.defaultAgent"),
+            seconds: (elapsedMs / 1000).toFixed(1),
+          })}
+        </p>
       )}
     </div>
   );

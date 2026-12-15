@@ -1,5 +1,5 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { injectIpcCommands } from "../../lib/ipc/client";
 import { renderWithProviders } from "../../test/helpers";
 import { i18n } from "../../i18n";
@@ -28,6 +28,9 @@ describe("GitView (SPEC D5/US5)", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("en");
   });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
   it("lists changes and stages selected paths", async () => {
     const overrides = base();
     const stage = overrides.gitStage;
@@ -51,6 +54,31 @@ describe("GitView (SPEC D5/US5)", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: /^commit$/i }));
     await waitFor(() => expect(commit).toHaveBeenCalledWith("fix(core): x", null));
+  });
+
+  it("passes the workspace id to AI commit generation", async () => {
+    const generate = vi.fn().mockResolvedValue(
+      ok({ message: "feat: ai", truncated: false, agentName: "Agent", elapsedMs: 1200 }),
+    );
+    const overrides = {
+      ...base(),
+      listCommitAgents: vi.fn().mockResolvedValue(
+        ok([{ kind: "cli", id: "agent-1", name: "Agent", isDefault: true }]),
+      ),
+      aiCommitGenerate: generate,
+      aiCommitCancel: vi.fn().mockResolvedValue(ok(true)),
+    };
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    injectIpcCommands(overrides as never);
+    renderWithProviders(<GitView workspaceId="ws-1" />);
+
+    const generateButton = await screen.findByRole("button", { name: /ai generate/i });
+    await waitFor(() => expect(generateButton).toBeEnabled());
+    fireEvent.click(generateButton);
+    await waitFor(() =>
+      expect(generate).toHaveBeenCalledWith("ws-1", null, expect.any(String)),
+    );
+    expect(await screen.findByDisplayValue("feat: ai")).toBeInTheDocument();
   });
 
   it("pushes to the remote/branch inputs", async () => {

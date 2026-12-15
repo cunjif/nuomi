@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use crate::domain::AgentRefKind;
 use crate::providers::{LlmProvider, SecretStore};
-use crate::services::{materialize, MaterializedProviders, ResolvedAgent};
+use crate::services::{MaterializedProviders, ResolvedAgent};
+
+use super::team_runner::materialize_with_mode;
 use crate::{CoreError, CoreResult};
 
 /// Role overlay parameters extracted from a [`crate::domain::Role`] and
@@ -39,7 +41,7 @@ pub enum SingleRoleContext {
 
 /// Materializes a single-role execution context from DB configuration.
 ///
-/// Calls the existing [`materialize`] (unchanged) to get all providers,
+/// Calls the existing team_runner::materialize (unchanged) to get all providers,
 /// then selects the one for the resolved agent's role / CLI profile.
 /// Returns [`SingleRoleContext::EnvFallback`] when the DB has no provider
 /// configs at all.
@@ -49,12 +51,35 @@ pub async fn materialize_single_role(
     cwd: Option<PathBuf>,
     resolved: Option<&ResolvedAgent>,
 ) -> CoreResult<SingleRoleContext> {
+    materialize_single_role_with_mode(db_path, secrets, cwd, resolved, false).await
+}
+
+/// Like materialize_single_role(), but builds CLI clients in one-shot
+/// read-only mode. Used by AI commit generation so a coding agent cannot
+/// modify the repository while producing a commit message.
+pub async fn materialize_single_role_read_only(
+    db_path: Arc<str>,
+    secrets: Arc<dyn SecretStore>,
+    cwd: Option<PathBuf>,
+    resolved: Option<&ResolvedAgent>,
+) -> CoreResult<SingleRoleContext> {
+    materialize_single_role_with_mode(db_path, secrets, cwd, resolved, true).await
+}
+
+async fn materialize_single_role_with_mode(
+    db_path: Arc<str>,
+    secrets: Arc<dyn SecretStore>,
+    cwd: Option<PathBuf>,
+    resolved: Option<&ResolvedAgent>,
+    read_only_cli: bool,
+) -> CoreResult<SingleRoleContext> {
     tracing::info!(
         resolved_kind = ?resolved.map(|r| &r.kind),
         resolved_id = ?resolved.map(|r| r.id.as_str()),
+        read_only_cli,
         "materialize_single_role: start",
     );
-    let materialized = materialize(db_path.clone(), secrets, cwd).await?;
+    let materialized = materialize_with_mode(db_path.clone(), secrets, cwd, read_only_cli).await?;
 
     if materialized.default.is_none() && materialized.providers.is_empty() {
         tracing::warn!("materialize_single_role: EnvFallback (no providers, no default)");

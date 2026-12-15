@@ -131,6 +131,10 @@ pub struct CliAgentClient {
     /// BTW side-question mode (ADR-0047 D8): read-only argv + `btw_env`,
     /// and a forked (never appended) CLI session.
     btw: bool,
+    /// One-shot read-only mode for non-interactive surfaces such as AI commit
+    /// generation: the flavor's default read-only argv is appended, and the
+    /// normal profile env is kept (no BTW env, no resume/fork tokens).
+    read_only: bool,
 }
 
 impl CliAgentClient {
@@ -149,6 +153,7 @@ impl CliAgentClient {
             allowlist: allowlist.iter().map(|a| a.trim().to_lowercase()).collect(),
             default_cwd: None,
             btw: false,
+            read_only: false,
         })
     }
 
@@ -173,6 +178,20 @@ impl CliAgentClient {
 
     pub fn is_btw(&self) -> bool {
         self.btw
+    }
+
+    /// Switches the client into one-shot read-only mode. The profile's normal
+    /// `args` still supply `{prompt}` and the output format; the flavor's
+    /// default read-only flags are appended (Claude: plan mode + no
+    /// Write/Edit/Bash; Codex: `-s read-only -a never`). No session is
+    /// resumed, so the invocation cannot append to a live conversation.
+    pub fn with_read_only(mut self, enabled: bool) -> Self {
+        self.read_only = enabled;
+        self
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Resolves everything needed to spawn synchronously so configuration
@@ -261,6 +280,25 @@ struct ReadState {
     had_output: bool,
 }
 
+#[cfg(windows)]
+impl Drop for ReadState {
+    fn drop(&mut self) {
+        // `kill_on_drop` only reaps the direct child. npm-installed CLIs are
+        // `.cmd` shims that run `node` as a grandchild, so a timeout or
+        // cancellation would leave an orphaned agent unless the whole tree
+        // is killed. `try_wait` keeps this a no-op after a normal exit.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            if let Some(pid) = self.child.id() {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+}
+
 enum StepState {
     Spawn(Box<Prepared>),
     Read(Box<ReadState>),
@@ -297,7 +335,12 @@ impl LlmProvider for CliAgentClient {
     ) -> BoxStream<'static, Result<StreamEvent, ProviderError>> {
         let prompt = compose_prompt(request);
         let agent = self.profile.name.clone();
-        let (dynamic_args, prefix_args) = if self.btw {
+        let (dynamic_args, prefix_args) = if self.read_only {
+            // Force the flavor default (not the user's BTW template): the
+            // read-only surface must never inherit a {session_id} token or a
+            // user template that expects a live conversation.
+            (read_only_args(self.profile.flavor), Vec::new())
+        } else if self.btw {
             (
                 build_btw_args(
                     self.profile.flavor,
@@ -422,7 +465,7 @@ async fn step(state: StepState) -> Result<Option<(StreamEvent, StepState)>, Prov
                     }
                     Err(source) => {
                         return Err(ProviderError::CliAgent {
-                            agent: rs.agent,
+                            agent: rs.agent.clone(),
                             message: format!("reading cli agent output failed: {source}"),
                         })
                     }
@@ -472,6 +515,11 @@ async fn spawn_child(prepared: Prepared) -> Result<ReadState, AdapterError> {
                 // stdin EOF see end-of-input.
             });
         }
+    } else {
+        // The prompt travelled through `{prompt}` in argv. Close the unused
+        // stdin pipe anyway: CLIs that read until EOF would otherwise wait
+        // for the whole turn budget and look like a hang.
+        drop(child.stdin.take());
     }
 
     let stdout = child.stdout.take().ok_or_else(|| AdapterError::Protocol {
@@ -539,7 +587,9 @@ async fn finish_read(mut rs: ReadState) -> Result<StreamEvent, ProviderError> {
         None => String::new(),
     };
     let agent = rs.agent.clone();
-    let response = rs.acc.into_response();
+    // ReadState implements Drop (Windows process-tree cleanup), so its fields
+    // cannot be moved out; take the accumulator instead.
+    let response = std::mem::take(&mut rs.acc).into_response();
     match status {
         Ok(status) if !status.success() && !rs.had_output => Err(ProviderError::CliAgent {
             agent,
@@ -660,6 +710,14 @@ fn default_btw_template(flavor: CliFlavor) -> &'static str {
 /// - Codex has no fork, so the id is dropped — a fresh session plus the
 ///   snapshot prompt is the safe degradation;
 /// - Plain only resumes when the template itself asked for it.
+///
+/// Read-only argv for non-interactive surfaces (AI commit generation).
+/// Always uses the flavor default, never the user's BTW template — a commit
+/// turn has no session to resume and must not inherit a `{session_id}` token.
+fn read_only_args(flavor: CliFlavor) -> Vec<String> {
+    build_btw_args(flavor, None, None)
+}
+
 fn build_btw_args(
     flavor: CliFlavor,
     btw_args_override: Option<&str>,
@@ -995,6 +1053,28 @@ mod tests {
     #[test]
     fn compose_prompt_empty_request_is_empty_string() {
         assert_eq!(compose_prompt(&request(None, vec![])), "");
+    }
+
+    #[test]
+    fn read_only_mode_uses_flavor_defaults_without_a_session() {
+        let client = CliAgentClient::new(
+            profile("claude", serde_json::json!(["-p", "{prompt}"])),
+            vec!["claude".into()],
+        )
+        .unwrap()
+        .with_read_only(true);
+        assert!(client.is_read_only());
+
+        let args = read_only_args(CliFlavor::ClaudeCode);
+        assert!(args.iter().any(|a| a == "--permission-mode"));
+        assert!(args.iter().any(|a| a == "plan"));
+        assert!(args.iter().any(|a| a.contains("--disallowedTools")));
+        assert!(!args.iter().any(|a| a.contains("{session_id}")));
+        assert!(!args.iter().any(|a| a == "--resume"));
+
+        let codex = read_only_args(CliFlavor::Codex);
+        assert!(codex.iter().any(|a| a == "read-only"));
+        assert!(!codex.iter().any(|a| a == "workspace-write"));
     }
 
     /// Runs a flavor parser over `lines`, collecting deltas + final state.
