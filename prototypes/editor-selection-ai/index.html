@@ -1,0 +1,2008 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper-light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>nuomi · 糯米 — 编辑 Tab 划词悬浮问答与发送（交互原型 v1）</title>
+<style>
+@font-face{font-family:"Patrick Hand";src:url("../../node_modules/@fontsource/patrick-hand/files/patrick-hand-latin-400-normal.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"Kalam";src:url("../../node_modules/@fontsource/kalam/files/kalam-latin-400-normal.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 设计令牌 —— 复制自 src/styles/global.css（2026-12-16），只取原型需要的子集。 */
+:root{
+  --surface:#f4efe1; --raised:#fffdf5; --overlay:#eee8d9; --scrim:rgba(15,23,42,.35);
+  --ink:#2a2520; --muted:#6b6358; --accent:#9c3f0a;
+  --ok:#166a2a; --warn:#8a6508; --danger:#bd2626;
+  --divider:rgba(107,99,88,.28); --sel-ink:#fffdf5;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  --grain:none;
+}
+.dark{
+  --surface:#000000; --raised:#0d0d0d; --overlay:#141414; --scrim:rgba(0,0,0,.6);
+  --ink:#e8e8e8; --muted:#9aa3ad; --accent:#5b9bf8;
+  --ok:#9ece6a; --warn:#e0af68; --danger:#f7768e;
+  --divider:rgba(154,163,173,.26); --sel-ink:#000000;
+}
+[data-theme="grid-notebook"]{
+  --surface:#f8f9fa; --raised:#ffffff; --overlay:#eceef2; --ink:#1f2430; --muted:#5b6572;
+  --accent:#3150cb; --ok:#166a2a; --warn:#8a6508; --danger:#bd2626;
+  --divider:rgba(91,101,114,.28); --sel-ink:#ffffff;
+  background-image:linear-gradient(rgba(49,80,203,.06) 1px,transparent 1px),linear-gradient(90deg,rgba(49,80,203,.06) 1px,transparent 1px);
+  background-size:24px 24px;
+}
+[data-theme="eink-paper"]{
+  --surface:#e8e8e6; --raised:#f6f6f4; --overlay:#e2e2e0; --ink:#1a1a1a; --muted:#55575a;
+  --accent:#1a1a1a; --ok:#1e5f41; --warn:#80600a; --danger:#ab2222;
+  --divider:rgba(85,87,90,.28); --sel-ink:#f6f6f4;
+}
+[data-theme="high-contrast"]{
+  --surface:#000000; --raised:#0a0a0a; --overlay:#141414; --ink:#ffffff; --muted:#cccccc;
+  --accent:#ffff00; --ok:#00ff00; --warn:#ffff00; --danger:#ff0000;
+  --divider:rgba(204,204,204,.5); --sel-ink:#000000;
+}
+
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0; background:var(--surface); color:var(--ink); overflow:auto;
+  font-family:"Kalam","Patrick Hand",system-ui,-apple-system,"Segoe UI",sans-serif;
+  font-size:14px;
+}
+button{font:inherit;color:inherit}
+input,select,textarea{font:inherit}
+::selection{background:var(--accent);color:var(--sel-ink)}
+.hidden{display:none!important}
+.muted{color:var(--muted)}
+.small{font-size:11px}
+.mono{font-family:var(--font-mono)}
+
+.app{
+  height:100%; min-height:660px; min-width:1120px; display:flex; flex-direction:column; gap:6px;
+  padding:8px 12px 10px 12px; background-image:var(--grain);
+}
+.status-top{
+  flex:none; display:flex; align-items:center; gap:7px; min-height:22px; padding:1px 2px 3px;
+  border-bottom:1px dashed var(--divider); color:var(--muted); font-size:11.5px; flex-wrap:wrap;
+}
+.status-draft{
+  color:var(--accent); font-weight:600; letter-spacing:.02em;
+  border:1px dashed var(--accent); border-radius:255px 9px 225px 9px/9px 225px 9px 255px; padding:0 7px;
+}
+.status-hint{margin-left:auto; color:var(--muted); opacity:.9}
+.spacer{flex:1}
+.topbar{flex:none; display:flex; align-items:center; gap:8px; min-height:30px}
+.brand{font-family:"Patrick Hand",cursive; font-size:23px; letter-spacing:.01em; white-space:nowrap}
+.chip{
+  border:1px dashed var(--muted); border-radius:255px 10px 225px 10px/10px 225px 10px 255px;
+  padding:1px 8px; font-size:11.5px; color:var(--muted); white-space:nowrap;
+}
+.chip.tiny{font-size:10px; padding:0 6px}
+.control{display:flex; align-items:center; gap:5px; font-size:12px; color:var(--muted); white-space:nowrap}
+select{
+  background:var(--raised); color:var(--ink); border:1px dashed var(--muted); border-radius:6px;
+  padding:3px 6px; font:inherit; font-size:12px; outline:none;
+}
+select:focus-visible, input:focus-visible, textarea:focus-visible{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 55%,transparent)}
+.nav{flex:none; display:flex; align-items:center; gap:2px; border-bottom:1px dashed var(--divider); padding-bottom:3px}
+.nav button{border:0; background:transparent; padding:3px 11px; border-radius:6px; font-size:13px; color:var(--muted)}
+.nav button.active{background:var(--overlay); color:var(--ink); box-shadow:2px 2px 0 color-mix(in srgb,var(--muted) 40%,transparent)}
+.nav button:hover{color:var(--ink)}
+.nav button:focus-visible, .btn:focus-visible, .selection-btn:focus-visible, .picker-item:focus-visible, .icon-btn:focus-visible, .ftab:focus-visible, .chat-tab:focus-visible, .conv-item:focus-visible, .suggestion:focus-visible, .memory-toggle:focus-visible, .link-btn:focus-visible{
+  outline:2px solid var(--accent); outline-offset:2px;
+}
+.demo-strip{
+  flex:none; display:flex; align-items:center; gap:6px 10px; flex-wrap:wrap; padding:4px 8px;
+  background:color-mix(in srgb,var(--overlay) 58%,transparent);
+  border:1px dashed var(--divider); border-radius:9px 4px 10px 5px; font-size:11.5px; color:var(--muted);
+}
+.demo-label{font-weight:600; color:var(--accent); letter-spacing:.02em; white-space:nowrap}
+.demo-strip label{display:flex; align-items:center; gap:4px; white-space:nowrap}
+.demo-strip select{font-size:11px; padding:1px 5px}
+.demo-sep{width:0; height:16px; border-left:1px dashed var(--divider)}
+.btn{
+  border:1px solid var(--muted); border-radius:255px 12px 225px 12px/12px 225px 12px 255px;
+  background:transparent; padding:2px 9px; font-size:11.5px; color:var(--ink); cursor:default; white-space:nowrap;
+}
+.btn:hover{background:var(--overlay)}
+.btn.primary{background:var(--accent); border-color:var(--accent); color:var(--sel-ink)}
+.btn.primary:hover{filter:brightness(1.05)}
+.btn:disabled{opacity:.45; cursor:not-allowed}
+.btn.small{padding:1px 7px; font-size:11px}
+
+.main{flex:1; min-height:0; display:flex; gap:8px}
+.view{flex:1; min-width:0; min-height:0; display:flex; flex-direction:column; gap:6px}
+.file-tabs{flex:none; display:flex; align-items:center; gap:4px; overflow-x:auto; min-height:28px}
+.ftab{
+  display:flex; align-items:center; gap:6px; flex:none; max-width:270px; padding:3px 7px 3px 9px;
+  border:1px solid transparent; border-radius:7px 3px 8px 4px; font-size:12px; color:var(--muted);
+  background:transparent; cursor:default; user-select:none;
+}
+.ftab:hover{background:color-mix(in srgb,var(--overlay) 70%,transparent)}
+.ftab.active{background:var(--raised); border-color:var(--divider); color:var(--ink); box-shadow:2px 2px 0 color-mix(in srgb,var(--muted) 35%,transparent)}
+.ftab .dot{width:6px; height:6px; border-radius:50%; background:var(--warn); flex:none}
+.ftab .ext{font-size:9px; border:1px solid var(--divider); border-radius:3px; padding:0 3px; color:var(--muted)}
+
+.editor-layout{flex:1; min-height:0; display:flex; gap:8px}
+.editor-col{
+  position:relative; flex:1; min-width:0; display:flex; flex-direction:column; overflow:hidden;
+  background:var(--raised); border:1px solid var(--divider);
+  border-radius:10px 4px 12px 6px; box-shadow:3px 3px 0 color-mix(in srgb,var(--muted) 22%,transparent);
+}
+.breadcrumb{flex:none; display:flex; align-items:center; gap:6px; padding:5px 10px; font-size:12px; color:var(--muted); border-bottom:1px dashed var(--divider); white-space:nowrap; overflow:hidden}
+.breadcrumb b{color:var(--ink); font-weight:400}
+.code-pane{flex:1; min-height:0; overflow:auto; padding:7px 0; counter-reset:line; font-family:var(--font-mono); font-size:13px; line-height:22px; outline:none; user-select:text}
+.line{display:flex; border-left:2px solid transparent; padding-right:16px}
+.line .ln{flex:none; width:46px; padding-right:11px; text-align:right; color:var(--muted); opacity:.65; font-size:12px; user-select:none}
+.line .ln::before{counter-increment:line; content:counter(line)}
+.line .code{flex:1; white-space:pre; tab-size:2}
+.line:hover{background:color-mix(in srgb,var(--overlay) 55%,transparent)}
+.line.active{background:color-mix(in srgb,var(--accent) 8%,transparent); border-left-color:color-mix(in srgb,var(--accent) 55%,transparent)}
+.tok-kw{color:var(--accent); font-weight:600}
+.tok-str{color:var(--ok)}
+.tok-com{color:var(--muted); font-style:italic}
+.tok-fn{color:var(--accent)}
+.tok-type{color:var(--warn)}
+.md-pane{flex:1; min-height:0; overflow:auto; padding:16px 22px}
+.md-doc{max-width:760px; min-height:100%; outline:none; line-height:1.75; color:var(--ink); font-family:system-ui,-apple-system,"Segoe UI",sans-serif; font-size:14px; user-select:text}
+.md-doc h1{font-family:"Patrick Hand",cursive; font-size:28px; margin:0 0 10px; letter-spacing:.01em}
+.md-doc h2{font-size:17px; margin:18px 0 6px}
+.md-doc p{margin:0 0 10px; color:var(--ink)}
+.md-doc blockquote{margin:10px 0; padding:6px 12px; border-left:3px solid var(--accent); color:var(--muted); background:color-mix(in srgb,var(--overlay) 45%,transparent)}
+.md-doc code{font-family:var(--font-mono); font-size:12.5px; background:var(--overlay); border:1px solid var(--divider); border-radius:4px; padding:1px 4px}
+.md-doc pre{background:var(--overlay); border:1px dashed var(--divider); border-radius:6px; padding:9px 11px; overflow:auto}
+.md-doc pre code{border:0; background:transparent; padding:0}
+.md-doc ul{margin:0 0 10px; padding-left:20px}
+.md-doc li{margin:2px 0; color:var(--muted)}
+.editor-status{flex:none; display:flex; align-items:center; gap:14px; padding:3px 10px; border-top:1px dashed var(--divider); font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden}
+.editor-status .right{margin-left:auto; display:flex; gap:14px}
+
+.explorer{
+  flex:none; width:246px; display:flex; flex-direction:column; overflow:hidden;
+  background:var(--raised); border:1px solid var(--divider); border-radius:12px 4px 10px 6px;
+}
+.explorer-head{display:flex; align-items:center; justify-content:space-between; gap:6px; padding:6px 9px; border-bottom:1px dashed var(--divider); font-size:12px; color:var(--muted)}
+.tree{flex:1; min-height:0; overflow:auto; padding:5px; font-size:12.5px}
+.tree-row{display:flex; align-items:center; gap:5px; padding:3px 5px; border:1px solid transparent; border-radius:5px; cursor:default; user-select:none; white-space:nowrap; color:var(--ink); width:100%; background:transparent; text-align:left}
+.tree-row:hover{background:color-mix(in srgb,var(--overlay) 70%,transparent)}
+.tree-row.selected{border-color:var(--accent); background:color-mix(in srgb,var(--accent) 10%,transparent)}
+.tree-row .tw{width:12px; flex:none; color:var(--muted); font-size:10px}
+.tree-row.folder{font-weight:600}
+.tree-row .ext{font-size:9px; color:var(--muted); border:1px solid var(--divider); border-radius:3px; padding:0 3px}
+.tree-children{padding-left:15px}
+.explorer-note{border-top:1px dashed var(--divider); padding:7px 9px; font-size:11px; line-height:1.55; color:var(--muted)}
+
+/* Chat mock */
+.chat-shell{flex:1; min-height:0; display:flex; gap:8px}
+.conv-list{
+  flex:none; width:236px; display:flex; flex-direction:column; overflow:hidden;
+  background:var(--raised); border:1px solid var(--divider); border-radius:10px 4px 12px 6px;
+}
+.conv-head{padding:8px 10px; border-bottom:1px dashed var(--divider); font-size:12px; color:var(--muted); font-weight:600}
+.conv-items{flex:1; min-height:0; overflow:auto; padding:5px}
+.conv-item{display:flex; flex-direction:column; gap:1px; width:100%; text-align:left; border:1px solid transparent; background:transparent; padding:6px 7px; border-radius:6px; font-size:12px; color:var(--ink)}
+.conv-item:hover{background:color-mix(in srgb,var(--overlay) 70%,transparent)}
+.conv-item.active{border-color:var(--accent); background:color-mix(in srgb,var(--accent) 10%,transparent)}
+.conv-item .ci-title{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.conv-item .ci-sub{font-size:10.5px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.conv-foot{border-top:1px dashed var(--divider); padding:7px 9px; font-size:10.5px; color:var(--muted); line-height:1.5}
+.chat-pane{
+  flex:1; min-width:0; display:flex; flex-direction:column; overflow:hidden;
+  background:var(--raised); border:1px solid var(--divider); border-radius:12px 4px 10px 6px;
+}
+.chat-tabs{flex:none; display:flex; align-items:center; gap:4px; overflow-x:auto; padding:5px 7px 4px; border-bottom:1px dashed var(--divider); min-height:32px}
+.chat-tab{display:flex; align-items:center; gap:6px; flex:none; max-width:270px; border:1px solid transparent; background:transparent; color:var(--muted); font-size:12px; border-radius:7px 3px 8px 4px; padding:2px 6px 2px 8px}
+.chat-tab.active{background:var(--overlay); border-color:var(--divider); color:var(--ink)}
+.chat-tab .ct-title{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.chat-tab .tab-close{border:0; background:transparent; padding:0 2px; color:var(--muted); font-size:14px; line-height:1}
+.chat-tab .tab-close:hover{color:var(--danger)}
+.chat-thread{flex:1; min-height:0; overflow:auto; padding:12px 14px; display:flex; flex-direction:column; gap:9px}
+.thread-empty{margin:auto; padding:20px; color:var(--muted); font-size:12.5px; text-align:center; max-width:360px; line-height:1.7}
+.msg{display:flex; flex-direction:column; gap:2px; max-width:88%}
+.msg.user{align-self:flex-end; align-items:flex-end}
+.msg.assistant{align-self:flex-start; align-items:flex-start}
+.msg-role{font-size:10px; color:var(--muted); padding:0 3px}
+.bubble{
+  padding:7px 10px; border:1px solid var(--divider); border-radius:11px 5px 12px 6px;
+  font-size:12.5px; line-height:1.65; white-space:pre-wrap; word-break:break-word;
+  background:var(--surface); color:var(--ink);
+}
+.msg.user .bubble{background:color-mix(in srgb,var(--accent) 11%,var(--raised)); border-color:color-mix(in srgb,var(--accent) 38%,var(--divider))}
+.msg.user .bubble.context{width:100%; max-width:100%; white-space:normal}
+.ctx-head{font-family:var(--font-mono); font-size:10.5px; color:var(--muted); margin-bottom:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.msg-code{margin:0; padding:6px 8px; background:var(--overlay); border:1px dashed var(--divider); border-radius:5px; font-family:var(--font-mono); font-size:11px; line-height:1.55; overflow:auto; max-height:130px; white-space:pre}
+.chat-composer-mock{flex:none; margin:0 12px 10px; padding:7px 10px; border:1px dashed var(--divider); border-radius:8px; color:var(--muted); font-size:11.5px; background:color-mix(in srgb,var(--overlay) 42%,transparent)}
+
+/* Steward mock */
+.steward-shell{flex:1; min-height:0; display:flex; justify-content:center}
+.steward-pane{
+  flex:1; max-width:960px; min-width:0; display:flex; flex-direction:column; overflow:hidden;
+  background:var(--raised); border:1px solid var(--divider); border-radius:12px 4px 10px 6px;
+}
+.steward-head{flex:none; display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 12px; border-bottom:1px dashed var(--divider)}
+.steward-head strong{font-size:13px; font-weight:600}
+.steward-head span{margin-left:8px; font-size:11px; color:var(--muted)}
+
+/* Log bar */
+.logbar{
+  flex:none; height:86px; overflow:hidden; padding:5px 10px; background:var(--raised);
+  border:1px dashed var(--divider); border-radius:8px; font-family:var(--font-mono);
+  font-size:11px; color:var(--muted);
+}
+.logbar.collapsed{height:29px}
+.logbar.collapsed .log-list{display:none}
+.log-head{display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:2px}
+.log-toggle{border:1px solid var(--divider); background:transparent; color:var(--muted); font:inherit; font-size:10.5px; padding:0 6px; border-radius:4px}
+.log-toggle:hover{background:var(--overlay); color:var(--ink)}
+.log-list{height:56px; overflow:auto; line-height:1.55}
+.log-list > div{margin-top:1px}
+.log-list time{color:var(--muted); opacity:.75; margin-right:6px}
+.log-accent{color:var(--accent)}
+.log-ok{color:var(--ok)}
+.log-warn{color:var(--warn)}
+.log-danger{color:var(--danger)}
+.log-muted{color:var(--muted)}
+
+/* Selection floating card */
+.selection-floating{position:fixed; z-index:80; left:0; top:0}
+.selection-card{
+  position:relative; background:var(--raised); border:1px dashed var(--muted);
+  border-radius:12px 5px 14px 6px; box-shadow:4px 4px 0 color-mix(in srgb,var(--muted) 48%,transparent);
+  padding:4px; user-select:none;
+}
+.selection-card::after{
+  content:""; position:absolute; left:var(--arrow-x,50%); bottom:-6px; width:10px; height:10px;
+  background:var(--raised); border-right:1px dashed var(--muted); border-bottom:1px dashed var(--muted);
+  transform:translateX(-50%) rotate(45deg);
+}
+.selection-card.below::after{
+  bottom:auto; top:-6px; border-right:0; border-bottom:0; border-left:1px dashed var(--muted); border-top:1px dashed var(--muted);
+  transform:translateX(-50%) rotate(45deg);
+}
+.selection-card.below::after{transform:translateX(-50%) rotate(45deg)}
+.selection-row{display:flex; align-items:center; gap:2px; white-space:nowrap}
+.selection-btn{
+  display:flex; align-items:center; gap:4px; border:0; background:transparent; color:var(--ink);
+  padding:4px 8px; border-radius:5px; font-size:12px; line-height:1.25; cursor:default;
+}
+.selection-btn:hover{background:var(--overlay)}
+.selection-btn.primary{color:var(--accent); font-weight:600; background:color-mix(in srgb,var(--accent) 9%,transparent)}
+.selection-btn.primary:hover{background:color-mix(in srgb,var(--accent) 16%,transparent)}
+.selection-btn .ic{flex:none}
+.selection-btn.is-disabled{color:color-mix(in srgb,var(--muted) 55%,transparent); background:transparent; cursor:not-allowed}
+.selection-btn.is-disabled:hover{background:transparent}
+.bar-sep{width:0; height:16px; border-left:1px dashed var(--divider); margin:0 2px}
+.ic{width:14px; height:14px; display:inline-block; vertical-align:-2px; fill:none; stroke:currentColor; stroke-width:1.4; stroke-linecap:round; stroke-linejoin:round}
+
+.picker{min-width:300px; max-width:390px; padding:4px}
+.picker-head{display:flex; align-items:center; gap:6px; padding:2px 3px 5px; border-bottom:1px dashed var(--divider); margin-bottom:3px}
+.picker-head-title{font-size:12px; font-weight:600; color:var(--ink); flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.picker-back{border:0; background:transparent; color:var(--muted); font-size:11.5px; padding:1px 4px; border-radius:4px}
+.picker-back:hover{background:var(--overlay); color:var(--ink)}
+.picker-item{display:flex; align-items:center; gap:7px; width:100%; border:0; background:transparent; text-align:left; padding:5px 6px; border-radius:5px; cursor:default}
+.picker-item:hover,.picker-item.active{background:var(--overlay); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}
+.picker-main{flex:1; min-width:0}
+.picker-title{display:block; font-size:12px; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.picker-sub{display:block; font-size:10.5px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.picker-badge{flex:none; font-size:9.5px; color:var(--muted); border:1px solid var(--divider); border-radius:4px; padding:0 4px; white-space:nowrap}
+.picker-empty{padding:8px 7px; font-size:12px; color:var(--muted); line-height:1.6}
+
+/* QA floating panel */
+.qa-panel{
+  position:fixed; z-index:85; width:420px; height:clamp(340px,56vh,520px); max-height:calc(100vh - 120px);
+  display:flex; flex-direction:column; overflow:hidden; background:var(--raised);
+  border:1px dashed var(--muted); border-radius:14px 6px 16px 8px;
+  box-shadow:6px 6px 0 color-mix(in srgb,var(--muted) 45%,transparent);
+  user-select:text;
+}
+.qa-head{flex:none; display:flex; align-items:flex-start; justify-content:space-between; gap:8px; padding:8px 10px; border-bottom:1px dashed var(--divider); background:color-mix(in srgb,var(--overlay) 55%,var(--raised))}
+.qa-title-row{display:flex; align-items:center; gap:6px; flex-wrap:wrap}
+.qa-title{font-size:13px; font-weight:600; color:var(--ink)}
+.qa-badge{font-size:10px; border:1px solid var(--divider); border-radius:4px; padding:0 5px; color:var(--muted); white-space:nowrap}
+.qa-badge.ok{color:var(--ok); border-color:color-mix(in srgb,var(--ok) 45%,var(--divider))}
+.qa-badge.warn{color:var(--warn); border-color:color-mix(in srgb,var(--warn) 45%,var(--divider))}
+.qa-sub{font-size:10.5px; color:var(--muted); margin-top:2px; line-height:1.45}
+.qa-head-actions{display:flex; align-items:center; gap:2px; flex:none}
+.icon-btn{border:0; background:transparent; color:var(--muted); width:24px; height:24px; display:inline-flex; align-items:center; justify-content:center; border-radius:5px; padding:0}
+.icon-btn:hover{background:var(--overlay); color:var(--ink)}
+.qa-context{flex:none; margin:8px 10px 0; padding:5px 8px; background:color-mix(in srgb,var(--overlay) 72%,transparent); border-left:3px solid color-mix(in srgb,var(--accent) 65%,var(--divider)); border-radius:4px}
+.qa-context-meta{display:flex; align-items:center; gap:6px; font-family:var(--font-mono); font-size:10.5px; color:var(--muted); white-space:nowrap; overflow:hidden}
+.qa-context-meta .mono{overflow:hidden; text-overflow:ellipsis}
+.qa-context-spacer{flex:1}
+.link-btn{border:0; background:transparent; color:var(--muted); font-size:10.5px; padding:0 2px; font-family:inherit}
+.link-btn:hover{color:var(--accent); text-decoration:underline}
+.qa-snippet{margin:4px 0 0; padding:0; max-height:62px; overflow:auto; font-family:var(--font-mono); font-size:10.5px; line-height:1.5; color:var(--ink); white-space:pre; background:transparent}
+.qa-messages{flex:1; min-height:0; overflow:auto; padding:10px; display:flex; flex-direction:column; gap:8px}
+.qa-empty{margin:auto; max-width:300px; text-align:center; padding:12px 8px; color:var(--muted); font-size:12px; line-height:1.65}
+.qa-empty-icon{width:30px; height:30px; margin:0 auto 7px; display:flex; align-items:center; justify-content:center; border:1px dashed var(--muted); border-radius:50%; font-family:"Patrick Hand",cursive; font-size:18px; color:var(--accent); background:var(--overlay)}
+.qa-empty-title{font-size:13px; color:var(--ink); font-weight:600; margin-bottom:3px}
+.qa-suggestions{display:flex; gap:5px; flex-wrap:wrap; justify-content:center; margin-top:9px}
+.qa-suggestions button{border:1px solid var(--divider); background:var(--surface); color:var(--ink); font-size:11px; padding:3px 8px; border-radius:255px 10px 225px 10px/10px 225px 10px 255px; cursor:default}
+.qa-suggestions button:hover{background:var(--overlay)}
+.qa-msg{display:flex; flex-direction:column; gap:2px; max-width:92%}
+.qa-msg.user{align-self:flex-end; align-items:flex-end}
+.qa-msg.assistant{align-self:flex-start; align-items:flex-start; max-width:96%}
+.qa-bubble{padding:6px 9px; border:1px solid var(--divider); border-radius:10px 4px 12px 6px; font-size:12px; line-height:1.62; white-space:pre-wrap; word-break:break-word; background:var(--surface)}
+.qa-msg.user .qa-bubble{background:color-mix(in srgb,var(--accent) 11%,var(--raised)); border-color:color-mix(in srgb,var(--accent) 38%,var(--divider))}
+.qa-msg-meta{display:flex; align-items:center; gap:5px; font-size:10px; color:var(--muted); padding:0 2px}
+.qa-memory-saved{font-size:9.5px; color:var(--ok); border:1px dashed color-mix(in srgb,var(--ok) 42%,var(--divider)); border-radius:4px; padding:0 4px}
+.qa-recall-note{font-size:10px; color:var(--accent); border:1px dashed color-mix(in srgb,var(--accent) 40%,var(--divider)); border-radius:4px; padding:1px 5px; margin-bottom:3px; background:color-mix(in srgb,var(--accent) 6%,transparent)}
+.stream-cursor{display:inline-block; width:6px; height:12px; margin-left:2px; vertical-align:-1px; background:var(--accent); animation:blink 1s steps(2,start) infinite}
+@keyframes blink{50%{opacity:0}}
+.qa-composer{flex:none; display:flex; flex-direction:column; gap:5px; padding:7px 10px 8px; border-top:1px dashed var(--divider)}
+.qa-memory-row{display:flex; align-items:center; justify-content:space-between; gap:8px}
+.memory-toggle{display:inline-flex; align-items:center; gap:4px; border:1px dashed var(--divider); background:var(--surface); color:var(--muted); font-size:10.5px; padding:2px 7px; border-radius:5px; cursor:default}
+.memory-toggle:hover{background:var(--overlay)}
+.memory-toggle.on{color:var(--accent); border-color:color-mix(in srgb,var(--accent) 55%,var(--divider)); background:color-mix(in srgb,var(--accent) 8%,transparent)}
+.memory-toggle:disabled{opacity:.5}
+.qa-memory-hint{font-size:10px; color:var(--muted)}
+.qa-input-row{display:flex; align-items:flex-end; gap:6px}
+.qa-input-row textarea{flex:1; min-height:42px; max-height:96px; resize:none; padding:5px 7px; border:1px dashed var(--muted); border-radius:8px 3px 9px 4px; background:var(--surface); color:var(--ink); font:inherit; font-size:12px; line-height:1.5; outline:none}
+.qa-input-row textarea:disabled{opacity:.55}
+.qa-send-btn{padding:5px 11px; font-size:12px; border-radius:8px 3px 9px 4px}
+.qa-send-btn.stop{background:var(--danger); border-color:var(--danger); color:var(--sel-ink)}
+.qa-footnote{font-size:10px; color:var(--muted); line-height:1.45}
+
+/* Settings modal */
+.modal-backdrop{position:fixed; inset:0; z-index:120; display:flex; align-items:center; justify-content:center; background:var(--scrim); padding:20px}
+.modal{width:460px; max-width:100%; max-height:calc(100vh - 40px); overflow:auto; background:var(--raised); border:1px dashed var(--muted); border-radius:14px 6px 16px 8px; box-shadow:6px 6px 0 color-mix(in srgb,var(--muted) 45%,transparent); padding:14px 16px}
+.modal-head{display:flex; align-items:flex-start; justify-content:space-between; gap:10px; margin-bottom:8px}
+.modal-head h2{margin:0; font-size:16px; font-weight:600}
+.modal-head p{margin:3px 0 0; font-size:11px}
+.segmented{display:flex; gap:4px; margin:10px 0 12px; padding:3px; border:1px dashed var(--divider); border-radius:8px; background:color-mix(in srgb,var(--overlay) 55%,transparent); width:max-content}
+.segmented button{border:1px solid transparent; background:transparent; color:var(--muted); font-size:12px; padding:3px 10px; border-radius:5px; cursor:default}
+.segmented button.active{background:var(--raised); color:var(--ink); border-color:var(--divider); box-shadow:1px 1px 0 color-mix(in srgb,var(--muted) 35%,transparent)}
+.form-row{display:flex; flex-direction:column; gap:4px; margin-bottom:10px; font-size:12px; color:var(--muted)}
+.form-row select{padding:5px 7px; font-size:12.5px}
+.settings-notes{display:flex; flex-direction:column; gap:5px; margin:12px 0 14px; padding:8px 10px; border:1px dashed var(--divider); border-radius:7px; background:color-mix(in srgb,var(--overlay) 48%,transparent); font-size:11px; line-height:1.55; color:var(--muted)}
+.settings-notes code{font-family:var(--font-mono); font-size:10.5px; color:var(--ink)}
+.note-dot{display:inline-block; width:5px; height:5px; border-radius:50%; background:var(--accent); margin-right:5px; vertical-align:1px}
+.modal-actions{display:flex; justify-content:flex-end; gap:7px}
+
+/* Toast */
+.toast-root{position:fixed; left:50%; bottom:20px; transform:translateX(-50%); z-index:200; display:flex; flex-direction:column; gap:5px; align-items:center; pointer-events:none}
+.toast{background:var(--raised); color:var(--ink); border:1px dashed var(--muted); border-radius:9px 4px 10px 5px; box-shadow:3px 3px 0 color-mix(in srgb,var(--muted) 40%,transparent); padding:5px 11px; font-size:12px; animation:toast-in .18s ease-out; max-width:560px; text-align:center}
+.toast.out{opacity:0; transition:opacity .22s ease}
+@keyframes toast-in{from{transform:translateY(6px); opacity:0}to{transform:translateY(0); opacity:1}}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="status-top" aria-label="原型状态">
+    <span class="status-draft">草案</span>
+    <span>v1</span>
+    <span>2026-12-16</span>
+    <span>关联需求：编辑 Tab 划词悬浮问答与发送</span>
+    <span class="status-hint">拖选文本体验 · Tab 聚焦浮层 · Esc 逐层关闭</span>
+  </header>
+
+  <header class="topbar">
+    <div class="brand">nuomi · 糯米</div>
+    <span class="chip">编辑 Tab · 划词悬浮</span>
+    <span class="chip">五套主题</span>
+    <span class="spacer"></span>
+    <label class="control">主题
+      <select id="themeSelect" aria-label="切换主题">
+        <option value="paper-light">纸张 · 亮</option>
+        <option value="chalkboard-dark">黑板 · 暗</option>
+        <option value="grid-notebook">网格本</option>
+        <option value="eink-paper">电子墨水</option>
+        <option value="high-contrast">高对比</option>
+      </select>
+    </label>
+  </header>
+
+  <nav class="nav" aria-label="主区域原型导航">
+    <button type="button" data-nav="chat">对话</button>
+    <button type="button" data-nav="workbench" class="active" aria-current="page">文件编辑</button>
+    <button type="button" data-nav="steward">管家</button>
+  </nav>
+
+  <div class="demo-strip" aria-label="原型演示控制">
+    <span class="demo-label">原型演示</span>
+    <label>已绑定会话
+      <select id="scenarioConversations" aria-label="已绑定当前目录的会话数量">
+        <option value="multi">多个（2）</option>
+        <option value="single">单个（1）</option>
+        <option value="none">无匹配（0）</option>
+      </select>
+    </label>
+    <label>可用 RoleAgent
+      <select id="scenarioRoles" aria-label="可用 RoleAgent 数量">
+        <option value="multi">多个（3）</option>
+        <option value="single">单个（1）</option>
+      </select>
+    </label>
+    <label>问答 Agent
+      <select id="scenarioQa" aria-label="编辑问答 Agent 配置状态">
+        <option value="configured">已配置</option>
+        <option value="unconfigured">未配置</option>
+      </select>
+    </label>
+    <span class="demo-sep"></span>
+    <button type="button" class="btn" id="btnSelectSample">选中示例文本</button>
+    <button type="button" class="btn" id="btnClearSelection">清除选区</button>
+    <button type="button" class="btn" id="btnOpenSettings">编辑问答设置</button>
+    <button type="button" class="btn" id="btnResetDemo">重置演示</button>
+  </div>
+
+  <main class="main">
+    <section id="view-editor" class="view" aria-label="文件编辑 Tab">
+      <div class="file-tabs" id="fileTabs" role="tablist" aria-label="打开的文件">
+        <button type="button" class="ftab active" data-file="ts" role="tab" aria-selected="true"><span class="dot"></span>selectionProbe.ts<span class="ext">TS</span></button>
+        <button type="button" class="ftab" data-file="md" role="tab" aria-selected="false">README.md<span class="ext">MD</span></button>
+      </div>
+      <div class="editor-layout">
+        <div class="editor-col" id="editor-column">
+          <div class="breadcrumb" id="breadcrumb"><b>src</b><span>/</span><span>features</span><span>/</span><span>shell</span><span>/</span><b id="breadcrumbFile">selectionProbe.ts</b><span class="chip tiny" style="margin-left:auto">Monaco 源码 · 原型 mock</span></div>
+          <div id="codePane" class="code-pane" tabindex="0" role="textbox" aria-multiline="true" aria-label="代码编辑区">
+<div class="line" data-line="1"><span class="ln"></span><span class="code"><span class="tok-kw">import</span> { useEffect, useState } <span class="tok-kw">from</span> <span class="tok-str">"react"</span>;</span></div>
+<div class="line" data-line="2"><span class="ln"></span><span class="code"> </span></div>
+<div class="line" data-line="3"><span class="ln"></span><span class="code"><span class="tok-kw">export</span> <span class="tok-kw">type</span> <span class="tok-type">SelectionAnchor</span> = {</span></div>
+<div class="line" data-line="4"><span class="ln"></span><span class="code">  text: <span class="tok-type">string</span>;</span></div>
+<div class="line" data-line="5"><span class="ln"></span><span class="code">  top: <span class="tok-type">number</span>;</span></div>
+<div class="line" data-line="6"><span class="ln"></span><span class="code">  left: <span class="tok-type">number</span>;</span></div>
+<div class="line" data-line="7"><span class="ln"></span><span class="code">};</span></div>
+<div class="line" data-line="8"><span class="ln"></span><span class="code"> </span></div>
+<div class="line" data-line="9"><span class="ln"></span><span class="code"><span class="tok-kw">export</span> <span class="tok-kw">function</span> <span class="tok-fn">useSelectionAnchor</span>(container: <span class="tok-type">HTMLElement</span> | <span class="tok-kw">null</span>) {</span></div>
+<div class="line" data-line="10"><span class="ln"></span><span class="code">  <span class="tok-kw">const</span> [anchor, setAnchor] = <span class="tok-fn">useState</span>&lt;<span class="tok-type">SelectionAnchor</span> | <span class="tok-kw">null</span>&gt;(<span class="tok-kw">null</span>);</span></div>
+<div class="line" data-line="11"><span class="ln"></span><span class="code"> </span></div>
+<div class="line" data-line="12"><span class="ln"></span><span class="code">  <span class="tok-fn">useEffect</span>(() =&gt; {</span></div>
+<div class="line" data-line="13"><span class="ln"></span><span class="code">    <span class="tok-kw">if</span> (container === <span class="tok-kw">null</span>) <span class="tok-kw">return</span>;</span></div>
+<div class="line" data-line="14"><span class="ln"></span><span class="code">    <span class="tok-kw">const</span> onSelection = () =&gt; {</span></div>
+<div class="line" data-line="15"><span class="ln"></span><span class="code">      <span class="tok-kw">const</span> sel = window.<span class="tok-fn">getSelection</span>();</span></div>
+<div class="line" data-line="16"><span class="ln"></span><span class="code">      <span class="tok-kw">if</span> (sel === <span class="tok-kw">null</span> || sel.isCollapsed) <span class="tok-kw">return</span> <span class="tok-fn">setAnchor</span>(<span class="tok-kw">null</span>);</span></div>
+<div class="line" data-line="17"><span class="ln"></span><span class="code">      <span class="tok-kw">const</span> range = sel.<span class="tok-fn">getRangeAt</span>(0);</span></div>
+<div class="line" data-line="18"><span class="ln"></span><span class="code">      <span class="tok-kw">const</span> rect = range.<span class="tok-fn">getBoundingClientRect</span>();</span></div>
+<div class="line" data-line="19"><span class="ln"></span><span class="code">      <span class="tok-kw">const</span> host = container.<span class="tok-fn">getBoundingClientRect</span>();</span></div>
+<div class="line" data-line="20"><span class="ln"></span><span class="code">      <span class="tok-fn">setAnchor</span>({</span></div>
+<div class="line" data-line="21"><span class="ln"></span><span class="code">        text: sel.<span class="tok-fn">toString</span>(),</span></div>
+<div class="line" data-line="22"><span class="ln"></span><span class="code">        top: rect.top - host.top,</span></div>
+<div class="line" data-line="23"><span class="ln"></span><span class="code">        left: rect.left + rect.width / 2 - host.left,</span></div>
+<div class="line" data-line="24"><span class="ln"></span><span class="code">      });</span></div>
+<div class="line" data-line="25"><span class="ln"></span><span class="code">    };</span></div>
+<div class="line" data-line="26"><span class="ln"></span><span class="code">    document.<span class="tok-fn">addEventListener</span>(<span class="tok-str">"selectionchange"</span>, onSelection);</span></div>
+<div class="line" data-line="27"><span class="ln"></span><span class="code">    <span class="tok-kw">return</span> () =&gt; document.<span class="tok-fn">removeEventListener</span>(<span class="tok-str">"selectionchange"</span>, onSelection);</span></div>
+<div class="line" data-line="28"><span class="ln"></span><span class="code">  }, [container]);</span></div>
+<div class="line" data-line="29"><span class="ln"></span><span class="code"> </span></div>
+<div class="line" data-line="30"><span class="ln"></span><span class="code">  <span class="tok-kw">return</span> anchor;</span></div>
+<div class="line" data-line="31"><span class="ln"></span><span class="code">}</span></div>
+          </div>
+          <div id="mdPane" class="md-pane hidden">
+            <article class="md-doc" tabindex="0" aria-label="Markdown 所见即所得区">
+              <h1>nuomi · 糯米</h1>
+              <p data-sample>编辑器中的选中文本可以通过同一套悬浮操作进入编辑问答、发送给当前目录绑定的 RoleAgent、创建新会话，或交给管家 Agent。</p>
+              <h2>悬浮交互约定</h2>
+              <blockquote>默认不召回历史问答记忆；只有用户主动提及时才检索。编辑问答不进入对话列表与任何会话历史。</blockquote>
+              <ul>
+                <li>选区上方出现悬浮操作条，空间不足时自动翻转到选区下方。</li>
+                <li>问答窗口留在编辑 Tab 内，关闭后临时线程丢弃，记忆仍保留。</li>
+                <li>发送给 RoleAgent / 管家时，自动附带文件路径、行号与代码块。</li>
+              </ul>
+              <pre><code>[文件: README.md]
+这是一段 Markdown 选区示例，可在所见即所得区域直接拖选。</code></pre>
+            </article>
+          </div>
+          <div class="editor-status"><span id="statusPath" class="mono">src/features/shell/selectionProbe.ts</span><span class="right"><span id="statusLang">TypeScript</span><span>UTF-8</span><span>Ln 1, Col 1</span></span></div>
+        </div>
+        <aside class="explorer" aria-label="工作区文件树">
+          <div class="explorer-head"><span>资源管理器</span><span class="chip tiny">nuomi</span></div>
+          <div class="tree" role="tree" aria-label="工作区文件">
+            <div class="tree-row folder"><span class="tw">▾</span>src</div>
+            <div class="tree-children">
+              <div class="tree-row folder"><span class="tw">▾</span>features</div>
+              <div class="tree-children">
+                <div class="tree-row folder"><span class="tw">▾</span>shell</div>
+                <div class="tree-children">
+                  <button type="button" class="tree-row selected" data-open-file="ts"><span class="tw"></span>selectionProbe.ts<span class="ext">TS</span></button>
+                </div>
+              </div>
+            </div>
+            <button type="button" class="tree-row" data-open-file="md"><span class="tw">▸</span>README.md<span class="ext">MD</span></button>
+          </div>
+          <div class="explorer-note">工作目录：<span class="mono">nuomi</span><br />拖选左侧文本，或点「选中示例文本」开始。</div>
+        </aside>
+      </div>
+    </section>
+
+    <section id="view-chat" class="view hidden" aria-label="对话 Tab">
+      <div class="chat-shell">
+        <aside class="conv-list" aria-label="对话列表">
+          <div class="conv-head">对话列表</div>
+          <div id="convList" class="conv-items"></div>
+          <div class="conv-foot">编辑问答不会出现在这里；它只沉淀到编辑问答记忆。</div>
+        </aside>
+        <div class="chat-pane">
+          <div id="chatTabs" class="chat-tabs"></div>
+          <div id="chatThread" class="chat-thread"></div>
+          <div class="chat-composer-mock">原型 mock · 这里是真实会话的输入区占位（发送后自动带入选区上下文）</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-steward" class="view hidden" aria-label="管家 Agent">
+      <div class="steward-shell">
+        <div class="steward-pane">
+          <header class="steward-head">
+            <div><strong>管家 Agent</strong><span>单例会话 · 不经过普通对话列表</span></div>
+            <span class="chip tiny">role_steward_main</span>
+          </header>
+          <div id="stewardThread" class="chat-thread"></div>
+          <div class="chat-composer-mock">原型 mock · 管家输入区占位（由跳转后的 pending 发送通道自动发送）</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="logbar" id="logbar">
+    <div class="log-head">
+      <span><strong>模拟后端日志</strong> <span class="muted">— 仅原型演示，不访问真实后端</span></span>
+      <button type="button" class="log-toggle" id="logToggle" aria-expanded="true">收起</button>
+    </div>
+    <div class="log-list" id="logList" aria-live="polite"></div>
+  </footer>
+</div>
+
+<!-- 选区悬浮操作条 -->
+<div id="selectionFloating" class="selection-floating hidden" aria-live="off">
+  <div class="selection-card" id="selectionCard">
+    <div id="selectionRow" class="selection-row" role="toolbar" aria-label="对选中文本的操作">
+      <button type="button" class="selection-btn primary" data-action="qa" title="在编辑 Tab 内打开悬浮问答">
+        <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10v7H7.2L4.5 13v-2.5H3z"/><path d="M6.2 6.6c0-.8.6-1.4 1.8-1.4s1.8.6 1.8 1.4c0 1.1-1.8 1.1-1.8 2.2"/><circle cx="8" cy="9.7" r=".4" fill="currentColor" stroke="none"/></svg>
+        问答
+      </button>
+      <span class="bar-sep" aria-hidden="true"></span>
+      <button type="button" class="selection-btn" data-action="role" id="btnSendRole" title="发送到绑定当前工作目录的 RoleAgent 对话">
+        <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 7.5 13.5 2.5 9.5 13.5 7 9.2z"/><path d="M7 9.2 13.5 2.5"/></svg>
+        发送给角色
+      </button>
+      <button type="button" class="selection-btn" data-action="new-role" title="新建 RoleAgent 对话并发送">
+        <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M8 5.4v5.2M5.4 8h5.2"/></svg>
+        新建角色对话
+      </button>
+      <button type="button" class="selection-btn" data-action="steward" title="发送给管家 Agent 并跳转到管家对话">
+        <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 9.6 6.4 13.8 8 9.6 9.6 8 13.8 6.4 9.6 2.2 8 6.4 6.4z"/></svg>
+        发送给管家
+      </button>
+    </div>
+    <div id="selectionPicker" class="picker hidden" role="listbox" aria-label="选择目标"></div>
+  </div>
+</div>
+
+<!-- 编辑 Tab 内悬浮问答窗口 -->
+<div id="qaPanel" class="qa-panel hidden" role="dialog" aria-label="编辑问答">
+  <div class="qa-head">
+    <div>
+      <div class="qa-title-row"><span class="qa-title">编辑问答</span><span id="qaAgentBadge" class="qa-badge ok">Provider · gpt-4.1-mini</span></div>
+      <div class="qa-sub">不进入对话列表与历史 · 默认不召回记忆</div>
+    </div>
+    <div class="qa-head-actions">
+      <button type="button" class="icon-btn" id="qaSettingsBtn" title="配置编辑问答 Agent" aria-label="配置编辑问答 Agent">
+        <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.9M8 12.5v1.9M1.6 8h1.9M12.5 8h1.9M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3"/></svg>
+      </button>
+      <button type="button" class="icon-btn" id="qaCloseBtn" title="关闭 (Esc)" aria-label="关闭编辑问答">
+        <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+  </div>
+  <div id="qaContext" class="qa-context"></div>
+  <div id="qaMessages" class="qa-messages"></div>
+  <div class="qa-composer">
+    <div class="qa-memory-row">
+      <button type="button" id="qaRecallToggle" class="memory-toggle" aria-pressed="false" title="默认关闭：不检索历史问答记忆；开启后才引用历史问答。">
+        <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 9.4 6.1 13.3 7.5 9.4 8.9 8 12.8 6.6 8.9 2.7 7.5 6.6 6.1z"/></svg>
+        <span id="qaRecallLabel">引用历史问答：关</span>
+      </button>
+      <span class="qa-memory-hint" id="qaMemoryHint">默认不召回</span>
+    </div>
+    <div class="qa-input-row">
+      <textarea id="qaInput" rows="2" placeholder="针对选中文本提问…（Enter 发送，Shift+Enter 换行）" aria-label="向编辑问答提问"></textarea>
+      <button type="button" id="qaSendBtn" class="btn primary qa-send-btn">发送</button>
+    </div>
+    <div class="qa-footnote">问答不写入会话历史；完成后沉淀到本工作区的编辑问答记忆。</div>
+  </div>
+</div>
+
+<!-- 编辑问答 Agent 设置弹层 -->
+<div id="settingsModal" class="modal-backdrop hidden" role="presentation">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-head">
+      <div>
+        <h2 id="settingsTitle">编辑问答 Agent</h2>
+        <p class="muted">独立配置 · 隐藏角色，不进入对话列表与 RoleAgent 选择器</p>
+      </div>
+      <button type="button" class="icon-btn" id="settingsClose" aria-label="关闭设置">
+        <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+    <div class="segmented" role="group" aria-label="绑定方式">
+      <button type="button" data-mode="provider" class="active">Provider 模型</button>
+      <button type="button" data-mode="cli">CLI AgentProfile</button>
+    </div>
+    <div class="form-row" id="settingsProviderRow">
+      <label for="qaProviderSelect">Provider / 模型</label>
+      <select id="qaProviderSelect">
+        <option value="openai|gpt-4.1-mini">OpenAI Compatible · gpt-4.1-mini</option>
+        <option value="anthropic|claude-sonnet-4-6">Anthropic · claude-sonnet-4-6</option>
+      </select>
+    </div>
+    <div class="form-row hidden" id="settingsCliRow">
+      <label for="qaCliSelect">CLI AgentProfile</label>
+      <select id="qaCliSelect">
+        <option value="codex">codex · CLI Agent</option>
+        <option value="claude-code">claude-code · CLI Agent</option>
+      </select>
+    </div>
+    <div class="settings-notes">
+      <div><span class="note-dot"></span>隐藏角色 <code>role_editor_qa_main</code>，不出现在普通 RoleAgent 选择器</div>
+      <div><span class="note-dot"></span>问答线程不写入 sessions / events / 对话列表，关闭窗口即丢弃临时线程</div>
+      <div><span class="note-dot"></span>每轮问答沉淀为 <code>editor_qa</code> 记忆（当前工作区，仅问答角色可见）</div>
+      <div><span class="note-dot"></span>默认不召回；只有用户主动开启开关或明确提及时才检索历史问答</div>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn" id="settingsCancel">取消</button>
+      <button type="button" class="btn primary" id="settingsSave">保存配置</button>
+    </div>
+  </div>
+</div>
+
+<div id="toastRoot" class="toast-root" aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var FENCE = String.fromCharCode(96, 96, 96);
+  var SVG_MEMORY = '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 9.4 6.1 13.3 7.5 9.4 8.9 8 12.8 6.6 8.9 2.7 7.5 6.6 6.1z"/></svg>';
+  var SVG_BACK = '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 3.5 5 8l4.5 4.5"/></svg>';
+  var SVG_X = '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
+
+  var FILES = {
+    ts: { key: "ts", label: "selectionProbe.ts", path: "src/features/shell/selectionProbe.ts", language: "ts", langLabel: "TypeScript" },
+    md: { key: "md", label: "README.md", path: "README.md", language: "markdown", langLabel: "Markdown" }
+  };
+
+  var CONVERSATIONS = [
+    { id: "conv-selection", title: "修复选区定位问题", role: "前端工程师", updated: "2 分钟前", workDirectoryId: "dir-nuomi", workspaceId: "ws-nuomi" },
+    { id: "conv-review", title: "Code Review · 渲染管线", role: "代码审阅者", updated: "1 小时前", workDirectoryId: "dir-nuomi", workspaceId: "ws-nuomi" },
+    { id: "conv-docs", title: "梳理 README 结构", role: "文档助手", updated: "昨天", workDirectoryId: "dir-other", workspaceId: "ws-nuomi" }
+  ];
+
+  var ROLE_AGENTS = [
+    { id: "role_frontend", name: "前端工程师", binding: "Provider · gpt-4.1-mini" },
+    { id: "role_reviewer", name: "代码审阅者", binding: "Provider · claude-sonnet-4-6" },
+    { id: "role_builder", name: "构建工程师", binding: "CLI Agent · codex" }
+  ];
+
+  var QA_MEMORY = [
+    { file: "src/features/shell/selectionProbe.ts", summary: "悬浮条在滚动后偏移的排查结论：应使用 getBoundingClientRect() 相对编辑区计算锚点，并在 scroll/resize 后重算或隐藏浮层。", question: "之前问过：悬浮条滚动后偏移怎么修？" },
+    { file: "README.md", summary: "编辑区悬浮交互的验收项：必须支持五套主题、键盘可达、Esc 逐层关闭，并且默认不召回历史问答记忆。", question: "之前问过：编辑区浮层的验收项有哪些？" }
+  ];
+
+  var state = {
+    view: "workbench",
+    activeFile: "ts",
+    scenario: "multi",
+    rolesScenario: "multi",
+    qaConfigured: true,
+    qaAgent: {
+      mode: "provider",
+      providerValue: "openai|gpt-4.1-mini",
+      cliValue: "codex",
+      label: "Provider · gpt-4.1-mini"
+    },
+    selection: null,
+    picker: null,
+    pickerIndex: 0,
+    suppressSelectionSync: false,
+    settingsDraftMode: "provider",
+    qa: {
+      open: false,
+      context: null,
+      messages: [],
+      recall: false,
+      streaming: false,
+      stopFn: null,
+      anchorRect: null,
+      contextCollapsed: false,
+      exchangeCount: 0
+    },
+    chat: {
+      initialized: false,
+      tabs: [],
+      activeId: null,
+      threads: {},
+      extra: [],
+      seq: 0,
+      stopFn: null
+    },
+    steward: {
+      initialized: false,
+      messages: [],
+      stopFn: null
+    }
+  };
+
+  function $(id) { return document.getElementById(id); }
+  function esc(value) {
+    return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function pad2(n) { return n < 10 ? "0" + n : String(n); }
+
+  function logEvent(message, tone) {
+    var list = $("logList");
+    if (!list) return;
+    var now = new Date();
+    var ts = pad2(now.getHours()) + ":" + pad2(now.getMinutes()) + ":" + pad2(now.getSeconds());
+    var row = document.createElement("div");
+    row.innerHTML = "<time>" + ts + "</time><span class=\"log-" + (tone || "muted") + "\">" + esc(message) + "</span>";
+    list.appendChild(row);
+    while (list.children.length > 200) list.removeChild(list.firstChild);
+    list.scrollTop = list.scrollHeight;
+  }
+
+  function toast(message) {
+    var root = $("toastRoot");
+    if (!root) return;
+    var el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = message;
+    root.appendChild(el);
+    setTimeout(function () {
+      el.classList.add("out");
+      setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 240);
+    }, 2300);
+  }
+
+  // ---------- streaming helper ----------
+  function streamText(text, onChunk, onDone, opts) {
+    opts = opts || {};
+    var i = 0;
+    var timer = null;
+    var finished = false;
+    var speed = opts.speed || 18;
+    var chunk = opts.chunk || 3;
+    var delay = opts.delay || 120;
+    function finish(stoppedEarly) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      timer = null;
+      if (onDone) onDone(stoppedEarly);
+    }
+    function tick() {
+      if (finished) return;
+      i = Math.min(text.length, i + chunk);
+      if (onChunk) onChunk(text.slice(0, i));
+      if (i >= text.length) { finish(false); return; }
+      timer = setTimeout(tick, speed);
+    }
+    timer = setTimeout(tick, delay);
+    return {
+      stop: function () { if (!finished) finish(true); },
+      cancel: function () { if (!finished) { finished = true; clearTimeout(timer); timer = null; } }
+    };
+  }
+
+  // ---------- selection capture ----------
+  function clearBrowserSelection() {
+    try {
+      var sel = window.getSelection();
+      if (sel) sel.removeAllRanges();
+    } catch (e) { /* ignore */ }
+  }
+
+  function lineNumberOf(node) {
+    var el = node && node.nodeType === 3 ? node.parentElement : node;
+    if (!el || !el.closest) return null;
+    var line = el.closest(".line");
+    if (!line) return null;
+    var n = Number(line.getAttribute("data-line"));
+    return isNaN(n) ? null : n;
+  }
+
+  function selectionFromDOM() {
+    if (state.view !== "workbench") return null;
+    var sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+    var text = sel.toString();
+    if (!text || !text.trim()) return null;
+    var range = sel.getRangeAt(0);
+    var startEl = range.startContainer.nodeType === 3 ? range.startContainer.parentElement : range.startContainer;
+    var endEl = range.endContainer.nodeType === 3 ? range.endContainer.parentElement : range.endContainer;
+    if (!startEl || !endEl || !startEl.closest || !endEl.closest) return null;
+    if (startEl.closest("#selectionFloating, #qaPanel, #settingsModal, textarea, input, select")) return null;
+    var codePane = startEl.closest("#codePane");
+    var mdDoc = startEl.closest(".md-doc");
+    if (!codePane && !mdDoc) return null;
+    if (codePane && !endEl.closest("#codePane")) return null;
+    if (mdDoc && !endEl.closest(".md-doc")) return null;
+
+    var bbox = null;
+    var rects = range.getClientRects();
+    if (rects && rects.length) {
+      for (var i = 0; i < rects.length; i++) {
+        var r = rects[i];
+        if (r.width === 0 && r.height === 0) continue;
+        if (bbox === null) {
+          bbox = { top: r.top, left: r.left, right: r.right, bottom: r.bottom };
+        } else {
+          bbox.top = Math.min(bbox.top, r.top);
+          bbox.left = Math.min(bbox.left, r.left);
+          bbox.right = Math.max(bbox.right, r.right);
+          bbox.bottom = Math.max(bbox.bottom, r.bottom);
+        }
+      }
+    }
+    if (bbox === null) {
+      var br = range.getBoundingClientRect();
+      bbox = { top: br.top, left: br.left, right: br.right, bottom: br.bottom };
+    }
+    if (bbox.right - bbox.left === 0 && bbox.bottom - bbox.top === 0) return null;
+    bbox.width = bbox.right - bbox.left;
+    bbox.height = bbox.bottom - bbox.top;
+
+    if (codePane) {
+      var startLine = lineNumberOf(range.startContainer);
+      var endLine = lineNumberOf(range.endContainer);
+      if (startLine === null) startLine = 1;
+      if (endLine === null) endLine = startLine;
+      if (endLine < startLine) { var tmp = startLine; startLine = endLine; endLine = tmp; }
+      if (range.endOffset === 0 && endLine > startLine) endLine -= 1;
+      return {
+        text: text,
+        filePath: FILES.ts.path,
+        language: "ts",
+        lines: { start: startLine, end: endLine },
+        surface: "monaco",
+        rect: bbox
+      };
+    }
+    return {
+      text: text,
+      filePath: FILES.md.path,
+      language: "markdown",
+      lines: null,
+      surface: "wysiwyg",
+      rect: bbox
+    };
+  }
+
+  function hideSelectionFloating(clearSelectionState) {
+    var floating = $("selectionFloating");
+    if (!floating) return;
+    floating.classList.add("hidden");
+    $("selectionPicker").classList.add("hidden");
+    $("selectionRow").classList.remove("hidden");
+    state.picker = null;
+    if (clearSelectionState) state.selection = null;
+  }
+
+  function updateSelectionBarState() {
+    var roleBtn = $("btnSendRole");
+    if (!roleBtn) return;
+    var hasBound = getBoundConversations().length > 0;
+    roleBtn.classList.toggle("is-disabled", !hasBound);
+    roleBtn.setAttribute("aria-disabled", hasBound ? "false" : "true");
+    roleBtn.title = hasBound
+      ? "发送到绑定当前工作目录的 RoleAgent 对话"
+      : "当前工作目录暂无绑定的 RoleAgent 对话，可改用「新建角色对话」";
+  }
+
+  function positionSelectionFloating() {
+    var floating = $("selectionFloating");
+    if (!floating || floating.classList.contains("hidden") || !state.selection) return;
+    var card = $("selectionCard");
+    var host = $("editor-column").getBoundingClientRect();
+    var cardRect = card.getBoundingClientRect();
+    var s = state.selection.rect;
+    var gap = 10;
+    var left = s.left + s.width / 2 - cardRect.width / 2;
+    left = clamp(left, host.left + 8, host.right - cardRect.width - 8);
+    var top = s.top - cardRect.height - gap;
+    var below = false;
+    if (top < host.top + 8) {
+      below = true;
+      top = s.bottom + gap;
+      if (top + cardRect.height > host.bottom - 8) {
+        top = clamp(host.bottom - cardRect.height - 8, host.top + 8, host.bottom - cardRect.height - 8);
+        below = top >= s.bottom;
+      }
+    }
+    floating.style.left = Math.round(left) + "px";
+    floating.style.top = Math.round(top) + "px";
+    card.classList.toggle("below", below);
+    var arrowX = s.left + s.width / 2 - left;
+    arrowX = clamp(arrowX, 16, Math.max(16, cardRect.width - 16));
+    card.style.setProperty("--arrow-x", Math.round(arrowX) + "px");
+  }
+
+  function showSelectionFloating() {
+    var floating = $("selectionFloating");
+    if (!floating) return;
+    updateSelectionBarState();
+    floating.classList.remove("hidden");
+    positionSelectionFloating();
+  }
+
+  function updateSelectionFromDOM() {
+    if (state.picker) return;
+    if (state.suppressSelectionSync) return;
+    var info = selectionFromDOM();
+    if (!info) {
+      hideSelectionFloating(true);
+      return;
+    }
+    state.selection = info;
+    if (state.picker) {
+      $("selectionPicker").classList.add("hidden");
+      $("selectionRow").classList.remove("hidden");
+      state.picker = null;
+    }
+    showSelectionFloating();
+  }
+
+  var selectionTimer = null;
+  function scheduleSelectionUpdate() {
+    if (selectionTimer) clearTimeout(selectionTimer);
+    selectionTimer = setTimeout(function () {
+      selectionTimer = null;
+      updateSelectionFromDOM();
+    }, 90);
+  }
+
+  function selectSampleText() {
+    setView("workbench");
+    if (state.activeFile === "md") {
+      var p = document.querySelector(".md-doc p[data-sample]");
+      if (!p) return;
+      var range = document.createRange();
+      range.selectNodeContents(p);
+      var sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } else {
+      var start = document.querySelector('#codePane .line[data-line="13"] .code');
+      var end = document.querySelector('#codePane .line[data-line="20"] .code');
+      if (!start || !end) return;
+      var range2 = document.createRange();
+      range2.setStart(start, 0);
+      range2.setEnd(end, end.childNodes.length);
+      var sel2 = window.getSelection();
+      sel2.removeAllRanges();
+      sel2.addRange(range2);
+    }
+    hideSelectionFloating(true);
+    requestAnimationFrame(function () {
+      updateSelectionFromDOM();
+      if (state.selection) {
+        logEvent("选中示例文本 · " + state.selection.filePath + (state.selection.lines ? " L" + state.selection.lines.start + "–L" + state.selection.lines.end : ""), "muted");
+      }
+    });
+  }
+
+  function clearSelection() {
+    clearBrowserSelection();
+    hideSelectionFloating(true);
+  }
+
+  // ---------- selection formatting / action targets ----------
+  function formatSelectionMessage(sel) {
+    var header = "[文件: " + sel.filePath + (sel.lines ? " (L" + sel.lines.start + "-L" + sel.lines.end + ")" : "") + "]";
+    var lang = sel.language || "text";
+    var body = String(sel.text).replace(/\s+$/, "");
+    return header + "\n" + FENCE + lang + "\n" + body + "\n" + FENCE;
+  }
+
+  function getBoundConversations() {
+    if (state.scenario === "multi") {
+      return CONVERSATIONS.filter(function (c) { return c.workDirectoryId === "dir-nuomi"; });
+    }
+    if (state.scenario === "single") {
+      return [CONVERSATIONS[0]];
+    }
+    return [];
+  }
+
+  function getReadyRoles() {
+    if (state.rolesScenario === "single") return [ROLE_AGENTS[0]];
+    return ROLE_AGENTS.slice();
+  }
+
+  function closeFloatingForAction() {
+    hideSelectionFloating(true);
+    clearBrowserSelection();
+    closeQa(true);
+  }
+
+  // ---------- picker ----------
+  function openPicker(kind) {
+    var items = kind === "sessions" ? getBoundConversations() : getReadyRoles();
+    if (!items || items.length === 0) return;
+    state.picker = { kind: kind, items: items, index: 0 };
+    $("selectionRow").classList.add("hidden");
+    $("selectionPicker").classList.remove("hidden");
+    renderPicker();
+    positionSelectionFloating();
+    var first = $("selectionPicker").querySelector(".picker-item");
+    if (first) first.focus({ preventScroll: true });
+  }
+
+  function backFromPicker() {
+    if (!state.picker) return;
+    state.picker = null;
+    $("selectionPicker").classList.add("hidden");
+    $("selectionRow").classList.remove("hidden");
+    renderSelectionBarRowState();
+    positionSelectionFloating();
+    var first = $("selectionRow").querySelector(".selection-btn:not(.is-disabled)");
+    if (first) first.focus({ preventScroll: true });
+  }
+
+  function renderSelectionBarRowState() {
+    updateSelectionBarState();
+  }
+
+  function renderPicker() {
+    var box = $("selectionPicker");
+    if (!state.picker) { box.innerHTML = ""; return; }
+    var isSessions = state.picker.kind === "sessions";
+    var title = isSessions ? "选择要发送到的 RoleAgent 对话" : "选择要新建对话的 RoleAgent";
+    var sub = isSessions ? "当前工作目录：nuomi · 按最近活跃排序" : "将在当前工作目录 nuomi 下创建新对话";
+    var html = '<div class="picker-head"><button type="button" class="picker-back" data-picker-back aria-label="返回操作条">' + SVG_BACK + ' 返回</button><span class="picker-head-title">' + esc(title) + '</span></div><div class="picker-sub" style="padding:1px 4px 4px">' + esc(sub) + '</div>';
+    state.picker.items.forEach(function (item, idx) {
+      var itemTitle, itemSub, badge;
+      if (isSessions) {
+        itemTitle = item.title;
+        itemSub = "RoleAgent：" + item.role + " · " + item.updated;
+        badge = "已绑定目录";
+      } else {
+        itemTitle = item.name;
+        itemSub = item.binding;
+        badge = "RoleAgent";
+      }
+      html += '<button type="button" class="picker-item' + (idx === state.picker.index ? ' active' : '') + '" role="option" data-picker-index="' + idx + '">' +
+        '<span class="picker-main"><span class="picker-title">' + esc(itemTitle) + '</span><span class="picker-sub">' + esc(itemSub) + '</span></span>' +
+        '<span class="picker-badge">' + esc(badge) + '</span></button>';
+    });
+    box.innerHTML = html;
+  }
+
+  function choosePickerItem(index) {
+    if (!state.picker) return;
+    var item = state.picker.items[index];
+    var kind = state.picker.kind;
+    var sel = state.selection;
+    if (!item || !sel) return;
+    if (kind === "sessions") {
+      sendToConversation(item, sel);
+    } else {
+      createNewConversationWithRole(item, sel);
+    }
+  }
+
+  // ---------- chat / steward mock ----------
+  function getAllConversations() {
+    return CONVERSATIONS.concat(state.chat.extra);
+  }
+
+  function getConversation(id) {
+    var all = getAllConversations();
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].id === id) return all[i];
+    }
+    return null;
+  }
+
+  function ensureChatInitialized() {
+    if (state.chat.initialized) return;
+    state.chat.initialized = true;
+    state.chat.tabs = ["conv-selection"];
+    state.chat.activeId = "conv-selection";
+    state.chat.threads["conv-selection"] = [
+      { role: "user", text: "选区悬浮条在滚动后偏移，怎么修？" },
+      { role: "assistant", text: "优先使用 getBoundingClientRect() 相对编辑区计算锚点，不要混用 window.scrollY。滚动时重新计算或隐藏浮层即可。" }
+    ];
+  }
+
+  function ensureStewardInitialized() {
+    if (state.steward.initialized) return;
+    state.steward.initialized = true;
+    state.steward.messages = [
+      { role: "assistant", text: "你好，我是管家 Agent。把编辑区选中的内容发给我吧。" }
+    ];
+  }
+
+  function renderConversationList() {
+    var box = $("convList");
+    var all = getAllConversations();
+    var html = "";
+    all.forEach(function (c) {
+      var active = state.chat.activeId === c.id ? " active" : "";
+      html += '<button type="button" class="conv-item' + active + '" data-conv-id="' + esc(c.id) + '">' +
+        '<span class="ci-title">' + esc(c.title) + '</span>' +
+        '<span class="ci-sub">' + esc(c.role + " · " + c.updated) + '</span></button>';
+    });
+    box.innerHTML = html;
+  }
+
+  function renderChatTabs() {
+    var box = $("chatTabs");
+    if (state.chat.tabs.length === 0) {
+      box.innerHTML = '<span class="muted small" style="padding:3px 5px">暂无打开的会话</span>';
+      return;
+    }
+    var html = "";
+    state.chat.tabs.forEach(function (id) {
+      var c = getConversation(id);
+      var title = c ? c.title : id;
+      var active = state.chat.activeId === id ? " active" : "";
+      html += '<div class="chat-tab' + active + '" data-chat-id="' + esc(id) + '" role="tab" aria-selected="' + (active ? "true" : "false") + '">' +
+        '<span class="ct-title">' + esc(title) + '</span>' +
+        '<button type="button" class="tab-close" data-close-chat="' + esc(id) + '" aria-label="关闭会话标签">&times;</button></div>';
+    });
+    box.innerHTML = html;
+  }
+
+  function isContextMessage(text) {
+    return typeof text === "string" && text.indexOf("[文件:") === 0;
+  }
+
+  function renderContextMessage(text) {
+    var nl = text.indexOf("\n");
+    var header = nl >= 0 ? text.slice(0, nl) : text;
+    var rest = nl >= 0 ? text.slice(nl + 1) : "";
+    var code = rest;
+    var lines = rest.split("\n");
+    if (lines.length >= 2 && lines[0].indexOf(FENCE) === 0) {
+      var lang = lines[0].slice(FENCE.length);
+      var end = lines.length - 1;
+      if (lines[end] === FENCE) {
+        code = lines.slice(1, end).join("\n");
+      } else {
+        code = lines.slice(1).join("\n");
+      }
+      return '<div class="ctx-head">' + esc(header) + '</div><pre class="msg-code">' + esc(code) + '</pre>';
+    }
+    return '<div class="ctx-head">' + esc(header) + '</div><pre class="msg-code">' + esc(rest) + '</pre>';
+  }
+
+  function messageBubbleHtml(msg, extraClass) {
+    var roleLabel = msg.role === "user" ? "你" : (extraClass === "steward" ? "管家 Agent" : "RoleAgent");
+    var context = msg.role === "user" && isContextMessage(msg.text);
+    var body = context ? renderContextMessage(msg.text) : esc(msg.text);
+    var bubbleClass = "bubble" + (context ? " context" : "");
+    var cursor = msg.streaming ? '<span class="stream-cursor" aria-hidden="true"></span>' : "";
+    return '<div class="msg ' + msg.role + ' ' + (extraClass || "") + '">' +
+      '<div class="msg-role">' + esc(roleLabel) + '</div>' +
+      '<div class="' + bubbleClass + '">' + body + cursor + '</div>' +
+      '</div>';
+  }
+
+  function renderChatThread() {
+    var box = $("chatThread");
+    if (!box) return;
+    var id = state.chat.activeId;
+    var thread = id ? state.chat.threads[id] : null;
+    if (!thread || thread.length === 0) {
+      box.innerHTML = '<div class="thread-empty">这个会话还没有消息。<br />在编辑区选中文本后发送过来试试。</div>';
+      return;
+    }
+    var html = "";
+    thread.forEach(function (m) { html += messageBubbleHtml(m, "chat"); });
+    box.innerHTML = html;
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function renderChatView() {
+    ensureChatInitialized();
+    renderConversationList();
+    renderChatTabs();
+    renderChatThread();
+  }
+
+  function renderStewardThread() {
+    ensureStewardInitialized();
+    var box = $("stewardThread");
+    if (!box) return;
+    var html = "";
+    state.steward.messages.forEach(function (m) { html += messageBubbleHtml(m, "steward"); });
+    box.innerHTML = html;
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function buildChatReply(conv, isNew) {
+    if (isNew) {
+      return "已在新会话中收到选区内容。这个会话已绑定当前工作目录，后面可以直接继续追问。\n\n结合选区来源，我会先确认锚点重算与边界夹紧两处，再给出具体修改建议。";
+    }
+    return "已收到选区内容，并把它带进当前对话。\n\n结合我们之前的讨论，优先检查定位函数是否在滚动后重新计算，以及悬浮层是否被容器边缘裁切；需要的话我可以继续给出修改方案。";
+  }
+
+  function openChatConversation(conv, message, isNew) {
+    ensureChatInitialized();
+    if (!state.chat.threads[conv.id]) state.chat.threads[conv.id] = [];
+    if (state.chat.tabs.indexOf(conv.id) === -1) state.chat.tabs.push(conv.id);
+    state.chat.activeId = conv.id;
+    var thread = state.chat.threads[conv.id];
+    thread.push({ role: "user", text: message });
+    var assistantMsg = { role: "assistant", text: "", streaming: true };
+    thread.push(assistantMsg);
+    setView("chat");
+    renderChatView();
+    var reply = buildChatReply(conv, isNew);
+    state.chat.stopFn = streamText(reply, function (chunk) {
+      assistantMsg.text = chunk;
+      if (state.view === "chat" && state.chat.activeId === conv.id) renderChatThread();
+    }, function () {
+      assistantMsg.streaming = false;
+      if (state.view === "chat" && state.chat.activeId === conv.id) renderChatThread();
+      logEvent("session.message persisted · " + conv.id, "muted");
+      toast(isNew ? "已在新建的 RoleAgent 对话中发送" : "已发送到 RoleAgent 对话");
+    }, { chunk: 3, speed: 18, delay: 230 });
+  }
+
+  function sendToConversation(conv, sel) {
+    var message = formatSelectionMessage(sel);
+    closeFloatingForAction();
+    ensureChatInitialized();
+    logEvent("submitTask(sessionId=" + conv.id + ", message=选区上下文)", "ok");
+    openChatConversation(conv, message, false);
+  }
+
+  function createNewConversationWithRole(role, sel) {
+    var message = formatSelectionMessage(sel);
+    closeFloatingForAction();
+    ensureChatInitialized();
+    state.chat.seq += 1;
+    var id = "conv-new-" + state.chat.seq;
+    var conv = {
+      id: id,
+      title: "选区追问 · " + role.name,
+      role: role.name,
+      updated: "刚刚",
+      workDirectoryId: "dir-nuomi",
+      workspaceId: "ws-nuomi"
+    };
+    state.chat.extra.push(conv);
+    logEvent("createConversation(workspaceId=ws-nuomi, workDirectoryId=dir-nuomi, agent=role:" + role.id + ")", "ok");
+    logEvent("submitTask(sessionId=" + id + ", message=选区上下文)", "ok");
+    openChatConversation(conv, message, true);
+  }
+
+  function handleSendSteward(sel) {
+    var message = formatSelectionMessage(sel);
+    closeFloatingForAction();
+    ensureStewardInitialized();
+    logEvent("stewardEnsureSingletonSession() → sessionId=steward-singleton", "ok");
+    logEvent("stewardSendMessage(sessionId=steward-singleton, message=选区上下文)", "ok");
+    state.steward.messages.push({ role: "user", text: message });
+    var replyMsg = { role: "assistant", text: "", streaming: true };
+    state.steward.messages.push(replyMsg);
+    setView("steward");
+    renderStewardThread();
+    var loc = sel.filePath + (sel.lines ? " L" + sel.lines.start + "–L" + sel.lines.end : "");
+    var reply = "收到编辑区选区（" + loc + "）。我已经把它放进管家会话：会先结合当前工作目录确认背景，再判断是否需要拆成任务或提醒。";
+    state.steward.stopFn = streamText(reply, function (chunk) {
+      replyMsg.text = chunk;
+      if (state.view === "steward") renderStewardThread();
+    }, function () {
+      replyMsg.streaming = false;
+      if (state.view === "steward") renderStewardThread();
+      logEvent("steward.message persisted · steward-singleton", "muted");
+      toast("已发送给管家 Agent");
+    }, { chunk: 3, speed: 18, delay: 230 });
+  }
+
+  function handleSelectionAction(action) {
+    var sel = state.selection;
+    if (!sel) return;
+    if (action === "qa") {
+      openQa(sel);
+      return;
+    }
+    if (action === "role") {
+      var list = getBoundConversations();
+      if (list.length === 0) {
+        toast("当前工作目录暂无绑定的 RoleAgent 对话，可改用「新建角色对话」");
+        logEvent("send_to_role blocked: workDirectory=dir-nuomi 无绑定会话", "warn");
+        return;
+      }
+      if (list.length === 1) {
+        sendToConversation(list[0], sel);
+      } else {
+        openPicker("sessions");
+      }
+      return;
+    }
+    if (action === "new-role") {
+      var roles = getReadyRoles();
+      if (roles.length === 0) {
+        toast("暂无可用 RoleAgent，请先在设置中绑定");
+        logEvent("createConversation blocked: 无可用 RoleAgent", "warn");
+        return;
+      }
+      if (roles.length === 1) {
+        createNewConversationWithRole(roles[0], sel);
+      } else {
+        openPicker("roles");
+      }
+      return;
+    }
+    if (action === "steward") {
+      handleSendSteward(sel);
+    }
+  }
+
+  // ---------- QA floating panel ----------
+  function getQaMemoryHits(ctx) {
+    var hits = QA_MEMORY.filter(function (m) { return !ctx || m.file === ctx.filePath; });
+    if (hits.length === 0) hits = QA_MEMORY.slice();
+    return hits.slice(0, 2);
+  }
+
+  function buildQaAnswer(question, recall, hits) {
+    var ctx = state.qa.context || { filePath: "当前文件", text: "", lines: null };
+    var loc = ctx.filePath + (ctx.lines ? "（L" + ctx.lines.start + "–L" + ctx.lines.end + "）" : "");
+    var parts = [];
+    if (recall && hits.length > 0) {
+      parts.push("根据你主动提及的编辑问答记忆：" + hits[0].summary);
+      parts.push("");
+    }
+    if (/解释|做什么|作用|原理|什么意思/.test(question)) {
+      parts.push("这段选自 " + loc + " 的代码主要负责计算选区锚点：先读取当前 Selection 的 Range，再用 getBoundingClientRect() 得到相对视口的位置，最后减去编辑区容器坐标，得到悬浮层可用的 top / left。");
+      parts.push("");
+      parts.push("关键步骤：1）确认选区非空；2）取得 Range 与边界矩形；3）转换到编辑区局部坐标；4）在选区上方渲染操作浮层。");
+    } else if (/问题|风险|bug|优化|改进|注意|审查/.test(question)) {
+      parts.push("这段选区有两个值得注意的点：");
+      parts.push("1. 如果编辑区或页面发生滚动、缩放，缓存的 rect 会过期，悬浮条需要重新计算，否则会偏离选区。");
+      parts.push("2. 当选区靠近编辑区顶部或左右边缘时，需要翻转/夹紧浮层位置，并为箭头保留安全边距。");
+      parts.push("");
+      parts.push("建议把定位逻辑封装为可复用的 position 函数，在 selectionchange / scroll / resize 后统一重算。");
+    } else {
+      parts.push("已收到你对 " + loc + " 这段选中内容的提问。结合选区看，它属于选区定位与悬浮层渲染链路的一部分。");
+      parts.push("");
+      parts.push("如果你愿意，可以继续具体问某一行、某个 API，或让我检查边界条件下的行为。");
+    }
+    if (recall && hits.length > 0) {
+      parts.push("");
+      parts.push("（已引用 " + hits.length + " 条历史编辑问答记忆；未写入普通对话历史。）");
+    }
+    return parts.join("\n");
+  }
+
+  function renderQaContext() {
+    var box = $("qaContext");
+    var ctx = state.qa.context;
+    if (!ctx) { box.innerHTML = ""; return; }
+    box.classList.toggle("collapsed", state.qa.contextCollapsed);
+    var lines = ctx.lines ? "L" + ctx.lines.start + "–L" + ctx.lines.end : "所选文本";
+    var html = '<div class="qa-context-meta"><span class="mono">' + esc(ctx.filePath) + '</span><span>· ' + esc(lines) + '</span><span class="qa-context-spacer"></span><button type="button" class="link-btn" data-toggle-context>' + (state.qa.contextCollapsed ? "展开" : "收起") + '</button></div>';
+    if (!state.qa.contextCollapsed) {
+      html += '<pre class="qa-snippet">' + esc(ctx.text) + '</pre>';
+    }
+    box.innerHTML = html;
+  }
+
+  function renderQaMessages() {
+    var box = $("qaMessages");
+    if (!box) return;
+    if (state.qa.messages.length === 0) {
+      if (!state.qaConfigured) {
+        box.innerHTML = '<div class="qa-empty"><div class="qa-empty-icon">?</div><div class="qa-empty-title">尚未配置编辑问答 Agent</div><p>编辑问答使用独立的问答 Agent，不进入对话列表与历史。请先在设置里绑定 Provider 模型或 CLI AgentProfile。</p><button type="button" class="btn primary" id="qaEmptyConfig">配置编辑问答 Agent</button></div>';
+      } else {
+        box.innerHTML = '<div class="qa-empty"><div class="qa-empty-icon">?</div><div class="qa-empty-title">围绕这段选区提问</div><p>问答只留在当前编辑 Tab 的浮窗里，不进入对话列表与历史。默认不召回历史问答记忆，只有你主动提及时才检索。</p><div class="qa-suggestions"><button type="button" data-suggestion="解释这段代码">解释这段代码</button><button type="button" data-suggestion="这段代码有什么潜在问题？">这段有什么潜在问题？</button><button type="button" data-suggestion="它和上下文如何配合？">它和上下文如何配合？</button></div></div>';
+      }
+      box.scrollTop = 0;
+      return;
+    }
+    var html = "";
+    state.qa.messages.forEach(function (m) {
+      if (m.role === "user") {
+        html += '<div class="qa-msg user"><div class="qa-bubble">' + esc(m.text) + '</div><div class="qa-msg-meta">你</div></div>';
+      } else {
+        if (typeof m.recalled === "number") {
+          html += '<div class="qa-recall-note">已检索编辑问答记忆 · ' + m.recalled + ' 条（用户主动提及）</div>';
+        }
+        html += '<div class="qa-msg assistant"><div class="qa-bubble">' + esc(m.text) + (m.streaming ? '<span class="stream-cursor" aria-hidden="true"></span>' : '') + '</div><div class="qa-msg-meta">' +
+          (m.streaming ? "正在回答…" : "") +
+          (m.memorySaved ? '<span class="qa-memory-saved">' + (m.partial ? "已停止 · 已回答部分已沉淀" : "已沉淀到编辑问答记忆") + '</span>' : "") +
+          '</div></div>';
+      }
+    });
+    box.innerHTML = html;
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function updateQaComposer() {
+    var input = $("qaInput");
+    var send = $("qaSendBtn");
+    var toggle = $("qaRecallToggle");
+    var label = $("qaRecallLabel");
+    var hint = $("qaMemoryHint");
+    if (!input || !send || !toggle || !label || !hint) return;
+    var configured = state.qaConfigured;
+    var streaming = state.qa.streaming;
+    input.disabled = !configured || streaming;
+    input.placeholder = configured
+      ? "针对选中文本提问…（Enter 发送，Shift+Enter 换行）"
+      : "请先配置编辑问答 Agent";
+    if (streaming) {
+      send.textContent = "停止";
+      send.classList.add("stop");
+      send.disabled = false;
+    } else {
+      send.textContent = "发送";
+      send.classList.remove("stop");
+      send.disabled = !configured;
+    }
+    toggle.disabled = !configured || streaming;
+    toggle.setAttribute("aria-pressed", state.qa.recall ? "true" : "false");
+    toggle.classList.toggle("on", state.qa.recall);
+    toggle.innerHTML = SVG_MEMORY + ' <span id="qaRecallLabel">引用历史问答：' + (state.qa.recall ? "开" : "关") + '</span>';
+    hint.textContent = state.qa.recall ? "下一问将检索历史问答" : "默认不召回";
+  }
+
+  function renderQaPanel() {
+    var panel = $("qaPanel");
+    if (!panel) return;
+    if (!state.qa.open) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+    var badge = $("qaAgentBadge");
+    if (state.qaConfigured) {
+      badge.textContent = state.qaAgent.label;
+      badge.className = "qa-badge ok";
+    } else {
+      badge.textContent = "未配置";
+      badge.className = "qa-badge warn";
+    }
+    renderQaContext();
+    renderQaMessages();
+    updateQaComposer();
+  }
+
+  function positionQaPanel() {
+    var panel = $("qaPanel");
+    if (!panel || panel.classList.contains("hidden")) return;
+    var host = $("editor-column").getBoundingClientRect();
+    var panelRect = panel.getBoundingClientRect();
+    var width = panelRect.width || 420;
+    var height = panelRect.height || 480;
+    var anchor = state.qa.anchorRect;
+    var left, top;
+    if (!anchor) {
+      left = host.left + Math.max(10, (host.width - width) / 2);
+      top = host.top + Math.max(10, (host.height - height) / 2);
+    } else {
+      left = anchor.left + anchor.width / 2 - width / 2;
+      left = clamp(left, host.left + 10, host.right - width - 10);
+      var gap = 12;
+      top = anchor.top - height - gap;
+      if (top < host.top + 10) {
+        var below = anchor.bottom + gap;
+        if (below + height <= host.bottom - 10) {
+          top = below;
+        } else {
+          top = clamp(anchor.top - 24, host.top + 10, host.bottom - height - 10);
+        }
+      }
+    }
+    panel.style.left = Math.round(left) + "px";
+    panel.style.top = Math.round(top) + "px";
+  }
+
+  function openQa(sel) {
+    if (state.qa.stopFn) {
+      state.qa.stopFn.cancel();
+      state.qa.stopFn = null;
+    }
+    hideSelectionFloating(true);
+    clearBrowserSelection();
+    state.qa.open = true;
+    state.qa.context = {
+      text: sel.text,
+      filePath: sel.filePath,
+      language: sel.language,
+      lines: sel.lines ? { start: sel.lines.start, end: sel.lines.end } : null,
+      surface: sel.surface
+    };
+    state.qa.messages = [];
+    state.qa.recall = false;
+    state.qa.streaming = false;
+    state.qa.contextCollapsed = false;
+    state.qa.exchangeCount = 0;
+    state.qa.anchorRect = { top: sel.rect.top, left: sel.rect.left, right: sel.rect.right, bottom: sel.rect.bottom, width: sel.rect.width, height: sel.rect.height };
+    renderQaPanel();
+    positionQaPanel();
+    logEvent("打开编辑问答 · 临时线程；不写 sessions / events / 对话列表", "accent");
+    if (state.qaConfigured) {
+      setTimeout(function () {
+        var input = $("qaInput");
+        if (input && !input.disabled) input.focus();
+      }, 25);
+    }
+  }
+
+  function closeQa(silent) {
+    if (!state.qa.open) return;
+    if (state.qa.stopFn) {
+      state.qa.stopFn.cancel();
+      state.qa.stopFn = null;
+    }
+    state.qa.open = false;
+    state.qa.streaming = false;
+    state.qa.messages = [];
+    state.qa.context = null;
+    state.qa.recall = false;
+    state.qa.anchorRect = null;
+    state.qa.contextCollapsed = false;
+    state.qa.exchangeCount = 0;
+    var panel = $("qaPanel");
+    if (panel) panel.classList.add("hidden");
+    if (!silent) logEvent("关闭编辑问答窗口 → 临时线程丢弃（编辑问答记忆仍保留）", "muted");
+  }
+
+  function sendQaQuestion(raw) {
+    if (!state.qaConfigured || state.qa.streaming) return;
+    var text = String(raw || "").trim();
+    if (!text) return;
+    var explicitRecall = state.qa.recall || /(之前问过|历史问答|回忆|上次问|以前问|记得.*问)/.test(text);
+    var hits = explicitRecall ? getQaMemoryHits(state.qa.context) : [];
+    if (explicitRecall) {
+      logEvent("memory.recall(kind=editor_qa, workspace=ws-nuomi) → " + hits.length + " 条（用户主动提及）", "ok");
+    } else {
+      logEvent("memory.recall skipped（默认不召回，用户未主动提及）", "muted");
+    }
+    var answer = buildQaAnswer(text, explicitRecall, hits);
+    state.qa.messages.push({ role: "user", text: text });
+    var assistantMsg = { role: "assistant", text: "", streaming: true, recalled: explicitRecall ? hits.length : null, memorySaved: false, partial: false };
+    state.qa.messages.push(assistantMsg);
+    var input = $("qaInput");
+    if (input) input.value = "";
+    state.qa.streaming = true;
+    updateQaComposer();
+    renderQaMessages();
+    state.qa.stopFn = streamText(answer, function (chunk) {
+      assistantMsg.text = chunk;
+      renderQaMessages();
+    }, function (stoppedEarly) {
+      assistantMsg.streaming = false;
+      assistantMsg.memorySaved = true;
+      assistantMsg.partial = stoppedEarly;
+      state.qa.streaming = false;
+      state.qa.stopFn = null;
+      state.qa.exchangeCount += 1;
+      renderQaMessages();
+      updateQaComposer();
+      logEvent("问答完成 → memory.insert(kind=editor_qa, scope=project, role=role_editor_qa_main, workspace=ws-nuomi)", "ok");
+      toast(stoppedEarly ? "已停止回答；已回答内容已沉淀到编辑问答记忆" : "本轮问答已沉淀到编辑问答记忆");
+    }, { chunk: 3, speed: 18, delay: 160 });
+  }
+
+  function stopQaStream() {
+    if (state.qa.stopFn) {
+      state.qa.stopFn.stop();
+    }
+  }
+
+  // ---------- settings ----------
+  function syncSettingsForm() {
+    var mode = state.qaAgent.mode || "provider";
+    state.settingsDraftMode = mode;
+    var segs = document.querySelectorAll("#settingsModal .segmented button");
+    for (var i = 0; i < segs.length; i++) {
+      segs[i].classList.toggle("active", segs[i].getAttribute("data-mode") === mode);
+    }
+    $("settingsProviderRow").classList.toggle("hidden", mode !== "provider");
+    $("settingsCliRow").classList.toggle("hidden", mode !== "cli");
+    if (state.qaAgent.providerValue) $("qaProviderSelect").value = state.qaAgent.providerValue;
+    if (state.qaAgent.cliValue) $("qaCliSelect").value = state.qaAgent.cliValue;
+  }
+
+  function openSettings() {
+    syncSettingsForm();
+    $("settingsModal").classList.remove("hidden");
+    logEvent("打开设置 · 编辑问答 Agent", "muted");
+    setTimeout(function () {
+      var target = state.settingsDraftMode === "provider" ? $("qaProviderSelect") : $("qaCliSelect");
+      if (target && target.focus) target.focus();
+    }, 25);
+  }
+
+  function closeSettings() {
+    $("settingsModal").classList.add("hidden");
+  }
+
+  function saveSettings() {
+    var mode = state.settingsDraftMode;
+    var providerValue = $("qaProviderSelect").value;
+    var cliValue = $("qaCliSelect").value;
+    var label;
+    if (mode === "provider") {
+      var parts = providerValue.split("|");
+      label = "Provider · " + (parts[1] || providerValue);
+    } else {
+      label = "CLI · " + cliValue;
+    }
+    state.qaAgent = { mode: mode, providerValue: providerValue, cliValue: cliValue, label: label };
+    state.qaConfigured = true;
+    $("scenarioQa").value = "configured";
+    closeSettings();
+    var badge = $("qaAgentBadge");
+    if (badge) { badge.textContent = state.qaAgent.label; badge.className = "qa-badge ok"; }
+    if (state.qa.open) renderQaPanel();
+    logEvent("editorQa.configure(mode=" + mode + ", agent=" + label + ") → 已保存", "ok");
+    toast("已保存编辑问答 Agent 配置");
+    if (state.qa.open && state.qaConfigured) {
+      setTimeout(function () {
+        var input = $("qaInput");
+        if (input && !input.disabled) input.focus();
+      }, 25);
+    }
+  }
+
+  // ---------- view switching ----------
+  function setView(view) {
+    state.view = view;
+    $("view-editor").classList.toggle("hidden", view !== "workbench");
+    $("view-chat").classList.toggle("hidden", view !== "chat");
+    $("view-steward").classList.toggle("hidden", view !== "steward");
+    var navs = document.querySelectorAll("[data-nav]");
+    for (var i = 0; i < navs.length; i++) {
+      var active = navs[i].getAttribute("data-nav") === view;
+      navs[i].classList.toggle("active", active);
+      if (active) navs[i].setAttribute("aria-current", "page");
+      else navs[i].removeAttribute("aria-current");
+    }
+    if (view !== "workbench") {
+      hideSelectionFloating(true);
+      $("qaPanel").classList.add("hidden");
+    }
+    if (view === "chat") {
+      ensureChatInitialized();
+      renderChatView();
+    } else if (view === "steward") {
+      ensureStewardInitialized();
+      renderStewardThread();
+    } else if (view === "workbench" && state.qa.open) {
+      renderQaPanel();
+      positionQaPanel();
+    }
+  }
+
+  function setActiveFile(key) {
+    if (!FILES[key]) return;
+    state.activeFile = key;
+    if (state.qa.open) closeQa(true);
+    hideSelectionFloating(true);
+    clearBrowserSelection();
+    var tabs = document.querySelectorAll("#fileTabs .ftab");
+    for (var i = 0; i < tabs.length; i++) {
+      var active = tabs[i].getAttribute("data-file") === key;
+      tabs[i].classList.toggle("active", active);
+      tabs[i].setAttribute("aria-selected", active ? "true" : "false");
+    }
+    var ts = key === "ts";
+    $("codePane").classList.toggle("hidden", !ts);
+    $("mdPane").classList.toggle("hidden", ts);
+    $("breadcrumbFile").textContent = FILES[key].label;
+    $("statusPath").textContent = FILES[key].path;
+    $("statusLang").textContent = FILES[key].langLabel;
+    var treeRows = document.querySelectorAll(".tree-row[data-open-file]");
+    for (var j = 0; j < treeRows.length; j++) {
+      treeRows[j].classList.toggle("selected", treeRows[j].getAttribute("data-open-file") === key);
+    }
+  }
+
+  // ---------- events ----------
+  function bindEvents() {
+    $("themeSelect").addEventListener("change", function () {
+      var v = this.value;
+      document.documentElement.setAttribute("data-theme", v);
+      document.documentElement.classList.toggle("dark", v === "chalkboard-dark" || v === "high-contrast");
+    });
+
+    var navs = document.querySelectorAll("[data-nav]");
+    for (var i = 0; i < navs.length; i++) {
+      navs[i].addEventListener("click", function () {
+        var view = this.getAttribute("data-nav");
+        if (view === "chat") setView("chat");
+        else if (view === "steward") setView("steward");
+        else setView("workbench");
+      });
+    }
+
+    $("scenarioConversations").addEventListener("change", function () {
+      state.scenario = this.value;
+      var labels = { multi: "多个（2）", single: "单个（1）", none: "无匹配（0）" };
+      logEvent("演示场景：绑定当前目录的会话 = " + labels[state.scenario], "muted");
+      if (!state.picker && !$("selectionFloating").classList.contains("hidden")) {
+        updateSelectionBarState();
+        positionSelectionFloating();
+      }
+    });
+    $("scenarioRoles").addEventListener("change", function () {
+      state.rolesScenario = this.value;
+      logEvent("演示场景：可用 RoleAgent = " + (this.value === "single" ? "单个（1）" : "多个（3）"), "muted");
+    });
+    $("scenarioQa").addEventListener("change", function () {
+      state.qaConfigured = this.value === "configured";
+      if (!state.qaConfigured && state.qa.stopFn) {
+        state.qa.stopFn.cancel();
+        state.qa.stopFn = null;
+        state.qa.streaming = false;
+      }
+      if (state.qa.open) {
+        renderQaPanel();
+        updateQaComposer();
+      }
+      logEvent("演示场景：编辑问答 Agent = " + (state.qaConfigured ? "已配置（" + state.qaAgent.label + "）" : "未配置"), "muted");
+    });
+
+    $("btnSelectSample").addEventListener("click", function () {
+      selectSampleText();
+    });
+    $("btnClearSelection").addEventListener("click", function () {
+      clearSelection();
+      logEvent("已清除选区与悬浮条", "muted");
+    });
+    $("btnOpenSettings").addEventListener("click", function () {
+      openSettings();
+    });
+    $("btnResetDemo").addEventListener("click", function () {
+      window.location.reload();
+    });
+
+    var fileTabs = document.querySelectorAll("#fileTabs .ftab");
+    for (var f = 0; f < fileTabs.length; f++) {
+      fileTabs[f].addEventListener("click", function () {
+        setActiveFile(this.getAttribute("data-file"));
+      });
+    }
+    var treeRows = document.querySelectorAll(".tree-row[data-open-file]");
+    for (var t = 0; t < treeRows.length; t++) {
+      treeRows[t].addEventListener("click", function () {
+        setActiveFile(this.getAttribute("data-open-file"));
+      });
+    }
+
+    var logToggle = $("logToggle");
+    logToggle.addEventListener("click", function () {
+      var collapsed = $("logbar").classList.toggle("collapsed");
+      logToggle.textContent = collapsed ? "展开" : "收起";
+      logToggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    });
+
+    // Selection floating: keep browser selection on pointer down inside the card.
+    $("selectionFloating").addEventListener("mousedown", function (e) {
+      e.preventDefault();
+    });
+    $("selectionFloating").addEventListener("click", function (e) {
+      var target = e.target;
+      if (!target || !target.closest) return;
+      if (target.closest("[data-picker-back]")) {
+        backFromPicker();
+        return;
+      }
+      var pickerItem = target.closest(".picker-item");
+      if (pickerItem) {
+        var idx = Number(pickerItem.getAttribute("data-picker-index"));
+        if (!isNaN(idx)) choosePickerItem(idx);
+        return;
+      }
+      var actionBtn = target.closest("[data-action]");
+      if (actionBtn) {
+        handleSelectionAction(actionBtn.getAttribute("data-action"));
+      }
+    });
+
+    // QA panel events
+    $("qaPanel").addEventListener("click", function (e) {
+      var target = e.target;
+      if (!target || !target.closest) return;
+      if (target.closest("#qaCloseBtn")) { closeQa(); return; }
+      if (target.closest("#qaSettingsBtn")) { openSettings(); return; }
+      if (target.closest("[data-toggle-context]")) {
+        state.qa.contextCollapsed = !state.qa.contextCollapsed;
+        renderQaContext();
+        return;
+      }
+      var sug = target.closest("[data-suggestion]");
+      if (sug) {
+        sendQaQuestion(sug.getAttribute("data-suggestion"));
+        return;
+      }
+      if (target.closest("#qaEmptyConfig")) {
+        openSettings();
+        return;
+      }
+    });
+    $("qaSendBtn").addEventListener("click", function () {
+      if (state.qa.streaming) {
+        stopQaStream();
+        return;
+      }
+      sendQaQuestion($("qaInput").value);
+    });
+    $("qaRecallToggle").addEventListener("click", function () {
+      if (this.disabled) return;
+      state.qa.recall = !state.qa.recall;
+      updateQaComposer();
+      logEvent("引用历史问答：" + (state.qa.recall ? "开（下一次提问将检索历史问答记忆）" : "关（默认不召回）"), "muted");
+    });
+    $("qaInput").addEventListener("keydown", function (e) {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        if (!state.qa.streaming && state.qaConfigured) sendQaQuestion($("qaInput").value);
+      }
+    });
+    $("qaInput").addEventListener("input", function () {
+      this.style.height = "auto";
+      this.style.height = Math.min(96, Math.max(42, this.scrollHeight)) + "px";
+    });
+
+    // Chat / steward mock events
+    $("chatTabs").addEventListener("click", function (e) {
+      var target = e.target;
+      if (!target || !target.closest) return;
+      var closeBtn = target.closest("[data-close-chat]");
+      if (closeBtn) {
+        var closeId = closeBtn.getAttribute("data-close-chat");
+        var idx = state.chat.tabs.indexOf(closeId);
+        if (idx >= 0) {
+          state.chat.tabs.splice(idx, 1);
+          if (state.chat.activeId === closeId) {
+            state.chat.activeId = state.chat.tabs[idx] || state.chat.tabs[idx - 1] || null;
+          }
+          renderChatView();
+        }
+        return;
+      }
+      var tab = target.closest("[data-chat-id]");
+      if (tab) {
+        state.chat.activeId = tab.getAttribute("data-chat-id");
+        renderChatView();
+      }
+    });
+    $("convList").addEventListener("click", function (e) {
+      var target = e.target;
+      if (!target || !target.closest) return;
+      var item = target.closest("[data-conv-id]");
+      if (!item) return;
+      var id = item.getAttribute("data-conv-id");
+      if (state.chat.tabs.indexOf(id) === -1) state.chat.tabs.push(id);
+      state.chat.activeId = id;
+      renderChatView();
+    });
+
+    // Settings modal events
+    $("settingsModal").addEventListener("pointerdown", function (e) {
+      if (e.target === this) closeSettings();
+    });
+    var segs = document.querySelectorAll("#settingsModal .segmented button");
+    for (var s = 0; s < segs.length; s++) {
+      segs[s].addEventListener("click", function () {
+        state.settingsDraftMode = this.getAttribute("data-mode");
+        for (var k = 0; k < segs.length; k++) segs[k].classList.toggle("active", segs[k] === this);
+        $("settingsProviderRow").classList.toggle("hidden", state.settingsDraftMode !== "provider");
+        $("settingsCliRow").classList.toggle("hidden", state.settingsDraftMode !== "cli");
+      });
+    }
+    $("settingsClose").addEventListener("click", closeSettings);
+    $("settingsCancel").addEventListener("click", closeSettings);
+    $("settingsSave").addEventListener("click", saveSettings);
+
+    // Selection observers
+    document.addEventListener("selectionchange", function () {
+      if (state.suppressSelectionSync) return;
+      if (state.picker) return;
+      scheduleSelectionUpdate();
+    });
+    document.addEventListener("mouseup", function (e) {
+      var target = e.target;
+      if (target && target.closest && target.closest("#selectionFloating, #qaPanel, #settingsModal")) return;
+      scheduleSelectionUpdate();
+    });
+    document.addEventListener("keyup", function (e) {
+      if (e.key && (e.key.indexOf("Arrow") === 0 || e.key === "Shift")) scheduleSelectionUpdate();
+    });
+    document.addEventListener("pointerdown", function (e) {
+      var target = e.target;
+      if ($("selectionFloating").classList.contains("hidden")) return;
+      if (target && target.closest && target.closest("#selectionFloating")) return;
+      hideSelectionFloating(true);
+    });
+    $("codePane").addEventListener("scroll", function () { hideSelectionFloating(true); });
+    $("mdPane").addEventListener("scroll", function () { hideSelectionFloating(true); });
+    window.addEventListener("resize", function () {
+      hideSelectionFloating(true);
+      if (state.qa.open) positionQaPanel();
+    });
+
+    // Global keyboard handling
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") {
+        if (!$("settingsModal").classList.contains("hidden")) {
+          e.preventDefault();
+          closeSettings();
+          return;
+        }
+        if (state.picker) {
+          e.preventDefault();
+          backFromPicker();
+          return;
+        }
+        if (!$("selectionFloating").classList.contains("hidden")) {
+          e.preventDefault();
+          hideSelectionFloating(true);
+          return;
+        }
+        if (state.qa.open) {
+          e.preventDefault();
+          closeQa();
+          return;
+        }
+      }
+      if (!$("settingsModal").classList.contains("hidden")) return;
+      var ae = document.activeElement;
+      var inTyping = ae && (ae.tagName === "TEXTAREA" || ae.tagName === "INPUT" || ae.tagName === "SELECT" || (ae.closest && ae.closest("#qaPanel")));
+      if (inTyping) return;
+
+      if (state.picker) {
+        if (ae && ae.closest && ae.closest("#selectionFloating") && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+          var items = Array.prototype.slice.call($("selectionPicker").querySelectorAll(".picker-item"));
+          if (!items.length) return;
+          e.preventDefault();
+          var cur = items.indexOf(document.activeElement);
+          if (cur < 0) cur = -1;
+          var next = e.key === "ArrowDown" ? (cur + 1) % items.length : (cur <= 0 ? items.length - 1 : cur - 1);
+          state.picker.index = next;
+          items.forEach(function (it, idx) { it.classList.toggle("active", idx === next); });
+          items[next].focus({ preventScroll: true });
+        }
+        return;
+      }
+
+      if (!$("selectionFloating").classList.contains("hidden")) {
+        var inBar = ae && ae.closest && ae.closest("#selectionFloating");
+        if (!inBar && e.key === "Tab" && !e.shiftKey) {
+          var firstBtn = $("selectionRow").querySelector(".selection-btn:not(.is-disabled)");
+          if (firstBtn) {
+            e.preventDefault();
+            firstBtn.focus({ preventScroll: true });
+          }
+          return;
+        }
+        if (inBar && (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "ArrowUp")) {
+          var btns = Array.prototype.slice.call($("selectionRow").querySelectorAll(".selection-btn:not(.is-disabled)"));
+          if (!btns.length) return;
+          e.preventDefault();
+          var bcur = btns.indexOf(document.activeElement);
+          if (bcur < 0) bcur = 0;
+          var bnext;
+          if (e.key === "ArrowRight" || e.key === "ArrowDown") bnext = (bcur + 1) % btns.length;
+          else bnext = (bcur - 1 + btns.length) % btns.length;
+          btns[bnext].focus({ preventScroll: true });
+        }
+      }
+    });
+  }
+
+  function init() {
+    bindEvents();
+    logEvent("原型已加载：可直接拖选编辑区文本，或点击「选中示例文本」。", "accent");
+    setTimeout(function () {
+      selectSampleText();
+    }, 180);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
+</script>
+</body>
+</html>

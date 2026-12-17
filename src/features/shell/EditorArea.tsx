@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import { ipc } from "../../lib/ipc/client";
@@ -24,6 +24,7 @@ import { WorkspaceListDialog } from "./WorkspaceListDialog";
 import { RunEntryButtons } from "./run/RunEntryButtons";
 import { RunStatusBar } from "./run/RunStatusBar";
 import { RightPanelDock } from "./RightPanelDock";
+import { EditorSelectionHost } from "../editor-selection/EditorSelectionHost";
 import { PanelResizer } from "../../components/ui/PanelResizer";
 import {
   useUiStore,
@@ -118,6 +119,7 @@ export function EditorArea({ workspaceId }: { workspaceId: string }): ReactNode 
   // via uiStore.rightPanel and persisted to localStorage.
   const rightPanel = useUiStore((s) => s.rightPanel);
   const setRightPanel = useUiStore((s) => s.setRightPanel);
+  const editorColumnRef = useRef<HTMLDivElement | null>(null);
 
   return (
     <section aria-label={t("files.treeLabel")} className="flex h-full min-h-0 flex-1 flex-col bg-surface-raised">
@@ -128,25 +130,27 @@ export function EditorArea({ workspaceId }: { workspaceId: string }): ReactNode 
         {/* Editor column: Monaco header/body/status live inside MonacoTab;
         the column itself never scrolls (Monaco owns its own viewport).
         Overlays (extension floating panels) anchor here. */}
-        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-          {activeTempEntry !== null ? (
-            <EditableTempFileTab
-              key={`${activeTempEntry.absPath}:${activeTempEntry.language ?? languageForPath(activeTempEntry.name)}:${isLspLanguage(activeTempEntry.language ?? languageForPath(activeTempEntry.name)) ? "lsp" : "plain"}`}
-              entry={activeTempEntry}
-            />
-          ) : tempFileTab !== null ? (
-            <TempFileTab />
-          ) : activeFile !== null && openFiles.includes(activeFile) ? (
-            <MonacoTab
-              key={`${workspaceId}:${activeFile}:${languageForPath(activeFile)}:${isLspLanguage(languageForPath(activeFile)) ? "lsp" : "plain"}`}
-              path={activeFile}
-              workspaceId={workspaceId}
-            />
-          ) : (
-            <div className="flex min-h-0 flex-1 items-center justify-center p-6 text-sm text-ink-muted">
-              {t("editor.openFileHint")}
-            </div>
-          )}
+        <div ref={editorColumnRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          <EditorSelectionHost workspaceId={workspaceId} editorColumnRef={editorColumnRef}>
+            {activeTempEntry !== null ? (
+              <EditableTempFileTab
+                key={`${activeTempEntry.absPath}:${activeTempEntry.language ?? languageForPath(activeTempEntry.name)}:${isLspLanguage(activeTempEntry.language ?? languageForPath(activeTempEntry.name)) ? "lsp" : "plain"}`}
+                entry={activeTempEntry}
+              />
+            ) : tempFileTab !== null ? (
+              <TempFileTab />
+            ) : activeFile !== null && openFiles.includes(activeFile) ? (
+              <MonacoTab
+                key={`${workspaceId}:${activeFile}:${languageForPath(activeFile)}:${isLspLanguage(languageForPath(activeFile)) ? "lsp" : "plain"}`}
+                path={activeFile}
+                workspaceId={workspaceId}
+              />
+            ) : (
+              <div className="flex min-h-0 flex-1 items-center justify-center p-6 text-sm text-ink-muted">
+                {t("editor.openFileHint")}
+              </div>
+            )}
+          </EditorSelectionHost>
           {getOverlays().map(({ overlay }) => (
             <overlay.Component key={overlay.id} />
           ))}

@@ -40,6 +40,7 @@ import {
 } from "../../lib/editor-ext/indexer/workspace-index";
 import { defineNuomiThemes, monacoThemeFor } from "./monacoThemes";
 import { languageForPath } from "./editorLanguage";
+import { useMonacoSelectionReporter } from "../editor-selection/useMonacoSelectionReporter";
 
 // Self-hosted Monaco: bundle the editor locally instead of the default CDN
 // loader so the desktop app works fully offline. The setup module is pulled
@@ -206,6 +207,12 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
   const [mdSourceMode, setMdSourceMode] = useState(false);
   const wysiwygActive = wysiwyg !== null && !mdSourceMode;
   const language = languageForPath(path);
+  useMonacoSelectionReporter(
+    editorApi?.editor ?? null,
+    "monaco:" + effectivePath,
+    effectivePath,
+    language,
+  );
   // LSP status element for the bottom status row (per-tab: this file's
   // language server status + $/progress percentage).
   // Plugin symbol providers fill their cache asynchronously (ADR 0010); the
@@ -707,6 +714,9 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
         {previewNode !== null && (
           <div
             ref={previewRef}
+            data-editor-selection-surface="preview"
+            data-selection-file={effectivePath}
+            data-selection-language={language}
             onContextMenu={(event) => {
               event.preventDefault();
               const selection = window.getSelection();

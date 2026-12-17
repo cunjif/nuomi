@@ -36,6 +36,7 @@ fn is_session_topic(topic: &str) -> bool {
         || topic.starts_with("tool.")
         || topic.starts_with("hook.")
         || topic.starts_with("steward.")
+        || topic.starts_with("editor_qa.")
 }
 
 /// Global structured topics (ADR-0002 namespace 2).
@@ -99,6 +100,16 @@ mod tests {
             ("tool.call", Some("s1"), "event://session/s1"),
             ("hook.pre_tool_call", Some("s2"), "event://session/s2"),
             ("steward.delta", Some("s1"), "event://session/s1"),
+            (
+                "editor_qa.delta",
+                Some("qa-thread-1"),
+                "event://session/qa-thread-1",
+            ),
+            (
+                "editor_qa.done",
+                Some("qa-thread-1"),
+                "event://session/qa-thread-1",
+            ),
             ("session.cancelled", Some("s1"), "event://session/s1"),
             ("task.status_changed", None, "event://domain"),
             ("run.state_changed", None, "event://domain"),

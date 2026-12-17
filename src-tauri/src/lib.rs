@@ -47,6 +47,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         tauri_cmds::list_rollback_points,
         tauri_cmds::submit_task,
         tauri_cmds::ask_side_question,
+        tauri_cmds::ask_editor_question,
+        tauri_cmds::cancel_editor_question,
         tauri_cmds::steer_session,
         tauri_cmds::enqueue_message,
         tauri_cmds::list_message_queue,

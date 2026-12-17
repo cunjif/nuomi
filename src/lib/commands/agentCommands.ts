@@ -3,7 +3,7 @@
  */
 import type { CommandSuggestion } from "./commandTypes";
 import type { SlashCommand } from "./registry";
-import { isRoleReady } from "../conversation/roleReady";
+import { isSelectableRoleAgent } from "../conversation/roleReady";
 
 export const agentCommands: SlashCommand[] = [
   {
@@ -15,7 +15,7 @@ export const agentCommands: SlashCommand[] = [
     keywords: ["switch", "切换", "智能体"],
     async suggest(ctx) {
       const roles = await ctx.ipc.listRoles();
-      return roles.filter(isRoleReady).map<CommandSuggestion>((r) => ({
+      return roles.filter(isSelectableRoleAgent).map<CommandSuggestion>((r) => ({
         label: r.name,
         value: `role:${r.id}`,
         description: r.builtin ? "builtin" : undefined,
@@ -30,7 +30,7 @@ export const agentCommands: SlashCommand[] = [
         return;
       }
       const roles = await ctx.ipc.listRoles();
-      const readyRoles = roles.filter(isRoleReady);
+      const readyRoles = roles.filter(isSelectableRoleAgent);
       const match = readyRoles.find((r) => `role:${r.id}` === trimmed || r.name === trimmed);
       if (!match) {
         throw new Error(ctx.t("commands.agentNotFound", { name: trimmed }));

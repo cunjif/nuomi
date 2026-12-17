@@ -281,9 +281,11 @@ mod tests {
             (second.inserted, second.updated, second.skipped),
             (0, PRESET_ROLES.len(), 0)
         );
+        // +6 builtin
+        // migration roles (steward main + team seeds) + 1 hidden Editor QA role.
         assert_eq!(
             repos::roles::count(&conn).unwrap() as usize,
-            PRESET_ROLES.len() + 6
+            PRESET_ROLES.len() + 7
         );
 
         // Builtin refresh preserves a user-set provider binding.

@@ -93,7 +93,10 @@ pub fn route(conn: &mut Connection, request: &RouteRequest) -> Result<RouteOutco
     migrations::run(conn)?;
     let rules = load_routing_rules(conn)?;
     let providers = repos::providers::list_providers(conn)?;
-    let roles = repos::roles::list(conn)?;
+    let roles: Vec<_> = repos::roles::list(conn)?
+        .into_iter()
+        .filter(|role| !crate::services::is_hidden_infrastructure_role(&role.id))
+        .collect();
     route_catalog(conn, request, &rules, &providers, &roles)
 }
 

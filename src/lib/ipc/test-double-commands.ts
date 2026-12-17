@@ -18,6 +18,7 @@ import type {
   DevTeamDto,
   EvolutionDataPoolDto,
   EvolutionTaskDto,
+  EditorQaRequestDto,
   EvolutionCycleDto,
   EvolutionArtifactDto,
   CycleDetailDto,
@@ -263,6 +264,16 @@ export function testDoubleCommands(): CommandSet {
         usage: null,
         cliSessionId: null,
       });
+    },
+    async askEditorQuestion(request: EditorQaRequestDto) {
+      return ok({
+        answer: `编辑问答：${request.question}`,
+        recalled: request.explicitRecall ? 1 : 0,
+        memorySaved: true,
+      });
+    },
+    async cancelEditorQuestion(_requestId) {
+      return ok(true);
     },
     async steerSession(_sessionId, _text, _expectedTurnId) {
       return ok({ disposition: "queued", reason: "no_active_turn", turnId: null });

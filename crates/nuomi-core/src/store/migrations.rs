@@ -465,6 +465,14 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
             "/../../migrations/0058_drop_steward_ai_online_authorized.sql"
         )),
     ),
+    (
+        59,
+        "0059_editor_selection_ai",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../migrations/0059_editor_selection_ai.sql"
+        )),
+    ),
 ];
 
 /// Applies all pending migrations inside transactions, updating `user_version`.

@@ -208,6 +208,27 @@ export function ChatView(): ReactNode {
     onError: (e) => toast.error(`${t("chat.sendFailed")}: ${describeError(e)}`),
   });
   const isAgentBusy = submitMut.isPending || (queueQuery.data?.length ?? 0) > 0;
+  const pendingSessionSend = useUiStore((s) => s.pendingSessionSend);
+
+  // Editor Tab selection action: the layer queues the message and selects
+  // the session; consume it once here and reuse the normal send path.
+  useEffect(() => {
+    if (sessionId === null || pendingSessionSend === null || pendingSessionSend.sessionId !== sessionId) return;
+    const text = useUiStore.getState().consumePendingSessionSend(sessionId);
+    if (text === null) return;
+    if (isAgentBusy) {
+      void enqueueMut
+        .mutateAsync(text)
+        .then(() => {
+          toast.info(t("editor.selectionAi.queued"));
+          if (sessionId !== null) void qc.invalidateQueries({ queryKey: ["messageQueue", sessionId] });
+        })
+        .catch(() => undefined);
+    } else {
+      submitMut.mutate(text);
+      void qc.invalidateQueries({ queryKey: ["conversations"] });
+    }
+  }, [sessionId, pendingSessionSend, isAgentBusy, enqueueMut, submitMut, qc, t]);
 
   const rollbackMut = useMutation({
     mutationFn: (toSeq: number) => {

@@ -120,7 +120,10 @@ pub fn list_commit_agents(conn: &Connection) -> Result<Vec<CommitAgentOption>, S
 
     let roles_list = roles::list(conn)?;
     for role in roles_list {
-        if !role.ephemeral && is_role_ready(&role) {
+        if !role.ephemeral
+            && is_role_ready(&role)
+            && !crate::services::is_hidden_infrastructure_role(&role.id)
+        {
             options.push(CommitAgentOption {
                 kind: AgentRefKind::Role,
                 id: role.id,
@@ -538,11 +541,17 @@ fn resolve_ref(conn: &Connection, kind: AgentRefKind, id: &str) -> Option<Resolv
             _ => None,
         },
         AgentRefKind::Role => match roles::get(conn, id) {
-            Ok(role) if !role.ephemeral && is_role_ready(&role) => Some(ResolvedAgent {
-                kind: AgentRefKind::Role,
-                id: role.id,
-                name: role.name,
-            }),
+            Ok(role)
+                if !role.ephemeral
+                    && is_role_ready(&role)
+                    && !crate::services::is_hidden_infrastructure_role(&role.id) =>
+            {
+                Some(ResolvedAgent {
+                    kind: AgentRefKind::Role,
+                    id: role.id,
+                    name: role.name,
+                })
+            }
             _ => None,
         },
     }

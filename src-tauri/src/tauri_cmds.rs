@@ -165,6 +165,24 @@ pub async fn ask_side_question(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn ask_editor_question(
+    state: tauri::State<'_, AppState>,
+    request: commands::EditorQaRequestDto,
+) -> Result<commands::EditorQaAnswerDto, IpcError> {
+    commands::impl_ask_editor_question(&state, request).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn cancel_editor_question(
+    state: tauri::State<'_, AppState>,
+    request_id: String,
+) -> Result<bool, IpcError> {
+    commands::impl_cancel_editor_question(&state, request_id)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn enqueue_message(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppState>,

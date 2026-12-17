@@ -70,6 +70,22 @@ async askSideQuestion(sessionId: string, question: string, memberRoleId: string 
     else return { status: "error", error: e  as any };
 }
 },
+async askEditorQuestion(request: EditorQaRequestDto) : Promise<Result<EditorQaAnswerDto, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("ask_editor_question", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async cancelEditorQuestion(requestId: string) : Promise<Result<boolean, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("cancel_editor_question", { requestId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async steerSession(sessionId: string, text: string, expectedTurnId: string | null) : Promise<Result<SteerResultDto, IpcError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("steer_session", { sessionId, text, expectedTurnId }) };
@@ -2469,6 +2485,10 @@ symbols: boolean; commands: EditorCommandDto[]; overlays: EditorOverlayDto[] }
  * iframe overlay by the shell.
  */
 export type EditorOverlayDto = { id: string; title: string; url: string; width: number; height: number }
+export type EditorQaAnswerDto = { answer: string; recalled: number; memorySaved: boolean }
+export type EditorQaHistoryMessageDto = { role: string; content: string }
+export type EditorQaRequestDto = { requestId: string; threadId: string; workspaceId: string | null; selection: EditorQaSelectionDto; question: string; history: EditorQaHistoryMessageDto[]; explicitRecall: boolean }
+export type EditorQaSelectionDto = { filePath: string; language: string | null; startLine: number | null; endLine: number | null; text: string }
 export type EventDto = { seq: number; kind: string; payload: JsonValue; createdAt: number }
 export type EventSummaryDto = { id: number; kind: string; aggregateType: string }
 export type EvolutionArtifactDto = { id: string; taskId: string; producedByRole: string; artifactType: string; content: JsonValue; status: string; diffPreview?: string | null; rollbackPlan?: JsonValue | null; createdAt: number }

@@ -10,6 +10,7 @@ import { fieldClass as field } from "../../components/ui/Field";
 import { CAPABILITY_KEYS } from "./RoleForm";
 import { ToolTagInput } from "./ToolTagInput";
 import { buildBindingOptions, decodeBindingValue } from "./bindingOptions";
+import { isHiddenInfrastructureRole } from "../../lib/conversation/roleReady";
 
 /** Quick binding form: create a Role Agent instance from a Role template + model binding. */
 export function RoleQuickBinding(): ReactNode {
@@ -27,7 +28,7 @@ export function RoleQuickBinding(): ReactNode {
   const providersQuery = useQuery({ queryKey: ["providers"], queryFn: ipc.listProviders });
   const profilesQuery = useQuery({ queryKey: ["agentProfiles"], queryFn: ipc.listAgentProfiles });
 
-  const roles = rolesQuery.data ?? [];
+  const roles = (rolesQuery.data ?? []).filter((r) => !isHiddenInfrastructureRole(r));
   const bindingOptions = useMemo(
     () => buildBindingOptions(providersQuery.data ?? [], profilesQuery.data ?? []),
     [providersQuery.data, profilesQuery.data],

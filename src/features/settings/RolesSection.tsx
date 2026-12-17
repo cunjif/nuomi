@@ -7,7 +7,13 @@ import { AsyncBoundary } from "../../components/ui/AsyncBoundary";
 import { describeError } from "../../i18n";
 import { ipc } from "../../lib/ipc/client";
 import { toast } from "../../lib/store/toastStore";
-import { readAgentProfileId, readModelId, isRoleReady } from "../../lib/conversation/roleReady";
+import {
+  EDITOR_QA_ROLE_ID,
+  readAgentProfileId,
+  readModelId,
+  isRoleReady,
+  isSelectableRoleAgent,
+} from "../../lib/conversation/roleReady";
 import { RoleBindingPanel } from "./RoleBindingPanel";
 import { RoleForm } from "./RoleForm";
 import { RoleQuickBinding } from "./RoleQuickBinding";
@@ -195,13 +201,53 @@ export function RolesSection(): ReactNode {
     (providersQuery.data ?? []).map((p) => [p.id, (p.settings.models ?? []).map((m) => m.id)]),
   );
   const roles = query.data ?? [];
-  const roleAgents = roles.filter(isRoleReady);
+  const roleAgents = roles.filter(isSelectableRoleAgent);
+  const editorQaRole = roles.find((r) => r.id === EDITOR_QA_ROLE_ID) ?? null;
 
   return (
     <section aria-label={t("settings.roles.heading")} className="mb-3">
       <h3 className="mb-2 text-sm font-semibold text-ink">{t("settings.roles.heading")}</h3>
       <RoleForm />
       <RoleQuickBinding />
+      {editorQaRole !== null && (
+        <div className="sketch-card mb-3 flex flex-wrap items-center justify-between gap-2 bg-surface-raised p-3 text-xs">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-medium text-ink">{t("settings.roles.editorQa.heading")}</span>
+              <span className="rounded border border-dashed border-ink-muted px-1.5 py-0.5 font-scribble text-[10px] leading-none text-ink-muted">
+                {t("settings.roles.editorQa.hiddenBadge")}
+              </span>
+              {isRoleReady(editorQaRole) ? (
+                <BindingBadge
+                  role={editorQaRole}
+                  providerNames={providerNames}
+                  profileNames={profileNames}
+                  profileModelIds={profileModelIds}
+                  providerModelIds={providerModelIds}
+                />
+              ) : (
+                <span className="rounded bg-state-warn/15 px-1.5 py-0.5 text-[10px] text-state-warn">
+                  {t("settings.roles.editorQa.notConfigured")}
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-[10.5px] leading-relaxed text-ink-muted">
+              {t("settings.roles.editorQa.description")}
+            </p>
+            <p className="mt-0.5 text-[10.5px] leading-relaxed text-ink-muted">
+              {t("settings.roles.editorQa.hint")}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBindingPanelRole(editorQaRole)}
+            aria-label={`${t("settings.roles.editorQa.configure")} ${editorQaRole.name}`}
+            className="rounded border border-ink-accent px-2 py-0.5 text-xs text-ink-accent hover:bg-ink-accent/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink-accent"
+          >
+            {t("settings.roles.editorQa.configure")}
+          </button>
+        </div>
+      )}
       <AsyncBoundary
         isLoading={query.isLoading}
         error={query.error}

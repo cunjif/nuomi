@@ -1045,6 +1045,124 @@ pub async fn impl_ask_side_question(
     })
 }
 
+// ------------------------------------------------- Editor Tab selection Q&A
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorQaSelectionDto {
+    pub file_path: String,
+    pub language: Option<String>,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorQaHistoryMessageDto {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorQaRequestDto {
+    pub request_id: String,
+    pub thread_id: String,
+    pub workspace_id: Option<String>,
+    pub selection: EditorQaSelectionDto,
+    pub question: String,
+    pub history: Vec<EditorQaHistoryMessageDto>,
+    pub explicit_recall: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorQaAnswerDto {
+    pub answer: String,
+    pub recalled: usize,
+    pub memory_saved: bool,
+}
+
+/// Answers one editor-tab selection Q&A turn using the hidden dedicated Q&A
+/// Role. Never creates a session or event transcript; completed exchanges are
+/// written to editor-QA memory only, and recall is off unless
+/// `explicit_recall` is set by an explicit user action/mention.
+pub async fn impl_ask_editor_question(
+    state: &AppState,
+    request: EditorQaRequestDto,
+) -> Result<EditorQaAnswerDto, IpcError> {
+    if request.question.trim().is_empty() {
+        return Err(IpcError::new(
+            "editor_qa.empty_question",
+            "editor Q&A question must not be empty",
+        ));
+    }
+    let cancel = state.editor_qa_cancels.begin(&request.request_id);
+    let selection = nuomi_core::services::EditorQaSelection {
+        file_path: request.selection.file_path,
+        language: request.selection.language,
+        start_line: request.selection.start_line,
+        end_line: request.selection.end_line,
+        text: request.selection.text,
+    };
+    let history = request
+        .history
+        .into_iter()
+        .map(|m| nuomi_core::services::EditorQaHistoryMessage {
+            role: m.role,
+            content: m.content,
+        })
+        .collect::<Vec<_>>();
+    let db_path = state.db_path.clone();
+    let secrets = state.secrets.clone();
+    let bus = Some(state.kernel.context().bus());
+    let answer = nuomi_core::services::ask_editor_question(
+        db_path,
+        secrets,
+        bus,
+        &request.request_id,
+        &request.thread_id,
+        request.workspace_id.as_deref(),
+        &selection,
+        &request.question,
+        &history,
+        request.explicit_recall,
+        Some(cancel),
+    )
+    .await;
+    state.editor_qa_cancels.finish(&request.request_id);
+    let answer = answer.map_err(map_editor_qa_error)?;
+    Ok(EditorQaAnswerDto {
+        answer: answer.answer,
+        recalled: answer.recalled,
+        memory_saved: answer.memory_saved,
+    })
+}
+
+/// Cancels an in-flight editor Q&A request. Returns whether one was running.
+pub fn impl_cancel_editor_question(state: &AppState, request_id: String) -> Result<bool, IpcError> {
+    Ok(state.editor_qa_cancels.cancel(&request_id))
+}
+
+fn map_editor_qa_error(error: nuomi_core::services::EditorQaError) -> IpcError {
+    use nuomi_core::services::EditorQaError as E;
+    match error {
+        E::Unconfigured => IpcError::new(
+            "editor_qa.unconfigured",
+            "editor Q&A agent is not configured",
+        ),
+        E::EmptyQuestion => IpcError::new(
+            "editor_qa.empty_question",
+            "editor Q&A question must not be empty",
+        ),
+        E::Cancelled => IpcError::new("editor_qa.cancelled", "editor Q&A cancelled"),
+        E::Timeout => IpcError::new("editor_qa.timeout", "editor Q&A timed out"),
+        E::Provider(message) => IpcError::new("editor_qa.provider", message),
+        E::Store(message) => IpcError::new("editor_qa.failed", message),
+    }
+}
+
 /// Topology of a team, or None when it cannot be read (deleted team,
 /// unreachable db). Callers treat None as "no steering boundary".
 async fn team_topology(
@@ -6644,6 +6762,9 @@ pub async fn impl_list_agent_options(state: &AppState) -> Result<Vec<AgentOption
             });
         }
         for r in repos::roles::list(&db.0)? {
+            if nuomi_core::services::is_hidden_infrastructure_role(&r.id) {
+                continue;
+            }
             options.push(AgentOptionDto {
                 kind: "role".to_string(),
                 id: r.id.clone(),
@@ -6991,6 +7112,7 @@ pub async fn impl_list_injectable_rules(
         let roles = repos::roles::list(&db.0)?;
         Ok(roles
             .into_iter()
+            .filter(|r| !nuomi_core::services::is_hidden_infrastructure_role(&r.id))
             .map(|r| InjectableRuleDto {
                 id: r.id,
                 name: r.name,

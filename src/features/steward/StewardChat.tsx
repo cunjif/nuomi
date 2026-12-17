@@ -4,6 +4,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useStickToBottom } from "../../components/ui/useStickToBottom";
 import { ipc } from "../../lib/ipc/client";
 import { toast } from "../../lib/store/toastStore";
+import { useUiStore } from "../../lib/store/uiStore";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../../components/ui/Icon/Icon";
 import type { StewardReplyDto } from "../../lib/ipc/bindings.gen";
@@ -186,6 +187,17 @@ export function StewardChat(): ReactNode {
     },
     [sendText],
   );
+  const pendingStewardSend = useUiStore((s) => s.pendingStewardSend);
+
+  // Editor Tab selection action: consume the one-shot message once the
+  // singleton session is ready, then run the normal streaming send path.
+  useEffect(() => {
+    // Wait for the current turn to finish before consuming: consuming while
+    // sendMut is busy would drop the message (sendText returns false).
+    if (pendingStewardSend === null || currentSessionId === null || sendMut.isPending) return;
+    const text = useUiStore.getState().consumePendingStewardSend();
+    if (text !== null) void sendText(text, []);
+  }, [pendingStewardSend, currentSessionId, sendMut.isPending, sendText]);
 
   // Snap to the latest content whenever the list grows or the live turn
   // updates (stream deltas, tool state) — but only while the user is

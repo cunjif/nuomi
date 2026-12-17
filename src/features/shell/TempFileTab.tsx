@@ -6,6 +6,7 @@ import { ipc } from "../../lib/ipc/client";
 import { useUiStore } from "../../lib/store/uiStore";
 import { ContextMenu, type ContextMenuItem } from "../../components/ui/ContextMenu";
 import { writeClipboardText } from "../../lib/clipboard";
+import { languageForPath } from "./editorLanguage";
 
 export function TempFileTab(): ReactNode {
   const { t } = useTranslation();
@@ -87,6 +88,9 @@ export function TempFileTab(): ReactNode {
       ) : (
         <pre
           ref={preRef}
+          data-editor-selection-surface="temp"
+          data-selection-file={tempFileTab.absPath}
+          data-selection-language={languageForPath(tempFileTab.name)}
           onContextMenu={(event) => {
             event.preventDefault();
             const selection = window.getSelection();

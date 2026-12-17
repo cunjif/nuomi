@@ -122,6 +122,7 @@ pub async fn read(
             .collect();
         let roles = roles::list(conn)?
             .into_iter()
+            .filter(|r| r.id != crate::services::EDITOR_QA_ROLE_ID)
             .map(|r| RoleSummary {
                 id: r.id,
                 name: r.name,

@@ -121,10 +121,9 @@ pub fn resolve_default_agent(conn: &Connection) -> Result<Option<ResolvedAgent>,
     // ADR 0012 D3: CLI Agent 须通过 Role 绑定才能使用，不再直接作为对话
     // 对象。默认链只选第一个 builtin 且 isRoleReady 的 Role。
     let roles_list = roles::list(conn)?;
-    if let Some(role) = roles_list
-        .into_iter()
-        .find(|r| r.builtin && is_role_ready(r))
-    {
+    if let Some(role) = roles_list.into_iter().find(|r| {
+        r.builtin && is_role_ready(r) && !crate::services::is_hidden_infrastructure_role(&r.id)
+    }) {
         return Ok(Some(ResolvedAgent {
             kind: AgentRefKind::Role,
             id: role.id,

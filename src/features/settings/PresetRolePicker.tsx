@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import type { CapabilityDto, RoleDto } from "../../lib/ipc/bindings.gen";
 import { ipc } from "../../lib/ipc/client";
+import { isHiddenInfrastructureRole } from "../../lib/conversation/roleReady";
 
 export interface PresetRoleSelection {
   name: string;
@@ -19,7 +20,7 @@ interface PresetRolePickerProps {
 export function PresetRolePicker({ onSelect, onClose }: PresetRolePickerProps): ReactNode {
   const { t } = useTranslation();
   const query = useQuery({ queryKey: ["roles"], queryFn: ipc.listRoles });
-  const roles = query.data ?? [];
+  const roles = (query.data ?? []).filter((r) => !isHiddenInfrastructureRole(r));
   const builtinRoles = roles.filter((r) => r.builtin);
   const customRoles = roles.filter((r) => !r.builtin);
 

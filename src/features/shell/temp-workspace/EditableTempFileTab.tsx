@@ -37,6 +37,7 @@ import { SaveTargetDialog } from "./SaveTargetDialog";
 import { ContextMenu } from "../../../components/ui/ContextMenu";
 import { buildMonacoMenu } from "../editor-menu/monacoMenu";
 import { toast } from "../../../lib/store/toastStore";
+import { useMonacoSelectionReporter } from "../../editor-selection/useMonacoSelectionReporter";
 
 const MonacoEditor = lazy(async () => {
   await import("../monacoSetup");
@@ -67,6 +68,12 @@ export function EditableTempFileTab({ entry }: { entry: TempFileEntry }): ReactN
   // language: their URI/name may end in .class or encode the class path, which
   // the path table cannot map.
   const language = entry.language ?? languageForPath(entry.name);
+  useMonacoSelectionReporter(
+    editorApi?.editor ?? null,
+    "temp:" + entry.absPath,
+    entry.absPath,
+    language,
+  );
   // Library sources: absolute files get the canonical file: URI; server-defined
   // virtual documents (jdt:// class sources) keep their scheme verbatim.
   const modelPath = readOnly ? modelUriForExternalPath(entry.absPath) : undefined;

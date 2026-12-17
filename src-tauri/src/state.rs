@@ -222,6 +222,9 @@ pub struct AppState {
     pub lsp_manager: Arc<LspManager>,
     /// In-flight AI commit generations, cancelable from the Git page.
     pub ai_commit_cancels: AiCommitCancelRegistry,
+    /// In-flight editor Q&A requests (`request_id → token`), cancelable from
+    /// the floating Q&A panel.
+    pub editor_qa_cancels: AiCommitCancelRegistry,
 }
 
 impl AppState {
@@ -398,6 +401,7 @@ impl AppState {
             run_cancels: RunCancelRegistry::default(),
             session_cancels: SessionCancelRegistry::default(),
             ai_commit_cancels: AiCommitCancelRegistry::default(),
+            editor_qa_cancels: AiCommitCancelRegistry::default(),
             integrations_reload_tx,
             integrations_reload,
             terminal_manager: Arc::new(std::sync::RwLock::new(None)),

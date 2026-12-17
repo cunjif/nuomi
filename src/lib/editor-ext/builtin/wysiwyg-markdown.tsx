@@ -116,6 +116,7 @@ function plainCaretOffset(el: HTMLElement): number {
 }
 
 export const WysiwygMarkdownEditor = ({
+  path,
   content,
   onChange,
   onReady,
@@ -586,6 +587,9 @@ export const WysiwygMarkdownEditor = ({
         <div
           ref={containerRef}
           data-testid="wysiwyg-editor"
+          data-editor-selection-surface="wysiwyg"
+          data-selection-file={path}
+          data-selection-language="markdown"
           aria-label="editor"
           className="min-h-0 flex-1 overflow-y-auto px-6 py-4"
           onMouseDown={onMouseDown}
@@ -606,6 +610,9 @@ export const WysiwygMarkdownEditor = ({
       <div
         ref={containerRef}
         data-testid="wysiwyg-editor"
+        data-editor-selection-surface="wysiwyg"
+        data-selection-file={path}
+        data-selection-language="markdown"
         aria-label="editor"
         className="min-h-0 flex-1 overflow-y-auto px-6 py-4"
         onMouseDown={onMouseDown}

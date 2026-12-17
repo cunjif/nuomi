@@ -60,3 +60,29 @@ export const STEWARD_MAIN_ROLE_ID = "role_steward_main";
 export function isStewardMainRole(role: { id: string }): boolean {
   return role.id === STEWARD_MAIN_ROLE_ID;
 }
+
+/**
+ * Hidden Role seeded by migration 0059 for the Editor Tab selection Q&A.
+ * Configured from Settings → Roles but never shown in RoleAgent pickers,
+ * conversation participants, default-agent resolution or commit-agent lists.
+ */
+export const EDITOR_QA_ROLE_ID = "role_editor_qa_main";
+
+/** True for the hidden editor Q&A Role. */
+export function isEditorQaRole(role: { id: string }): boolean {
+  return role.id === EDITOR_QA_ROLE_ID;
+}
+
+/** Hidden infrastructure Roles that must not appear in templates / pickers. */
+export function isHiddenInfrastructureRole(role: { id: string }): boolean {
+  return isStewardMainRole(role) || isEditorQaRole(role);
+}
+
+/** A RoleAgent selectable for conversations / routing / scheduling. */
+export function isSelectableRoleAgent(role: {
+  id: string;
+  providerId: string | null;
+  params: JsonValue;
+}): boolean {
+  return isRoleReady(role) && !isHiddenInfrastructureRole(role);
+}

@@ -624,7 +624,11 @@ async fn read_catalog(db_path: Arc<str>) -> Result<Catalog, OrchestratorError> {
         let conn = Db::open(&db_path).map_err(store_err)?;
         migrations::run(&conn.0).map_err(store_err)?;
         Ok(Catalog {
-            roles: repos::roles::list(&conn.0).map_err(store_err)?,
+            roles: repos::roles::list(&conn.0)
+                .map_err(store_err)?
+                .into_iter()
+                .filter(|role| !crate::services::is_hidden_infrastructure_role(&role.id))
+                .collect(),
             providers: repos::providers::list_providers(&conn.0).map_err(store_err)?,
             profiles: repos::agent_profiles::list(&conn.0).map_err(store_err)?,
         })

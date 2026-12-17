@@ -8,7 +8,7 @@ import type { ScheduleInput } from "../../lib/ipc/bindings.gen";
 import { toast } from "../../lib/store/toastStore";
 import { useUiStore } from "../../lib/store/uiStore";
 import { IpcCommandError } from "../../lib/ipc/client";
-import { isRoleReady } from "../../lib/conversation/roleReady";
+import { isSelectableRoleAgent } from "../../lib/conversation/roleReady";
 
 type TargetKind = "task" | "chat" | "group";
 type TeamSource = "auto" | "pick";
@@ -45,7 +45,7 @@ export function ScheduleForm({ onDone }: ScheduleFormProps): ReactNode {
     staleTime: 30_000,
     enabled: targetKind === "group",
   });
-  const readyRoles = (rolesQuery.data ?? []).filter(isRoleReady);
+  const readyRoles = (rolesQuery.data ?? []).filter(isSelectableRoleAgent);
 
   const createMut = useMutation({
     mutationFn: (input: ScheduleInput) => ipc.upsertSchedule(input),

@@ -41,6 +41,7 @@ import {
   type SandboxTaskDto,
   type EvolutionDryRunPreviewRequest,
   type EvolutionDryRunDto,
+  type EditorQaRequestDto,
   type ProductRecordDto,
   type TodoItemDto,
   type WorkspaceEntryDto,
@@ -123,6 +124,8 @@ export const ipc = {
     memberRoleId?: string | null,
     contextSeq?: number | null,
   ) => unwrap(current.askSideQuestion(sessionId, question, memberRoleId ?? null, contextSeq ?? null)),
+  askEditorQuestion: (request: EditorQaRequestDto) => unwrap(current.askEditorQuestion(request)),
+  cancelEditorQuestion: (requestId: string) => unwrap(current.cancelEditorQuestion(requestId)),
   steerSession: (sessionId: string, text: string, expectedTurnId?: string | null) =>
     unwrap(current.steerSession(sessionId, text, expectedTurnId ?? null)),
   enqueueMessage: (sessionId: string, input: string) =>

@@ -459,6 +459,10 @@ interface UiState {
   activeArea: ActiveArea;
   theme: Theme;
   selectedSessionId: string | null;
+  /** One-shot message queued for a specific chat session by an editor action. */
+  pendingSessionSend: { sessionId: string; text: string } | null;
+  /** One-shot message queued for the steward chat by an editor action. */
+  pendingStewardSend: string | null;
   /**
    * Open chat session ids in strip order: index 0 is the longest-opened tab,
    * the tail is the most recently opened one. Append-only — activating a tab
@@ -574,6 +578,14 @@ interface UiState {
   setSettingsInitialTab: (tab: string | null) => void;
   setTheme: (theme: Theme) => void;
   selectSession: (sessionId: string | null) => void;
+  /** Queue a one-shot message for ChatView to send after it activates the session. */
+  queuePendingSessionSend: (sessionId: string, text: string) => void;
+  /** Atomically consume a queued chat message; returns null when none matches. */
+  consumePendingSessionSend: (sessionId: string) => string | null;
+  /** Queue a one-shot message for StewardChat to send after it mounts. */
+  queuePendingStewardSend: (text: string) => void;
+  /** Atomically consume the queued steward message. */
+  consumePendingStewardSend: () => string | null;
   /**
    * Opens a chat tab: if id exists, activate in place (no reorder); else append
    * to the tail of the strip (oldest-opened leftmost) + activate.
@@ -824,6 +836,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   activeArea: "chat",
   theme: resolveInitialTheme(),
   selectedSessionId: null,
+  pendingSessionSend: null,
+  pendingStewardSend: null,
   openSessionIds: [],
   editorByWorkspace: {},
   runDrawerTaskId: null,
@@ -882,6 +896,27 @@ export const useUiStore = create<UiState>((set, get) => ({
         : [...s.openSessionIds, sessionId];
       return { selectedSessionId: sessionId, activeArea: "chat", openSessionIds };
     }),
+  queuePendingSessionSend: (sessionId, text) =>
+    set({ pendingSessionSend: { sessionId, text } }),
+  consumePendingSessionSend: (sessionId) => {
+    let text: string | null = null;
+    set((s) => {
+      if (s.pendingSessionSend === null || s.pendingSessionSend.sessionId !== sessionId) return s;
+      text = s.pendingSessionSend.text;
+      return { pendingSessionSend: null };
+    });
+    return text;
+  },
+  queuePendingStewardSend: (text) => set({ pendingStewardSend: text }),
+  consumePendingStewardSend: () => {
+    let text: string | null = null;
+    set((s) => {
+      if (s.pendingStewardSend === null) return s;
+      text = s.pendingStewardSend;
+      return { pendingStewardSend: null };
+    });
+    return text;
+  },
   openChatTab: (sessionId) =>
     set((s) => {
       // Already-open session: activate in place, no reorder. Otherwise open a

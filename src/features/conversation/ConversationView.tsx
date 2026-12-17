@@ -9,7 +9,7 @@ import { ChatView } from "../chat/ChatView";
 import { GroupConversationView } from "./group/GroupConversationView";
 import { BackgroundConversationView } from "./background/BackgroundConversationView";
 import { ScheduledConversationView } from "./scheduled/ScheduledConversationView";
-import { isRoleReady } from "../../lib/conversation/roleReady";
+import { isSelectableRoleAgent } from "../../lib/conversation/roleReady";
 import { Icon } from "../../components/ui/Icon/Icon";
 
 /**
@@ -41,7 +41,7 @@ export function ConversationView(): ReactNode {
   });
 
   // No Role Agent configured → conversation panel is unavailable.
-  const roleAgents = (rolesQuery.data ?? []).filter(isRoleReady);
+  const roleAgents = (rolesQuery.data ?? []).filter(isSelectableRoleAgent);
   if (roleAgents.length === 0) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 p-6">

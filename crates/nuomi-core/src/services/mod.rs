@@ -10,6 +10,7 @@ pub mod codebase_memory_migrator;
 pub mod conversation_service;
 pub mod cross_workspace;
 pub mod debug_event_publisher;
+pub mod editor_qa;
 pub mod git_service;
 pub mod group_steering;
 pub mod idle_proposal;
@@ -67,6 +68,10 @@ pub use cross_workspace::{
 pub use debug_event_publisher::{
     emit_env_fallback, emit_materialize_warnings, emit_materialized, emit_provider_missing,
     emit_role_applied,
+};
+pub use editor_qa::{
+    ask_editor_question, is_hidden_infrastructure_role, EditorQaAnswer, EditorQaError,
+    EditorQaHistoryMessage, EditorQaSelection, EDITOR_QA_KIND, EDITOR_QA_ROLE_ID, EDITOR_QA_TAG,
 };
 pub use git_service::{
     create_worktree, merge_base_into_worktree, merge_worktree_into_base, recover_merges,
