@@ -29,10 +29,11 @@ import { useUiStore } from "../../lib/store/uiStore";
 import { FileTree } from "../shell/FileTree";
 import { WorkspaceBottomBar } from "../shell/WorkspaceBottomBar";
 import { EditorToolbar } from "../shell/EditorArea";
+import { RightFloatToolbar } from "../shell/right-toolbar/RightFloatToolbar";
 import { TerminalTabs } from "./TerminalTabs";
 import { TerminalView } from "./TerminalView";
 import { TerminalDirNav } from "./TerminalDirNav";
-import { createTerminalInstance } from "./createTerminal";
+import { createAndAddTerminal } from "./createTerminal";
 import {
   activeTerminalOfDir,
   defaultDirId,
@@ -43,7 +44,6 @@ import {
 export function TerminalArea({ workspaceId }: { workspaceId: string }): ReactNode {
   const { t } = useTranslation();
   const bucket = useUiStore((s) => s.terminalByWorkspace[workspaceId]);
-  const addTerminal = useUiStore((s) => s.addTerminal);
   const setTerminalBackendId = useUiStore((s) => s.setTerminalBackendId);
   const setTerminalResolvedCwd = useUiStore((s) => s.setTerminalResolvedCwd);
   const setActiveTerminalDir = useUiStore((s) => s.setActiveTerminalDir);
@@ -97,12 +97,7 @@ export function TerminalArea({ workspaceId }: { workspaceId: string }): ReactNod
   }, [open, terminals, removeTerminalsOfDir, workspaceId]);
 
   const handleNew = async (): Promise<void> => {
-    const instance = await createTerminalInstance({
-      workspaceId,
-      dirId: activeDirId,
-      existing: terminals,
-    });
-    addTerminal(workspaceId, instance);
+    await createAndAddTerminal({ workspaceId, dirId: activeDirId });
   };
 
   // Keep-alive set: live PTYs stay mounted; a restored tab mounts the first
@@ -115,7 +110,7 @@ export function TerminalArea({ workspaceId }: { workspaceId: string }): ReactNod
     <section aria-label={t("terminal.areaLabel")} className="flex h-full min-h-0 flex-1 flex-col bg-surface-raised">
       <div className="flex min-h-0 flex-1">
         {/* Terminal column: tabs / viewport / directory nav share one width. */}
-        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-surface pr-16">
           <TerminalTabs workspaceId={workspaceId} dirId={activeDirId} />
           <div className="relative flex min-h-0 flex-1 flex-col">
             {dirTerminals.length === 0 && (
@@ -156,6 +151,7 @@ export function TerminalArea({ workspaceId }: { workspaceId: string }): ReactNod
             })}
           </div>
           <TerminalDirNav workspaceId={workspaceId} />
+          <RightFloatToolbar workspaceId={workspaceId} surface="terminal" />
         </div>
         {/* Shared right aside (identical to the workbench). */}
         <aside

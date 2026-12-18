@@ -11,6 +11,7 @@ import { BackgroundConversationView } from "./background/BackgroundConversationV
 import { ScheduledConversationView } from "./scheduled/ScheduledConversationView";
 import { isSelectableRoleAgent } from "../../lib/conversation/roleReady";
 import { Icon } from "../../components/ui/Icon/Icon";
+import { RightFloatToolbar } from "../shell/right-toolbar/RightFloatToolbar";
 
 /**
  * Top-level conversation surface. Fetches the current conversation and
@@ -24,6 +25,7 @@ import { Icon } from "../../components/ui/Icon/Icon";
 export function ConversationView(): ReactNode {
   const { t } = useTranslation();
   const sessionId = useUiStore((s) => s.selectedSessionId);
+  const activeWorkspaceId = useUiStore((s) => s.activeWorkspaceId);
   const setView = useUiStore((s) => s.setView);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -44,7 +46,7 @@ export function ConversationView(): ReactNode {
   const roleAgents = (rolesQuery.data ?? []).filter(isSelectableRoleAgent);
   if (roleAgents.length === 0) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 p-6">
+      <div className="relative flex h-full flex-col items-center justify-center gap-3 p-6">
         <p className="text-sm font-medium text-ink">{t("chat.noRoleAgent")}</p>
         <p className="max-w-xs text-center text-xs text-ink-muted">{t("chat.noRoleAgentHint")}</p>
         <button
@@ -54,14 +56,20 @@ export function ConversationView(): ReactNode {
         >
           {t("chat.goToSettings")}
         </button>
+        {activeWorkspaceId !== null && (
+          <RightFloatToolbar workspaceId={activeWorkspaceId} surface="chat" />
+        )}
       </div>
     );
   }
 
   if (sessionId === null) {
     return (
-      <div className="flex h-full items-center justify-center p-6 text-sm text-ink-muted">
+      <div className="relative flex h-full items-center justify-center p-6 text-sm text-ink-muted">
         {t("chat.noSession")}
+        {activeWorkspaceId !== null && (
+          <RightFloatToolbar workspaceId={activeWorkspaceId} surface="chat" />
+        )}
       </div>
     );
   }
@@ -69,8 +77,14 @@ export function ConversationView(): ReactNode {
   const kind = convQuery.data?.kind ?? "chat";
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex min-h-0 flex-1 flex-col">
+    <div className="relative flex h-full flex-col">
+      <div
+        className={
+          activeWorkspaceId !== null
+            ? "flex min-h-0 flex-1 flex-col pr-16"
+            : "flex min-h-0 flex-1 flex-col"
+        }
+      >
         {convQuery.data && (
           <div className="flex shrink-0 justify-end px-3 pt-1 pb-0">
             <button
@@ -94,6 +108,9 @@ export function ConversationView(): ReactNode {
           />
         )}
       </div>
+      {activeWorkspaceId !== null && (
+        <RightFloatToolbar workspaceId={activeWorkspaceId} surface="chat" />
+      )}
     </div>
   );
 }

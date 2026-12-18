@@ -431,6 +431,8 @@ function parseTerminalSessions(raw: string): Record<string, TerminalBucket> | nu
 
 /** Debounce handle for the terminal-session write (one timer per process). */
 let terminalPersistTimer: ReturnType<typeof setTimeout> | null = null;
+/** In-flight hydration promise: callers arriving while the blob loads await it. */
+let terminalHydrationPromise: Promise<void> | null = null;
 
 /**
  * A workspace-level action (switch away / close) intercepted by the unsaved
@@ -1459,31 +1461,54 @@ export const useUiStore = create<UiState>((set, get) => ({
     get().persistTerminalSessions();
   },
   hydrateTerminalSessions: async () => {
-    if (get().terminalHydrated) return;
+    if (get().terminalHydrated) {
+      // First caller is still loading the persisted blob: wait for it so no
+      // caller can create a bucket (which hydration would skip) mid-flight.
+      if (terminalHydrationPromise !== null) await terminalHydrationPromise;
+      return;
+    }
     set({ terminalHydrated: true });
-    try {
-      const raw = await ipc.appSettingGet(TERMINAL_SESSIONS_SETTINGS_KEY);
-      if (raw === null) return;
-      const parsed = parseTerminalSessions(raw);
-      if (parsed === null) return;
-      // Memory wins: a bucket already present in this run is newer than the blob.
-      const merged = { ...get().terminalByWorkspace };
-      for (const [wsId, bucket] of Object.entries(parsed)) {
-        if (merged[wsId] === undefined) merged[wsId] = bucket;
+    const run = (async (): Promise<void> => {
+      try {
+        const raw = await ipc.appSettingGet(TERMINAL_SESSIONS_SETTINGS_KEY);
+        if (raw === null) return;
+        const parsed = parseTerminalSessions(raw);
+        if (parsed === null) return;
+        // Memory wins: a bucket already present in this run is newer than the blob.
+        const merged = { ...get().terminalByWorkspace };
+        for (const [wsId, bucket] of Object.entries(parsed)) {
+          if (merged[wsId] === undefined) merged[wsId] = bucket;
+        }
+        set({ terminalByWorkspace: merged });
+      } catch {
+        // Corrupted/unavailable blob: start from the in-memory (empty) state.
       }
-      set({ terminalByWorkspace: merged });
-    } catch {
-      // Corrupted/unavailable blob: start from the in-memory (empty) state.
+    })();
+    terminalHydrationPromise = run;
+    try {
+      await run;
+    } finally {
+      if (terminalHydrationPromise === run) terminalHydrationPromise = null;
     }
   },
   persistTerminalSessions: () => {
     if (terminalPersistTimer !== null) clearTimeout(terminalPersistTimer);
     terminalPersistTimer = setTimeout(() => {
       terminalPersistTimer = null;
-      const blob = serializeTerminalSessions(get().terminalByWorkspace);
-      void ipc.appSettingSet(TERMINAL_SESSIONS_SETTINGS_KEY, JSON.stringify(blob)).catch(() => {
-        // Best-effort persistence: memory state stays authoritative.
-      });
+      const write = (): void => {
+        const blob = serializeTerminalSessions(get().terminalByWorkspace);
+        void ipc.appSettingSet(TERMINAL_SESSIONS_SETTINGS_KEY, JSON.stringify(blob)).catch(() => {
+          // Best-effort persistence: memory state stays authoritative.
+        });
+      };
+      // Never overwrite the persisted blob while hydration is still loading
+      // it; wait for the merged memory state before serializing.
+      const pending = terminalHydrationPromise;
+      if (pending !== null) {
+        void pending.then(write);
+        return;
+      }
+      write();
     }, 300);
   },
   switchToWorkspace: async (id) => {

@@ -6,9 +6,9 @@
  * never render a visual-only fallback that disagrees with the dialog state.
  */
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../../test/helpers";
-import { tdState } from "../../../lib/ipc/test-double-state";
+import { seedRole, tdState } from "../../../lib/ipc/test-double-state";
 import { useUiStore } from "../../../lib/store/uiStore";
 import { NewConversationDialog } from "./NewConversationDialog";
 
@@ -90,5 +90,38 @@ describe("NewConversationDialog workspace defaulting", () => {
     const selector = directorySelector();
     await waitFor(() => expect(within(selector).getByText("beta-dir")).toBeTruthy());
     expect(within(selector).queryByText("alpha-dir")).toBeNull();
+  });
+
+  it("honors initial workspace/directory presets and reports the created conversation", async () => {
+    seedWorkspace("ws-1", "repo", [dir("dir-1", "alpha-dir", true, true)]);
+    seedWorkspace("ws-2", "notes", [dir("dir-2", "beta-dir", true, true)]);
+    seedRole({ id: "role-1", name: "helper", providerId: "prov-1" });
+    const onClose = vi.fn();
+    const onCreated = vi.fn();
+
+    renderWithProviders(
+      <NewConversationDialog
+        kind="chat"
+        onClose={onClose}
+        initialWorkspaceId="ws-2"
+        initialDirectoryId="dir-2"
+        onCreated={onCreated}
+      />,
+    );
+
+    const selector = await waitFor(() => screen.getByTestId("directory-selector"));
+    await waitFor(() => expect(within(selector).getByText("beta-dir")).toBeTruthy());
+    expect(within(selector).getByRole("button", { name: /beta-dir/ }).textContent).toContain("✓");
+    expect(within(selector).queryByText("alpha-dir")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /helper/ }));
+    fireEvent.click(screen.getByRole("button", { name: "创建" }));
+
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    const created = onCreated.mock.calls[0]?.[0] as { id: string; workspaceId: string };
+    expect(created.workspaceId).toBe("ws-2");
+    expect(tdState.sessionDirectories[created.id]).toBe("dir-2");
+    expect(useUiStore.getState().selectedSessionId).toBe(created.id);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

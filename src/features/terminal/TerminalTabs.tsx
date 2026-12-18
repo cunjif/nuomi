@@ -18,7 +18,7 @@ import { ipc } from "../../lib/ipc/client";
 import { useUiStore, type TerminalInstance } from "../../lib/store/uiStore";
 import { Icon } from "../../components/ui/Icon/Icon";
 import { TerminalCwdBadge } from "./TerminalCwdBadge";
-import { createTerminalInstance } from "./createTerminal";
+import { createAndAddTerminal } from "./createTerminal";
 import { activeTerminalOfDir, terminalsOfDir } from "./terminalDirs";
 
 const DRAG_MIME = "text/terminal-id";
@@ -32,7 +32,6 @@ export function TerminalTabs({
 }): ReactNode {
   const { t } = useTranslation();
   const bucket = useUiStore((s) => s.terminalByWorkspace[workspaceId]);
-  const addTerminal = useUiStore((s) => s.addTerminal);
   const removeTerminal = useUiStore((s) => s.removeTerminal);
   const setActiveTerminal = useUiStore((s) => s.setActiveTerminal);
   const renameTerminal = useUiStore((s) => s.renameTerminal);
@@ -58,12 +57,7 @@ export function TerminalTabs({
   }, [renamingId]);
 
   const handleNew = async (): Promise<void> => {
-    const instance = await createTerminalInstance({
-      workspaceId,
-      dirId,
-      existing: allTerminals,
-    });
-    addTerminal(workspaceId, instance);
+    await createAndAddTerminal({ workspaceId, dirId });
   };
 
   const handleClose = (terminalId: string): void => {

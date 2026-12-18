@@ -8,6 +8,7 @@ import { toast } from "../../../lib/store/toastStore";
 import { useUiStore } from "../../../lib/store/uiStore";
 import { describeError } from "../../../i18n";
 import type { ConversationKind } from "../../../lib/conversation/kinds";
+import type { ConversationDto } from "../../../lib/ipc/bindings.gen";
 import { isSelectableRoleAgent } from "../../../lib/conversation/roleReady";
 import { WorkspaceSelector } from "./WorkspaceSelector";
 import { hashPaletteColor } from "../avatarPalette";
@@ -15,6 +16,12 @@ import { hashPaletteColor } from "../avatarPalette";
 export interface NewConversationDialogProps {
   kind: ConversationKind;
   onClose: () => void;
+  /** Optional pre-selected workspace (e.g. the right floating toolbar's empty state). */
+  initialWorkspaceId?: string;
+  /** Optional pre-selected work-directory binding for that workspace. */
+  initialDirectoryId?: string | null;
+  /** Called after a conversation is created (before onClose), so callers outside chat can jump. */
+  onCreated?: (session: ConversationDto) => void;
 }
 
 function initial(name: string): string {
@@ -25,7 +32,13 @@ function initial(name: string): string {
  * Wizard for creating new conversations. All kinds require selecting one or
  * more Role Agents as chat participants (1 = single chat, >1 = group chat).
  */
-export function NewConversationDialog({ kind, onClose }: NewConversationDialogProps): ReactNode {
+export function NewConversationDialog({
+  kind,
+  onClose,
+  initialWorkspaceId,
+  initialDirectoryId = null,
+  onCreated,
+}: NewConversationDialogProps): ReactNode {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const selectSession = useUiStore((s) => s.selectSession);
@@ -36,9 +49,13 @@ export function NewConversationDialog({ kind, onClose }: NewConversationDialogPr
   // No implicit default: with a single registered workspace, auto-select it
   // (the unambiguous choice). With zero or several, the user must pick one —
   // and the selector shows nothing checked until they do.
-  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(
+    initialWorkspaceId ?? null,
+  );
   /** Optional work-directory binding (chat_rich_bind 6.2): null = unbound. */
-  const [selectedDirectoryId, setSelectedDirectoryId] = useState<string | null>(null);
+  const [selectedDirectoryId, setSelectedDirectoryId] = useState<string | null>(
+    initialDirectoryId,
+  );
 
   const rolesQuery = useQuery({
     queryKey: ["roles"],
@@ -64,6 +81,18 @@ export function NewConversationDialog({ kind, onClose }: NewConversationDialogPr
       setSelectedWorkspaceId(workspaces[0]!.id);
     }
   }, [selectedWorkspaceId, workspacesQuery.data]);
+
+  // Drop a pre-selected directory that is no longer mounted/available once the
+  // workspace list resolves (e.g. stale toolbar target). Never invent a
+  // different binding silently.
+  useEffect(() => {
+    if (selectedDirectoryId === null || workspacesQuery.data === undefined) return;
+    const workspace = workspacesQuery.data.find((ws) => ws.id === selectedWorkspaceId);
+    const match = workspace?.directories?.find(
+      (d) => d.id === selectedDirectoryId && d.mounted && d.available,
+    );
+    if (match === undefined) setSelectedDirectoryId(null);
+  }, [selectedDirectoryId, selectedWorkspaceId, workspacesQuery.data]);
 
   /** Mounted directories of the selected workspace (binding candidates). */
   const mountedDirectories = (workspacesQuery.data ?? [])
@@ -99,6 +128,7 @@ export function NewConversationDialog({ kind, onClose }: NewConversationDialogPr
       }
       void qc.invalidateQueries({ queryKey: ["conversations"] });
       selectSession(session.id);
+      onCreated?.(session);
       onClose();
     } catch (e) {
       const msg = describeError(e);

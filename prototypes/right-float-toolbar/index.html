@@ -1,0 +1,1569 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper-light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>nuomi · 糯米 — 右侧悬浮工具栏（交互原型 v1）</title>
+<style>
+@font-face{font-family:"Patrick Hand";src:url("../../node_modules/@fontsource/patrick-hand/files/patrick-hand-latin-400-normal.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"Kalam";src:url("../../node_modules/@fontsource/kalam/files/kalam-latin-400-normal.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 设计令牌 —— 逐字复制自 src/styles/global.css（5 套主题） */
+[data-theme="paper-light"]{
+  --surface:#f4efe1; --raised:#fffdf5; --overlay:#eee8d9; --scrim:rgba(15,23,42,.35);
+  --ink:#2a2520; --muted:#6b6358; --accent:#9c3f0a;
+  --ok:#166a2a; --warn:#8a6508; --danger:#bd2626;
+  --divider:rgba(107,99,88,.28); --sel-ink:#fffdf5;
+  --scrollbar:#cfc7b6; --scrollbar-hover:#a89f8d;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+[data-theme="chalkboard-dark"]{
+  --surface:#000000; --raised:#0d0d0d; --overlay:#141414; --scrim:rgba(0,0,0,.6);
+  --ink:#e8e8e8; --muted:#9aa3ad; --accent:#5b9bf8;
+  --ok:#9ece6a; --warn:#e0af68; --danger:#f7768e;
+  --divider:rgba(154,163,173,.26); --sel-ink:#000000;
+  --scrollbar:#3a3d42; --scrollbar-hover:#565b63;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+[data-theme="grid-notebook"]{
+  --surface:#f8f9fa; --raised:#ffffff; --overlay:#eceef2; --scrim:rgba(15,23,42,.35);
+  --ink:#1f2430; --muted:#5b6572; --accent:#3150cb;
+  --ok:#166a2a; --warn:#8a6508; --danger:#bd2626;
+  --divider:rgba(91,101,114,.28); --sel-ink:#ffffff;
+  --scrollbar:#c3c7cf; --scrollbar-hover:#9aa1ad;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+[data-theme="eink-paper"]{
+  --surface:#e8e8e6; --raised:#f6f6f4; --overlay:#e2e2e0; --scrim:rgba(30,30,30,.35);
+  --ink:#1a1a1a; --muted:#55575a; --accent:#1a1a1a;
+  --ok:#1e5f41; --warn:#80600a; --danger:#ab2222;
+  --divider:rgba(85,87,90,.28); --sel-ink:#f6f6f4;
+  --scrollbar:#c9c9c7; --scrollbar-hover:#a0a09e;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+[data-theme="high-contrast"]{
+  --surface:#000000; --raised:#0a0a0a; --overlay:#141414; --scrim:rgba(0,0,0,.75);
+  --ink:#ffffff; --muted:#cccccc; --accent:#ffff00;
+  --ok:#00ff00; --warn:#ffff00; --danger:#ff0000;
+  --divider:rgba(204,204,204,.5); --sel-ink:#000000;
+  --scrollbar:#565b63; --scrollbar-hover:#9aa1ad;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+[data-theme="grid-notebook"] body{
+  background-image:linear-gradient(rgba(49,80,203,.08) 1px,transparent 1px),linear-gradient(90deg,rgba(49,80,203,.08) 1px,transparent 1px);
+  background-size:24px 24px;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{
+  background:var(--surface); color:var(--ink); overflow:auto;
+  font-family:"Kalam","Patrick Hand",system-ui,-apple-system,"Segoe UI",sans-serif; font-size:13px;
+}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+::selection{background:var(--accent);color:var(--sel-ink)}
+button:focus-visible, input:focus-visible, select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.small{font-size:10.5px;color:var(--muted)}
+.mono{font-family:var(--font-mono)}
+
+/* ── 顶部固定状态条 ───────────────────────────── */
+.proto-bar{
+  position:fixed; top:0; left:0; right:0; z-index:100; height:34px;
+  display:flex; align-items:center; gap:8px; padding:0 12px;
+  background:var(--raised); border-bottom:1px dashed var(--divider);
+  font-size:11px; color:var(--muted); white-space:nowrap; overflow-x:auto;
+}
+.proto-status{
+  display:inline-flex; align-items:center; gap:4px; padding:1px 8px;
+  border:1px dashed var(--accent); color:var(--accent); font-weight:600;
+  border-radius:255px 9px 225px 9px / 9px 225px 9px 255px;
+}
+.proto-meta{opacity:.95}
+.proto-sep{opacity:.5}
+.theme-picker{margin-left:auto; display:flex; align-items:center; gap:4px}
+.theme-label{font-size:10px; opacity:.8}
+.theme-btn{
+  border:1px solid var(--divider); background:transparent; color:var(--muted);
+  padding:1px 7px; border-radius:6px; font-size:10.5px; line-height:1.5;
+}
+.theme-btn:hover{background:var(--overlay); color:var(--ink)}
+.theme-btn.active{background:var(--overlay); color:var(--ink); border-color:var(--accent)}
+
+/* ── App 壳层 ─────────────────────────────────── */
+.app{
+  height:calc(100vh - 34px); min-height:680px; min-width:1140px; margin-top:34px;
+  display:flex; flex-direction:column; padding:0 10px 10px 8px; background:transparent;
+}
+.area-nav{
+  flex:none; height:38px; display:flex; align-items:center; position:relative;
+  border-bottom:1px dashed var(--divider); margin-bottom:8px; padding:0 2px;
+}
+.brand{display:flex; align-items:center; gap:6px; font-family:"Patrick Hand",cursive; font-size:19px; letter-spacing:.01em}
+.brand-mark{
+  width:22px; height:22px; display:flex; align-items:center; justify-content:center;
+  border:1px dashed var(--muted); color:var(--accent); font-size:11px; font-weight:700;
+  border-radius:155px 12px 155px 12px / 12px 155px 12px 155px; background:var(--overlay);
+}
+.area-tabs{position:absolute; left:50%; transform:translateX(-50%); display:flex; gap:4px}
+.area-tab{
+  display:flex; align-items:center; gap:5px; padding:4px 14px; border:1px solid transparent;
+  background:transparent; color:var(--muted); font-size:12px; border-radius:7px;
+}
+.area-tab svg{width:13px; height:13px}
+.area-tab:hover{background:var(--overlay); color:var(--ink)}
+.area-tab.active{background:var(--overlay); color:var(--accent); border-color:color-mix(in srgb,var(--accent) 40%,transparent)}
+.nav-right{margin-left:auto; display:flex; align-items:center; gap:2px}
+.icon-btn{
+  width:26px; height:26px; display:inline-flex; align-items:center; justify-content:center;
+  border:0; background:transparent; color:var(--muted); border-radius:6px; padding:0;
+}
+.icon-btn:hover{background:var(--overlay); color:var(--ink)}
+.icon-btn svg{width:15px; height:15px}
+
+.app-body{flex:1; min-height:0; display:flex; gap:8px}
+.left-rail{
+  width:228px; flex:none; display:flex; flex-direction:column; min-height:0;
+  background:var(--raised); border:1px solid var(--divider);
+  border-radius:10px 4px 12px 5px; box-shadow:2px 2px 0 color-mix(in srgb,var(--muted) 20%,transparent);
+  overflow:hidden;
+}
+.left-nav{padding:6px; display:flex; flex-direction:column; gap:1px; border-bottom:1px dashed var(--divider)}
+.left-nav-item{
+  display:flex; align-items:center; gap:7px; width:100%; text-align:left; padding:4px 8px;
+  border:1px solid transparent; background:transparent; color:var(--muted); font-size:12px;
+  border-radius:6px 3px 7px 4px;
+}
+.left-nav-item svg{width:14px; height:14px; flex:none}
+.left-nav-item:hover{background:var(--overlay); color:var(--ink)}
+.left-nav-item.active{background:var(--overlay); color:var(--accent); border-color:color-mix(in srgb,var(--accent) 35%,transparent)}
+.left-sessions{flex:1; min-height:0; overflow:auto; padding:5px}
+.left-title{display:flex; justify-content:space-between; align-items:center; padding:3px 5px 5px; font-size:10.5px; color:var(--muted); letter-spacing:.04em}
+.conv-item{
+  width:100%; display:flex; align-items:flex-start; gap:6px; text-align:left;
+  padding:5px 5px; border:1px solid transparent; background:transparent; color:var(--ink);
+  border-radius:7px 3px 8px 4px;
+}
+.conv-item:hover{background:var(--overlay)}
+.conv-item.active{background:color-mix(in srgb,var(--accent) 10%,transparent); border-color:color-mix(in srgb,var(--accent) 40%,transparent)}
+.conv-avatar{
+  width:22px; height:22px; flex:none; display:inline-flex; align-items:center; justify-content:center;
+  border-radius:50%; background:color-mix(in srgb,var(--accent) 18%,var(--overlay)); color:var(--accent);
+  font-size:10.5px; font-weight:600;
+}
+.conv-main{flex:1; min-width:0; display:flex; flex-direction:column; gap:1px}
+.conv-title{font-size:12.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.conv-sub{font-size:10px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.conv-time{font-size:9.5px; color:var(--muted); flex:none; margin-top:2px}
+.left-tip{flex:none; border-top:1px dashed var(--divider); padding:6px 8px; font-size:10px; line-height:1.5; color:var(--muted); background:color-mix(in srgb,var(--overlay) 35%,transparent)}
+
+.main-card{
+  flex:1; min-width:0; min-height:0; position:relative; display:flex; flex-direction:column; overflow:hidden;
+  background:var(--raised); border:1px solid var(--divider);
+  border-radius:4px 12px 10px 14px; box-shadow:3px 3px 0 color-mix(in srgb,var(--muted) 20%,transparent);
+}
+.surface{position:relative; flex:1; min-height:0; display:flex; flex-direction:column; overflow:hidden}
+
+/* ── 右侧悬浮工具栏 ───────────────────────────── */
+.float-toolbar{
+  position:absolute; right:10px; top:50%; transform:translateY(-50%); z-index:35;
+  display:flex; flex-direction:column; gap:2px; width:56px; padding:5px 4px;
+  background:var(--raised); border:1px solid color-mix(in srgb,var(--ink) 55%,transparent);
+  border-radius:14px 4px 16px 5px / 5px 16px 4px 14px;
+  box-shadow:3px 3px 0 color-mix(in srgb,var(--ink) 20%,transparent);
+}
+.tb-btn{
+  display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px;
+  width:100%; min-height:44px; padding:4px 1px; border:1px solid transparent;
+  background:transparent; color:var(--muted); font-size:10px; line-height:1.05;
+  border-radius:8px 3px 9px 4px; transition:background .12s,color .12s;
+}
+.tb-btn:hover{background:var(--overlay); color:var(--ink)}
+.tb-btn.active{
+  background:color-mix(in srgb,var(--accent) 13%,transparent); color:var(--accent);
+  border-color:color-mix(in srgb,var(--accent) 55%,transparent);
+  box-shadow:2px 2px 0 color-mix(in srgb,var(--accent) 22%,transparent);
+}
+.tb-btn.dim{opacity:.42}
+.tb-btn.dim:hover{background:transparent; color:var(--muted)}
+.tb-ico{display:inline-flex; width:16px; height:16px}
+.tb-ico svg{width:16px; height:16px}
+.tb-sep{height:1px; margin:3px 3px; background:var(--divider)}
+
+.tb-popover{
+  position:absolute; right:calc(100% + 10px); top:50%; transform:translateY(-50%);
+  width:276px; max-height:min(430px,72vh); overflow:auto; z-index:45;
+  background:var(--raised); border:1px solid color-mix(in srgb,var(--ink) 55%,transparent);
+  border-radius:12px 4px 14px 5px / 5px 14px 4px 12px;
+  box-shadow:4px 4px 0 color-mix(in srgb,var(--ink) 18%,transparent); padding:8px;
+}
+.outline-flyout{width:246px; max-height:min(520px,74vh)}
+.pop-head{
+  display:flex; justify-content:space-between; align-items:center; gap:6px;
+  font-size:11px; color:var(--muted); padding:1px 3px 6px;
+  border-bottom:1px dashed var(--divider); margin-bottom:5px;
+}
+.pop-head b{color:var(--ink); font-weight:600}
+.pop-list,.outline-list{display:flex; flex-direction:column; gap:1px}
+.candidate{
+  width:100%; display:flex; align-items:center; gap:7px; text-align:left;
+  padding:5px 6px; border:1px solid transparent; background:transparent;
+  border-radius:7px 3px 8px 4px;
+}
+.candidate:hover,.candidate.active{background:var(--overlay)}
+.candidate.active{border-color:color-mix(in srgb,var(--accent) 50%,transparent)}
+.cand-main{flex:1; min-width:0; display:flex; flex-direction:column; gap:1px}
+.cand-title{font-size:12px; color:var(--ink); display:flex; align-items:center; gap:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.cand-sub{font-size:10px; color:var(--muted)}
+.tag-current{font-style:normal; font-size:9px; padding:0 4px; border:1px solid var(--accent); color:var(--accent); border-radius:4px; flex:none}
+.pop-empty{font-size:12px; color:var(--muted); line-height:1.55; padding:4px 3px 9px}
+.pop-foot{font-size:10px; color:var(--muted); opacity:.85; padding:5px 3px 1px; border-top:1px dashed var(--divider); margin-top:6px}
+.outline-head{
+  display:flex; justify-content:space-between; align-items:center; gap:6px;
+  padding:1px 3px 6px; border-bottom:1px dashed var(--divider); margin-bottom:5px;
+  font-size:11px; color:var(--muted);
+}
+.outline-head b{color:var(--ink); font-weight:600; font-size:12px}
+.outline-file{font-family:var(--font-mono); font-size:10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:126px}
+.outline-item{
+  width:100%; display:flex; align-items:center; gap:5px; text-align:left;
+  border:1px solid transparent; background:transparent; border-radius:6px 3px 7px 4px;
+  padding:3px 5px; font-size:11.5px; color:var(--ink);
+}
+.outline-item:hover,.outline-item.current{background:var(--overlay)}
+.outline-item.current{border-color:color-mix(in srgb,var(--accent) 45%,transparent)}
+.sym-kind{flex:none; font-family:var(--font-mono); font-size:8.5px; text-transform:uppercase; color:var(--muted); border:1px solid var(--divider); border-radius:3px; padding:0 3px}
+.sym-name{flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.sym-line{flex:none; font-family:var(--font-mono); font-size:9px; color:var(--muted)}
+
+.btn{
+  display:inline-flex; align-items:center; justify-content:center; gap:4px;
+  border:1px solid var(--muted); background:transparent; color:var(--ink);
+  padding:4px 10px; font-size:11.5px;
+  border-radius:255px 12px 225px 12px / 12px 225px 12px 255px;
+}
+.btn svg{width:12px; height:12px}
+.btn:hover{background:var(--overlay)}
+.btn.primary{background:var(--accent); border-color:var(--accent); color:var(--sel-ink)}
+.btn.primary:hover{filter:brightness(1.08)}
+.mini-btn{border:1px dashed var(--divider); background:transparent; color:var(--muted); padding:0 5px; font-size:10px; border-radius:4px; line-height:1.5}
+.mini-btn:hover{background:var(--overlay); color:var(--ink)}
+
+/* ── 对话区 ───────────────────────────────────── */
+.chat-head{
+  flex:none; display:flex; align-items:center; justify-content:space-between; gap:8px;
+  padding:9px 66px 8px 14px; border-bottom:1px dashed var(--divider);
+}
+.chat-title{font-size:14.5px; font-weight:600; color:var(--ink); display:flex; align-items:center; gap:6px}
+.role-tag{font-family:var(--font-mono); font-size:9px; text-transform:uppercase; letter-spacing:.04em; color:var(--accent); border:1px solid color-mix(in srgb,var(--accent) 45%,transparent); border-radius:4px; padding:0 4px}
+.chat-meta{margin-top:3px; display:flex; flex-wrap:wrap; gap:5px; align-items:center; font-size:10.5px; color:var(--muted)}
+.binding-chip{border:1px dashed var(--divider); border-radius:5px 2px 6px 3px; padding:0 5px; color:var(--muted); background:color-mix(in srgb,var(--overlay) 55%,transparent)}
+.binding-chip.warn{color:var(--warn); border-color:color-mix(in srgb,var(--warn) 50%,transparent)}
+.chat-scroll{
+  flex:1; min-height:0; overflow:auto; padding:14px 66px 14px 16px;
+  display:flex; flex-direction:column; gap:12px;
+  background:linear-gradient(180deg,color-mix(in srgb,var(--overlay) 22%,transparent),transparent 90px);
+}
+.msg{display:flex; align-items:flex-start; gap:8px; max-width:84%}
+.msg.user{align-self:flex-end; flex-direction:row-reverse}
+.msg-avatar{
+  width:25px; height:25px; border-radius:50%; flex:none; display:flex; align-items:center; justify-content:center;
+  background:color-mix(in srgb,var(--accent) 16%,var(--overlay)); color:var(--accent); font-size:11px; font-weight:600;
+}
+.msg.user .msg-avatar{background:var(--accent); color:var(--sel-ink)}
+.msg-col{min-width:0}
+.msg-meta{font-size:9.5px; color:var(--muted); margin-bottom:3px; display:flex; gap:5px; align-items:center}
+.msg.user .msg-meta{justify-content:flex-end}
+.bubble{
+  padding:7px 10px; font-size:12.5px; line-height:1.65; color:var(--ink);
+  background:var(--surface); border:1px solid var(--divider);
+  border-radius:4px 12px 10px 12px / 10px 12px 4px 12px;
+}
+.msg.user .bubble{
+  background:color-mix(in srgb,var(--accent) 11%,var(--raised));
+  border-color:color-mix(in srgb,var(--accent) 34%,transparent);
+  border-radius:12px 4px 12px 10px / 12px 10px 12px 4px;
+}
+.bubble b{font-weight:600}
+.bubble code{font-family:var(--font-mono); font-size:11px; background:var(--overlay); border:1px solid var(--divider); border-radius:3px; padding:0 3px}
+.composer{flex:none; display:flex; align-items:center; gap:7px; padding:8px 66px 10px 14px; border-top:1px dashed var(--divider)}
+.composer input{
+  flex:1; min-width:0; background:var(--surface); border:1px solid var(--divider);
+  border-radius:8px 4px 9px 5px; padding:7px 10px; color:var(--ink); font-size:12.5px;
+}
+.composer input::placeholder{color:var(--muted); opacity:.75}
+
+/* ── 编辑 / 终端工作台共用布局 ─────────────────── */
+.editor-layout{flex:1; min-height:0; display:flex}
+.editor-col,.terminal-col{position:relative; flex:1; min-width:0; min-height:0; display:flex; flex-direction:column; overflow:hidden}
+.file-tabs,.term-tabs{
+  flex:none; display:flex; align-items:center; gap:3px; padding:5px 62px 4px 8px;
+  border-bottom:1px dashed var(--divider); overflow-x:auto; min-height:31px;
+}
+.file-tab,.term-tab{
+  display:flex; align-items:center; gap:5px; flex:none; padding:3px 8px; font-size:11.5px;
+  color:var(--muted); background:transparent; border:1px solid transparent;
+  border-radius:7px 3px 8px 4px;
+}
+.file-tab svg,.term-tab svg{width:12px; height:12px; opacity:.8}
+.file-tab:hover,.term-tab:hover{background:var(--overlay); color:var(--ink)}
+.file-tab.active,.term-tab.active{
+  background:var(--raised); color:var(--ink); border-color:var(--divider);
+  box-shadow:2px 2px 0 color-mix(in srgb,var(--muted) 25%,transparent);
+}
+.file-ext{font-family:var(--font-mono); font-size:8.5px; border:1px solid var(--divider); border-radius:3px; padding:0 3px; color:var(--muted); flex:none}
+.breadcrumb{flex:none; padding:4px 62px 4px 12px; font-size:10.5px; color:var(--muted); border-bottom:1px dashed var(--divider); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-family:var(--font-mono)}
+.editor-body{position:relative; flex:1; min-height:0; display:flex; flex-direction:column; overflow:hidden}
+.code-pane{
+  flex:1; min-height:0; overflow:auto; padding:8px 62px 10px 0;
+  font-family:var(--font-mono); font-size:12.5px; line-height:21px; counter-reset:line; outline:none;
+}
+.line{display:flex; border-left:2px solid transparent; padding-right:10px}
+.line .ln{flex:none; width:42px; padding-right:10px; text-align:right; color:var(--muted); opacity:.65; font-size:11px; user-select:none}
+.line .ln::before{counter-increment:line; content:counter(line)}
+.line .code{flex:1; white-space:pre; tab-size:2}
+.line:hover{background:color-mix(in srgb,var(--overlay) 55%,transparent)}
+.line.active{background:color-mix(in srgb,var(--accent) 9%,transparent); border-left-color:color-mix(in srgb,var(--accent) 65%,transparent)}
+.line.flash,.md-block.flash{animation:lineFlash .85s ease-out}
+@keyframes lineFlash{0%{background:color-mix(in srgb,var(--accent) 34%,transparent)}100%{background:transparent}}
+.tok-kw{color:var(--accent); font-weight:600}
+.tok-str{color:var(--ok)}
+.tok-com{color:var(--muted); font-style:italic}
+.tok-fn{color:var(--accent)}
+.tok-type{color:var(--warn)}
+.md-pane{flex:1; min-height:0; overflow:auto; padding:16px 66px 22px 24px}
+.md-doc{max-width:760px; line-height:1.75; color:var(--ink); font-family:system-ui,-apple-system,"Segoe UI",sans-serif; font-size:13.5px}
+.md-doc h1{font-family:"Patrick Hand",cursive; font-size:26px; margin:0 0 10px; letter-spacing:.01em}
+.md-doc h2{font-size:16.5px; margin:18px 0 6px}
+.md-doc h3{font-size:14px; margin:14px 0 5px}
+.md-doc p{margin:0 0 9px; color:var(--muted)}
+.md-doc h1,.md-doc h2,.md-doc h3,.md-doc p{border-radius:5px; padding:2px 5px; margin-left:-5px; margin-right:-5px}
+.md-doc strong{color:var(--ink)}
+.preview-pane{flex:1; min-height:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; color:var(--muted); padding:16px 66px 16px 16px; text-align:center}
+.img-mock{width:132px; height:132px; display:flex; align-items:center; justify-content:center; border:1px dashed var(--divider); border-radius:16px 6px 18px 7px / 7px 18px 6px 16px; background:var(--surface); color:var(--accent)}
+.img-mock svg{width:74px; height:74px}
+.view-toggle{
+  position:absolute; right:10px; top:8px; z-index:25; width:27px; height:27px;
+  display:inline-flex; align-items:center; justify-content:center;
+  border:1px solid var(--muted); background:var(--raised); color:var(--muted);
+  font-family:var(--font-mono); font-size:10.5px;
+  border-radius:255px 15px 225px 15px / 15px 225px 15px 255px;
+}
+.view-toggle:hover{background:var(--overlay); color:var(--ink)}
+.editor-status{
+  flex:none; display:flex; align-items:center; gap:12px; padding:3px 62px 3px 10px;
+  border-top:1px dashed var(--divider); font-size:10.5px; color:var(--muted); white-space:nowrap; overflow:hidden;
+}
+.status-right{margin-left:auto}
+
+/* ── 资源管理器侧栏 ───────────────────────────── */
+.explorer{flex:none; width:234px; min-height:0; display:flex; flex-direction:column; background:var(--surface); border-left:1px solid var(--divider)}
+.explorer.collapsed{width:42px; align-items:center; padding:6px 0; gap:7px}
+.dock-dot{width:24px; height:24px; display:flex; align-items:center; justify-content:center; border:1px dashed var(--divider); border-radius:50%; color:var(--muted); font-size:10px; background:var(--raised)}
+.ex-head{flex:none; display:flex; align-items:center; justify-content:space-between; gap:6px; padding:6px 6px 5px 9px; border-bottom:1px dashed var(--divider); font-size:11.5px; color:var(--muted)}
+.ex-head b{color:var(--ink); font-weight:600}
+.ex-actions{display:flex; align-items:center; gap:3px}
+.ex-workspace{flex:none; padding:4px 9px; border-bottom:1px dashed var(--divider); font-size:10.5px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.ex-workspace b{color:var(--ink); font-weight:600}
+.tree{flex:1; min-height:0; overflow:auto; padding:5px; font-size:12px}
+.tree-row{
+  width:100%; display:flex; align-items:center; gap:5px; padding:3px 5px; border:1px solid transparent;
+  background:transparent; color:var(--ink); border-radius:5px; text-align:left; white-space:nowrap;
+}
+.tree-row.folder{font-weight:600; color:var(--muted); cursor:default}
+.tree-row:not(.folder):hover{background:color-mix(in srgb,var(--overlay) 70%,transparent)}
+.tree-row.selected{border-color:var(--accent); background:color-mix(in srgb,var(--accent) 10%,transparent)}
+.tree-row svg{width:13px; height:13px; flex:none; opacity:.8}
+.tree-row .tw{width:10px; flex:none; color:var(--muted); font-size:9px}
+.tree-name{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis}
+.tree-empty{font-size:11px; color:var(--muted); padding:10px 6px; line-height:1.6}
+.ex-bottom{flex:none; border-top:1px dashed var(--divider); padding:6px 6px 7px}
+.ex-bottom-head{display:flex; justify-content:space-between; align-items:center; padding:0 2px 4px; font-size:10px; color:var(--muted); letter-spacing:.04em}
+.ex-dirs{display:flex; flex-direction:column; gap:2px}
+.dir-row{
+  width:100%; display:flex; align-items:center; gap:6px; text-align:left; padding:3px 5px;
+  border:1px solid transparent; background:transparent; color:var(--ink); font-size:11px;
+  border-radius:6px 3px 7px 4px;
+}
+.dir-row:hover{background:var(--overlay)}
+.dir-row.active{background:color-mix(in srgb,var(--accent) 11%,transparent); border-color:color-mix(in srgb,var(--accent) 40%,transparent); color:var(--accent)}
+.dir-row.dim{opacity:.52}
+.dir-initial{
+  width:18px; height:18px; flex:none; display:inline-flex; align-items:center; justify-content:center;
+  border-radius:50%; background:color-mix(in srgb,var(--accent) 16%,var(--overlay)); color:var(--accent); font-size:9.5px; font-weight:600;
+}
+.dir-name{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+
+/* ── 终端区 ──────────────────────────────────── */
+.term-dir-label{font-size:10.5px; color:var(--muted); margin:0 5px 0 2px; white-space:nowrap}
+.term-body{
+  flex:1; min-height:0; overflow:auto; padding:10px 64px 12px 14px;
+  background:color-mix(in srgb,var(--surface) 55%,var(--raised));
+  font-family:var(--font-mono); font-size:12px; line-height:20px; color:var(--ink);
+}
+.term-line{white-space:pre-wrap; word-break:break-word}
+.term-prompt{color:var(--accent); font-weight:600}
+.term-ok{color:var(--ok)}
+.term-muted{color:var(--muted)}
+.term-cursor{display:inline-block; color:var(--accent); animation:blink 1.1s step-end infinite}
+@keyframes blink{50%{opacity:0}}
+.term-empty{flex:1; min-height:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:9px; padding:16px 66px 16px 16px; color:var(--muted); font-size:12.5px; text-align:center}
+.term-empty b{color:var(--ink)}
+.term-dir-nav{
+  flex:none; display:flex; align-items:center; gap:4px; padding:4px 64px 5px 8px;
+  border-top:1px dashed var(--divider); overflow-x:auto; font-size:10.5px;
+}
+.dir-chip{
+  display:inline-flex; align-items:center; gap:4px; flex:none; padding:2px 7px;
+  border:1px dashed var(--divider); background:transparent; color:var(--muted);
+  border-radius:255px 9px 225px 9px / 9px 225px 9px 255px; font-size:10.5px;
+}
+.dir-chip:hover{background:var(--overlay); color:var(--ink)}
+.dir-chip.active{background:var(--overlay); color:var(--accent); border-color:var(--accent)}
+.dir-chip.dim{opacity:.5}
+.dir-count{font-family:var(--font-mono); font-size:9px; opacity:.85}
+
+/* ── 其他页面占位 ─────────────────────────────── */
+.placeholder-view{flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:7px; padding:24px; text-align:center; color:var(--muted)}
+.placeholder-view svg{width:36px; height:36px; opacity:.6; margin-bottom:4px}
+.placeholder-view h2{margin:0; font-size:17px; color:var(--ink); font-weight:600; font-family:"Patrick Hand",cursive; letter-spacing:.01em}
+.placeholder-view p{margin:0; max-width:360px; line-height:1.6; font-size:12px}
+.placeholder-view b{color:var(--ink); font-weight:600}
+.placeholder-view .btn{margin-top:6px}
+
+/* ── 新建对话弹窗 ─────────────────────────────── */
+.modal-scrim{position:fixed; inset:0; z-index:120; background:var(--scrim); display:flex; align-items:center; justify-content:center; padding:20px}
+.modal-card{
+  width:400px; max-width:100%; background:var(--raised);
+  border:1px solid color-mix(in srgb,var(--ink) 55%,transparent);
+  border-radius:14px 4px 16px 5px / 5px 16px 4px 14px;
+  box-shadow:5px 5px 0 color-mix(in srgb,var(--ink) 22%,transparent); padding:14px 16px;
+}
+.modal-head{display:flex; justify-content:space-between; align-items:center; font-size:15px; font-weight:600; margin-bottom:10px}
+.modal-field{display:flex; flex-direction:column; gap:4px; margin-bottom:9px; font-size:11.5px; color:var(--muted)}
+.modal-field input,.modal-field select{
+  background:var(--surface); border:1px solid var(--divider); border-radius:7px 3px 8px 4px;
+  padding:6px 8px; font-size:12.5px; color:var(--ink);
+}
+.modal-row{display:flex; align-items:center; gap:6px; padding:5px 0; border-top:1px dashed var(--divider); font-size:11.5px; color:var(--muted)}
+.modal-row b{color:var(--ink); font-weight:600}
+.modal-foot{display:flex; justify-content:flex-end; gap:7px; margin-top:12px; padding-top:10px; border-top:1px dashed var(--divider)}
+
+/* ── Toast ───────────────────────────────────── */
+.toast-root{position:fixed; left:50%; bottom:18px; transform:translateX(-50%); z-index:200; display:flex; flex-direction:column; gap:5px; align-items:center; pointer-events:none}
+.toast{
+  background:var(--ink); color:var(--surface); font-size:11.5px; padding:5px 11px;
+  border-radius:8px 3px 9px 4px; box-shadow:2px 2px 0 color-mix(in srgb,var(--ink) 25%,transparent);
+  animation:toastIn .16s ease-out; max-width:80vw; text-align:center;
+}
+@keyframes toastIn{from{opacity:0; transform:translateY(4px)}to{opacity:.96; transform:none}}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms !important; transition-duration:.01ms !important}
+}
+</style>
+</head>
+<body>
+<div class="proto-bar" role="banner">
+  <span class="proto-status">已实现</span>
+  <span>v1</span>
+  <span class="proto-sep">·</span>
+  <span>2026-12-17</span>
+  <span class="proto-sep">·</span>
+  <span class="proto-meta">关联需求：右侧悬浮工具栏（整合大纲按钮 + 对话 / 工作目录 / 终端三向一键跳转）</span>
+  <span class="theme-picker" role="group" aria-label="主题切换">
+    <span class="theme-label">主题</span>
+    <button type="button" class="theme-btn active" data-theme-btn="paper-light">纸白</button>
+    <button type="button" class="theme-btn" data-theme-btn="chalkboard-dark">黑板</button>
+    <button type="button" class="theme-btn" data-theme-btn="grid-notebook">网格</button>
+    <button type="button" class="theme-btn" data-theme-btn="eink-paper">电纸</button>
+    <button type="button" class="theme-btn" data-theme-btn="high-contrast">高对比</button>
+  </span>
+</div>
+
+<div class="app">
+  <header class="area-nav">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">N</span><span>nuomi · 糯米</span></div>
+    <div class="area-tabs" id="areaTabs" role="tablist" aria-label="主区域"></div>
+    <div class="nav-right" aria-hidden="true">
+      <span class="icon-btn">▢</span>
+      <span class="icon-btn">✕</span>
+    </div>
+  </header>
+  <div class="app-body">
+    <aside class="left-rail" id="leftRail" aria-label="导航与会话"></aside>
+    <main class="main-card" id="mainArea"></main>
+  </div>
+</div>
+<div class="toast-root" id="toastRoot" role="region" aria-label="提示消息"></div>
+<div id="modalRoot"></div>
+
+<script>
+(function(){
+  'use strict';
+
+  var ICONS = {
+    chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5h16v10H9l-4.5 3.5v-3.5H4z"/><path d="M8 9.5h8M8 12.5h5"/></svg>',
+    workdir: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v10h-17z"/></svg>',
+    terminal: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="1.5"/><path d="M7 9.5l3 2.5-3 2.5M11.5 14.5h5"/></svg>',
+    outline: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6.5h11M8 12h11M8 17.5h11"/><circle cx="4.2" cy="6.5" r="1"/><circle cx="4.2" cy="12" r="1"/><circle cx="4.2" cy="17.5" r="1"/></svg>',
+    file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5h8l4 4v13H6z"/><path d="M14 3.5v4h4"/></svg>',
+    folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v10h-17z"/></svg>',
+    plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
+    close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+    collapsePanel: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="1.5"/><path d="M14 4.5v15M9.5 9l3 3-3 3"/></svg>',
+    expandPanel: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="1.5"/><path d="M10 4.5v15M16.5 9l-3 3 3 3"/></svg>',
+    more: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="5" cy="12" r=".8"/><circle cx="12" cy="12" r=".8"/><circle cx="19" cy="12" r=".8"/></svg>',
+    send: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l16-7-6 16-2.5-6.5z"/></svg>',
+    spark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7z"/></svg>',
+    board: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="1.5"/><path d="M9.5 5v14M14.5 5v14"/></svg>',
+    list: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M8 6.5h11M8 12h11M8 17.5h11"/><circle cx="4.2" cy="6.5" r="1"/><circle cx="4.2" cy="12" r="1"/><circle cx="4.2" cy="17.5" r="1"/></svg>',
+    branch: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5.5" r="1.6"/><circle cx="6" cy="18.5" r="1.6"/><circle cx="18" cy="8" r="1.6"/><path d="M6 7.1v9.8M18 9.6c0 3.5-3 4.2-6 4.2-2.5 0-4.5.6-6 2.3"/></svg>',
+    gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3.5v2M12 18.5v2M4.9 7l1.7 1M17.4 16l1.7 1M4.9 17l1.7-1M17.4 8l1.7-1"/></svg>',
+    layout: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="1.5"/><path d="M3.5 9.5h17M9.5 9.5v10"/></svg>',
+    image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M4.5 17l5-4.5 3.5 3 2.5-2 4 3.5"/></svg>'
+  };
+
+  var WORK_DIRS = [
+    { id:'nuomi-core', name:'nuomi-core', path:'~/Codehub/nuomi/crates/nuomi-core', available:true, mounted:true },
+    { id:'web-app', name:'web-app', path:'~/Codehub/nuomi/apps/web', available:true, mounted:true },
+    { id:'docs-site', name:'docs-site', path:'~/Codehub/docs/site', available:true, mounted:true },
+    { id:'legacy-dir', name:'legacy-dir', path:'~/Codehub/old/legacy-dir (不可用)', available:false, mounted:true }
+  ];
+
+  var FILES = {
+    toolbar: {
+      id:'toolbar', tab:'toolbar.ts', path:'src/toolbar.ts', kind:'ts', language:'TypeScript',
+      symbols: [
+        { kind:'iface', name:'ToolbarTarget', line:2, depth:0 },
+        { kind:'fn', name:'resolveTargetDirectory', line:7, depth:0 },
+        { kind:'fn', name:'jumpToConversation', line:16, depth:0 },
+        { kind:'fn', name:'jumpToWorkDirectory', line:22, depth:0 },
+        { kind:'fn', name:'jumpToTerminal', line:28, depth:0 }
+      ],
+      lines: [
+        '<span class="tok-com">// 右侧悬浮工具栏：目标目录解析 + 三向跳转</span>',
+        '<span class="tok-kw">export interface</span> <span class="tok-type">ToolbarTarget</span> {',
+        '  dirId: <span class="tok-kw">string</span> | <span class="tok-kw">null</span>;',
+        '  source: <span class="tok-str">"session"</span> | <span class="tok-str">"focused"</span> | <span class="tok-str">"terminal"</span>;',
+        '}',
+        '',
+        '<span class="tok-kw">export function</span> <span class="tok-fn">resolveTargetDirectory</span>(surface: <span class="tok-type">Surface</span>) {',
+        '  <span class="tok-kw">if</span> (surface === <span class="tok-str">"chat"</span>) {',
+        '    <span class="tok-kw">const</span> bound = activeSession.workDirectory;',
+        '    <span class="tok-kw">return</span> bound ?? focusedDirectory;',
+        '  }',
+        '  <span class="tok-kw">if</span> (surface === <span class="tok-str">"terminal"</span>) <span class="tok-kw">return</span> terminalActiveDir;',
+        '  <span class="tok-kw">return</span> focusedDirectory;',
+        '}',
+        '',
+        '<span class="tok-kw">export async function</span> <span class="tok-fn">jumpToConversation</span>(dir: <span class="tok-type">WorkDirectory</span>) {',
+        '  <span class="tok-kw">const</span> candidates = <span class="tok-kw">await</span> <span class="tok-fn">findBoundConversations</span>(dir.id);',
+        '  <span class="tok-kw">if</span> (candidates.length === <span class="tok-str">1</span>) <span class="tok-fn">selectSession</span>(candidates[<span class="tok-str">0</span>].id);',
+        '  <span class="tok-kw">if</span> (candidates.length &gt; <span class="tok-str">1</span>) <span class="tok-fn">openPicker</span>(candidates);',
+        '}',
+        '',
+        '<span class="tok-kw">export function</span> <span class="tok-fn">jumpToWorkDirectory</span>(dir: <span class="tok-type">WorkDirectory</span>) {',
+        '  <span class="tok-fn">focusDirectory</span>(dir.id);',
+        '  <span class="tok-fn">setActiveArea</span>(<span class="tok-str">"workbench"</span>);',
+        '  <span class="tok-fn">setRightPanel</span>({ hidden: <span class="tok-kw">false</span>, collapsed: <span class="tok-kw">false</span> });',
+        '}',
+        '',
+        '<span class="tok-kw">export async function</span> <span class="tok-fn">jumpToTerminal</span>(dir: <span class="tok-type">WorkDirectory</span>) {',
+        '  <span class="tok-kw">await</span> <span class="tok-fn">hydrateTerminalSessions</span>();',
+        '  <span class="tok-kw">const</span> tab = <span class="tok-fn">ensureTerminal</span>(dir.id);',
+        '  <span class="tok-fn">setActiveArea</span>(<span class="tok-str">"terminal"</span>);',
+        '  <span class="tok-fn">setActiveTerminalDir</span>(dir.id, tab.id);',
+        '}'
+      ]
+    },
+    session: {
+      id:'session', tab:'session.ts', path:'src/session.ts', kind:'ts', language:'TypeScript',
+      symbols: [
+        { kind:'iface', name:'SessionBinding', line:3, depth:0 },
+        { kind:'fn', name:'resolveBoundDirectory', line:8, depth:0 },
+        { kind:'fn', name:'isLegacySession', line:15, depth:0 }
+      ],
+      lines: [
+        '<span class="tok-kw">import type</span> { <span class="tok-type">ConversationDetailDto</span> } <span class="tok-kw">from</span> <span class="tok-str">"./ipc"</span>;',
+        '',
+        '<span class="tok-kw">export interface</span> <span class="tok-type">SessionBinding</span> {',
+        '  sessionId: <span class="tok-kw">string</span>;',
+        '  workDirectoryId: <span class="tok-kw">string</span> | <span class="tok-kw">null</span>;',
+        '}',
+        '',
+        '<span class="tok-kw">export function</span> <span class="tok-fn">resolveBoundDirectory</span>(detail: <span class="tok-type">ConversationDetailDto</span>) {',
+        '  <span class="tok-kw">const</span> dir = detail.workDirectory;',
+        '  <span class="tok-kw">if</span> (dir === <span class="tok-kw">null</span>) <span class="tok-kw">return</span> <span class="tok-kw">null</span>;',
+        '  <span class="tok-kw">if</span> (!dir.available) <span class="tok-kw">return</span> <span class="tok-kw">null</span>;',
+        '  <span class="tok-kw">return</span> dir;',
+        '}',
+        '',
+        '<span class="tok-kw">export function</span> <span class="tok-fn">isLegacySession</span>(b: <span class="tok-type">SessionBinding</span>) {',
+        '  <span class="tok-kw">return</span> b.workDirectoryId === <span class="tok-kw">null</span>;',
+        '}'
+      ]
+    },
+    readme: {
+      id:'readme', tab:'README.md', path:'README.md', kind:'md', language:'Markdown',
+      symbols: [
+        { kind:'h1', name:'右侧悬浮工具栏', line:1, depth:0 },
+        { kind:'h2', name:'交互', line:5, depth:0 },
+        { kind:'h3', name:'一键跳转', line:7, depth:1 },
+        { kind:'h2', name:'实现落点', line:12, depth:0 }
+      ],
+      lines: [
+        '# 右侧悬浮工具栏',
+        '',
+        '把 **大纲** 与三向跳转整合进右侧悬浮工具条。',
+        '',
+        '## 交互',
+        '',
+        '### 一键跳转',
+        '',
+        '在 对话 / 工作目录 / 终端 之间跟随上下文跳转。',
+        '',
+        '## 实现落点',
+        '',
+        '- RightFloatToolbar.tsx',
+        '- useToolbarTargets.ts',
+        '- activeOutline.ts'
+      ]
+    },
+    app: {
+      id:'app', tab:'App.tsx', path:'src/App.tsx', kind:'ts', language:'TypeScript',
+      symbols: [
+        { kind:'fn', name:'App', line:3, depth:0 },
+        { kind:'fn', name:'SurfaceArea', line:12, depth:0 }
+      ],
+      lines: [
+        '<span class="tok-kw">import</span> { <span class="tok-type">RightFloatToolbar</span> } <span class="tok-kw">from</span> <span class="tok-str">"./right-toolbar/RightFloatToolbar"</span>;',
+        '',
+        '<span class="tok-kw">export function</span> <span class="tok-fn">App</span>() {',
+        '  <span class="tok-kw">return</span> (',
+        '    &lt;<span class="tok-type">main</span> className=<span class="tok-str">"app-shell"</span>&gt;',
+        '      &lt;<span class="tok-type">SurfaceArea</span> /&gt;',
+        '      &lt;<span class="tok-type">RightFloatToolbar</span> /&gt;',
+        '    &lt;/<span class="tok-type">main</span>&gt;',
+        '  );',
+        '}',
+        '',
+        '<span class="tok-kw">export function</span> <span class="tok-fn">SurfaceArea</span>() {',
+        '  <span class="tok-kw">return</span> &lt;<span class="tok-type">WorkspaceSurface</span> /&gt;;',
+        '}'
+      ]
+    },
+    pkg: {
+      id:'pkg', tab:'package.json', path:'package.json', kind:'json', language:'JSON',
+      symbols: [],
+      lines: [
+        '{',
+        '  <span class="tok-str">"name"</span>: <span class="tok-str">"nuomi-web"</span>,',
+        '  <span class="tok-str">"private"</span>: <span class="tok-kw">true</span>,',
+        '  <span class="tok-str">"scripts"</span>: {',
+        '    <span class="tok-str">"dev"</span>: <span class="tok-str">"vite --port 1420"</span>,',
+        '    <span class="tok-str">"build"</span>: <span class="tok-str">"vite build"</span>',
+        '  }',
+        '}'
+      ]
+    },
+    index: {
+      id:'index', tab:'index.md', path:'index.md', kind:'md', language:'Markdown',
+      symbols: [
+        { kind:'h1', name:'文档站首页', line:1, depth:0 },
+        { kind:'h2', name:'快速开始', line:5, depth:0 },
+        { kind:'h2', name:'导航', line:9, depth:0 }
+      ],
+      lines: [
+        '# 文档站首页',
+        '',
+        '欢迎使用 nuomi 文档站。',
+        '',
+        '## 快速开始',
+        '',
+        '运行 pnpm dev 启动桌面端开发。',
+        '',
+        '## 导航',
+        '',
+        '右侧悬浮工具栏支持一键跳转。'
+      ]
+    },
+    logo: {
+      id:'logo', tab:'logo.png', path:'assets/logo.png', kind:'image', language:'Image',
+      symbols: [], lines: []
+    }
+  };
+
+  var DIR_TREES = {
+    'nuomi-core': [
+      { type:'folder', name:'src', depth:0 },
+      { type:'file', id:'toolbar', name:'toolbar.ts', depth:1, badge:'TS' },
+      { type:'file', id:'session', name:'session.ts', depth:1, badge:'TS' },
+      { type:'file', id:'readme', name:'README.md', depth:0, badge:'MD' }
+    ],
+    'web-app': [
+      { type:'folder', name:'src', depth:0 },
+      { type:'file', id:'app', name:'App.tsx', depth:1, badge:'TSX' },
+      { type:'file', id:'pkg', name:'package.json', depth:0, badge:'JSON' }
+    ],
+    'docs-site': [
+      { type:'file', id:'index', name:'index.md', depth:0, badge:'MD' },
+      { type:'folder', name:'assets', depth:0 },
+      { type:'file', id:'logo', name:'logo.png', depth:1, badge:'PNG' }
+    ],
+    'legacy-dir': []
+  };
+
+  var NAV_ITEMS = [
+    { view:'chat', label:'对话', icon:ICONS.chat },
+    { view:'steward', label:'管家', icon:ICONS.spark },
+    { view:'board', label:'看板', icon:ICONS.board },
+    { view:'trace', label:'轨迹', icon:ICONS.list },
+    { view:'git', label:'Git', icon:ICONS.branch },
+    { view:'settings', label:'设置', icon:ICONS.gear }
+  ];
+
+  var sessions = [
+    {
+      id:'s1', title:'内核重构 · RoleAgent', role:'核心工程师', avatar:'核', dirId:'nuomi-core', updated:'2 分钟前', rank:6,
+      messages: [
+        { from:'user', time:'10:42', html:'帮我把「大纲」和三向跳转整合成一个右侧悬浮工具栏。' },
+        { from:'agent', name:'核心工程师', avatar:'核', time:'10:43', html:'已按设计整理：<br>· <b>对话</b>：按当前工作目录查找绑定的 RoleAgent 会话<br>· <b>工作目录</b>：聚焦该目录并展开资源管理器<br>· <b>终端</b>：切到该目录的终端，没有则自动新建<br><br>点击右侧悬浮工具栏即可在 <code>nuomi-core</code> 的 对话 / 工作目录 / 终端 之间跳转。' },
+        { from:'user', time:'10:44', html:'如果当前目录还没有绑定会话呢？' },
+        { from:'agent', name:'核心工程师', avatar:'核', time:'10:45', html:'切换到 <code>web-app</code> 后点「对话」会看到空态，并提供「新建 RoleAgent 对话」入口，预选该工作目录。' }
+      ]
+    },
+    {
+      id:'s2', title:'前端样式排查', role:'前端工程师', avatar:'前', dirId:'nuomi-core', updated:'18 分钟前', rank:5,
+      messages: [
+        { from:'user', time:'10:20', html:'检查一下悬浮工具栏在五套主题下的对比度。' },
+        { from:'agent', name:'前端工程师', avatar:'前', time:'10:21', html:'工具栏只使用 <code>--nuomi-*</code> 令牌：背景 <code>raised</code>、正文 <code>ink</code>、激活态 <code>accent</code>。纸白、黑板、网格、电纸、高对比五套主题均保持可见。' }
+      ]
+    },
+    {
+      id:'s3', title:'文档站更新', role:'文档助手', avatar:'文', dirId:'docs-site', updated:'1 小时前', rank:4,
+      messages: [
+        { from:'user', time:'09:50', html:'文档站目录还没有终端，可以一键跳转过去吗？' },
+        { from:'agent', name:'文档助手', avatar:'文', time:'09:51', html:'可以。在对话里点右侧工具栏的「终端」会跳转到终端区域，并在 <code>docs-site</code> 下自动新建一个终端；点「工作目录」会聚焦并展开 <code>docs-site</code>。' }
+      ]
+    },
+    {
+      id:'s5', title:'旧目录会话', role:'核心工程师', avatar:'核', dirId:'legacy-dir', updated:'昨天', rank:2,
+      messages: [
+        { from:'user', time:'昨天 18:10', html:'这个会话绑定的旧目录还在吗？' },
+        { from:'agent', name:'核心工程师', avatar:'核', time:'昨天 18:11', html:'绑定的工作目录 <code>legacy-dir</code> 已不可用：右侧工具栏的跳转按钮会置灰，点击时提示「绑定的工作目录已失效」，不会发起目录聚焦或新建终端。' }
+      ]
+    },
+    {
+      id:'s4', title:'临时提问', role:'未绑定目录', avatar:'问', dirId:null, updated:'3 小时前', rank:3,
+      messages: [
+        { from:'user', time:'08:30', html:'我这个会话没有绑定工作目录，悬浮工具栏还能用吗？' },
+        { from:'agent', name:'核心工程师', avatar:'核', time:'08:31', html:'可以。未绑定会话回退到工作区当前聚焦目录 <code>nuomi-core</code>，工具栏目标也随之使用该目录；标题下会显示「未绑定工作目录 · 跟随聚焦目录」。' }
+      ]
+    }
+  ];
+
+  var terminalsByDir = {
+    'nuomi-core': [
+      {
+        id:'t1', title:'dev · cargo run',
+        lines: [
+          { cls:'cmd', html:'<span class="term-prompt">nuomi-core $</span> cargo run -p nuomi-cli' },
+          { cls:'', html:'   Compiling nuomi-core v0.1.0' },
+          { cls:'', html:'   Compiling nuomi-cli v0.1.0' },
+          { cls:'term-ok', html:'    Finished dev [unoptimized] target(s) in 1.24s' },
+          { cls:'term-muted', html:'     Running target/debug/nuomi-cli' },
+          { cls:'cmd', html:'<span class="term-prompt">nuomi-core $</span> <span class="term-cursor">▌</span>' }
+        ]
+      },
+      {
+        id:'t2', title:'test · cargo test',
+        lines: [
+          { cls:'cmd', html:'<span class="term-prompt">nuomi-core $</span> cargo test -p nuomi-core' },
+          { cls:'term-ok', html:'test result: ok. 1312 passed; 0 failed' },
+          { cls:'cmd', html:'<span class="term-prompt">nuomi-core $</span> <span class="term-cursor">▌</span>' }
+        ]
+      }
+    ],
+    'web-app': [
+      {
+        id:'t3', title:'vite',
+        lines: [
+          { cls:'cmd', html:'<span class="term-prompt">web-app $</span> pnpm dev' },
+          { cls:'term-muted', html:'  VITE v5.3.5  ready in 420 ms' },
+          { cls:'', html:'  Local:   http://localhost:1420/' },
+          { cls:'cmd', html:'<span class="term-prompt">web-app $</span> <span class="term-cursor">▌</span>' }
+        ]
+      }
+    ],
+    'docs-site': [],
+    'legacy-dir': []
+  };
+
+  var state = {
+    theme:'paper-light',
+    area:'chat',
+    view:'chat',
+    viewLabel:'对话',
+    selectedSessionId:'s1',
+    focusedDirId:'nuomi-core',
+    terminalActiveDirId:'nuomi-core',
+    activeTerminalByDir:{ 'nuomi-core':'t1', 'web-app':'t3' },
+    activeFileId:'toolbar',
+    openFiles:['toolbar','session','readme'],
+    mdSource:false,
+    explorerCollapsed:false,
+    outlineOpen:false,
+    popover:null,
+    modal:null,
+    activeLine:null,
+    newSessionSeq:10,
+    terminalSeq:10
+  };
+
+  var pendingFlash = null;
+  var focusAfterRender = null;
+
+  function esc(value){
+    return String(value).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+  function dirById(id){
+    for (var i=0;i<WORK_DIRS.length;i++) if (WORK_DIRS[i].id === id) return WORK_DIRS[i];
+    return null;
+  }
+  function fileById(id){
+    return FILES[id] || null;
+  }
+  function sessionById(id){
+    for (var i=0;i<sessions.length;i++) if (sessions[i].id === id) return sessions[i];
+    return null;
+  }
+  function fileIcon(f){
+    if (!f) return ICONS.file;
+    return f.kind === 'image' ? ICONS.image : ICONS.file;
+  }
+  function toast(msg){
+    var root = document.getElementById('toastRoot');
+    if (!root) return;
+    var el = document.createElement('div');
+    el.className = 'toast';
+    el.setAttribute('role','status');
+    el.textContent = msg;
+    root.appendChild(el);
+    setTimeout(function(){ if (el.parentNode) el.parentNode.removeChild(el); }, 2700);
+  }
+  function bindingShort(sess){
+    if (sess.dirId === null) return '未绑定目录';
+    var d = dirById(sess.dirId);
+    if (!d) return '目录已移除';
+    return d.available ? d.name : d.name + '（不可用）';
+  }
+
+  function getTargetInfo(){
+    var dir = null;
+    if (state.area === 'chat') {
+      var sess = sessionById(state.selectedSessionId);
+      if (sess && sess.dirId !== null) {
+        dir = dirById(sess.dirId);
+        if (!dir) return { dir:null, invalid:true, reason:'绑定的工作目录不存在' };
+        if (!dir.available) return { dir:dir, invalid:true, reason:'绑定的工作目录已失效' };
+        return { dir:dir, invalid:false };
+      }
+      dir = dirById(state.focusedDirId);
+      if (!dir) return { dir:null, invalid:true, reason:'当前工作区没有可用工作目录' };
+      if (!dir.available) return { dir:dir, invalid:true, reason:'聚焦的工作目录已失效' };
+      return { dir:dir, invalid:false };
+    }
+    if (state.area === 'workbench') {
+      dir = dirById(state.focusedDirId);
+      if (!dir) return { dir:null, invalid:true, reason:'当前工作区没有可用工作目录' };
+      if (!dir.available) return { dir:dir, invalid:true, reason:'聚焦的工作目录已失效' };
+      return { dir:dir, invalid:false };
+    }
+    dir = dirById(state.terminalActiveDirId) || dirById(state.focusedDirId);
+    if (!dir) return { dir:null, invalid:true, reason:'当前工作区没有可用工作目录' };
+    if (!dir.available) return { dir:dir, invalid:true, reason:'当前目录已失效' };
+    return { dir:dir, invalid:false };
+  }
+
+  function renderAreaTabs(){
+    var tabs = [
+      { id:'chat', label:'对话', icon:ICONS.chat },
+      { id:'workbench', label:'文件编辑', icon:ICONS.file },
+      { id:'terminal', label:'终端', icon:ICONS.terminal }
+    ];
+    var html = tabs.map(function(tab){
+      var active = state.area === tab.id;
+      return '<button type="button" class="area-tab' + (active ? ' active' : '') + '" role="tab" aria-selected="' + (active ? 'true' : 'false') + '" data-action="set-area" data-area="' + tab.id + '">' + tab.icon + '<span>' + tab.label + '</span></button>';
+    }).join('');
+    document.getElementById('areaTabs').innerHTML = html;
+  }
+
+  function renderLeftRail(){
+    var navHtml = NAV_ITEMS.map(function(item){
+      var active = state.view === item.view && state.area === 'chat';
+      return '<button type="button" class="left-nav-item' + (active ? ' active' : '') + '" data-action="nav-view" data-view="' + item.view + '" data-label="' + item.label + '"' + (active ? ' aria-current="page"' : '') + '>' + item.icon + '<span>' + item.label + '</span></button>';
+    }).join('');
+    var listHtml = sessions.map(function(s){
+      var active = state.view === 'chat' && state.area === 'chat' && state.selectedSessionId === s.id;
+      return '<button type="button" class="conv-item' + (active ? ' active' : '') + '" data-action="select-session" data-id="' + s.id + '"' + (active ? ' aria-current="true"' : '') + ' title="' + esc(s.title) + '">' +
+        '<span class="conv-avatar">' + esc(s.avatar) + '</span>' +
+        '<span class="conv-main"><span class="conv-title">' + esc(s.title) + '</span><span class="conv-sub">' + esc(s.role) + ' · ' + esc(bindingShort(s)) + '</span></span>' +
+        '<span class="conv-time">' + esc(s.updated) + '</span></button>';
+    }).join('');
+    document.getElementById('leftRail').innerHTML =
+      '<div class="left-nav" aria-label="主导航">' + navHtml + '</div>' +
+      '<div class="left-sessions"><div class="left-title"><span>最近对话</span><span>' + sessions.length + ' 个会话</span></div>' + listHtml + '</div>' +
+      '<div class="left-tip">演示提示：左栏切换会话可改变绑定目录；资源管理器底部 / 终端底部可切换工作目录。点击其他主导航可查看「非主区域不显示工具栏」。</div>';
+  }
+
+  function renderToolbar(surface, target){
+    var invalid = target.invalid;
+    function tb(action, icon, label, active, dim, title, extra){
+      var cls = 'tb-btn' + (active ? ' active' : '') + (dim ? ' dim' : '');
+      return '<button type="button" class="' + cls + '"' + (active ? ' aria-current="true"' : '') + (dim ? ' aria-disabled="true"' : '') + ' data-action="' + action + '" title="' + esc(title) + '"' + (extra || '') + '>' +
+        '<span class="tb-ico">' + icon + '</span><span>' + label + '</span></button>';
+    }
+    var html = '<div class="float-toolbar" role="toolbar" aria-label="右侧悬浮工具栏" aria-orientation="vertical">';
+    html += tb('jump-chat', ICONS.chat, '对话', surface === 'chat', invalid, invalid ? '跳转到 RoleAgent 对话（' + target.reason + '）' : '跳转到绑定当前目录的 RoleAgent 对话');
+    html += tb('jump-workdir', ICONS.workdir, '工作目录', surface === 'workbench', invalid, invalid ? '跳转到工作目录（' + target.reason + '）' : '跳转到绑定的工作目录');
+    html += tb('jump-terminal', ICONS.terminal, '终端', surface === 'terminal', invalid, invalid ? '跳转到终端（' + target.reason + '）' : '跳转到该工作目录的终端');
+    if (surface === 'workbench') {
+      var file = fileById(state.activeFileId);
+      var noSymbols = !file || !file.symbols || file.symbols.length === 0;
+      html += '<div class="tb-sep" aria-hidden="true"></div>';
+      html += tb('toggle-outline', ICONS.outline, '大纲', state.outlineOpen && !noSymbols, noSymbols, noSymbols ? '当前文件暂无可导航符号' : '展开或收起当前文件的大纲', ' aria-pressed="' + (state.outlineOpen && !noSymbols ? 'true' : 'false') + '"');
+    }
+    if (state.popover) html += renderPopover(state.popover);
+    if (surface === 'workbench' && state.outlineOpen) {
+      var activeFile = fileById(state.activeFileId);
+      if (activeFile && activeFile.symbols && activeFile.symbols.length > 0) html += renderOutlineFlyout(activeFile);
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function renderPopover(pop){
+    var dir = dirById(pop.dirId);
+    var dirName = dir ? dir.name : '当前目录';
+    if (pop.type === 'conv-empty') {
+      return '<div class="tb-popover" role="dialog" aria-label="工作目录暂无绑定对话">' +
+        '<div class="pop-head"><span>工作目录 · <b>' + esc(dirName) + '</b></span><span>0 个对话</span></div>' +
+        '<div class="pop-empty">当前工作目录暂无绑定的 RoleAgent 对话。可以新建一个并绑定到该目录。</div>' +
+        '<button type="button" class="btn primary" data-action="open-new-conv" data-dir="' + esc(pop.dirId) + '">' + ICONS.plus + ' 新建 RoleAgent 对话</button>' +
+        '<div class="pop-foot">Esc 关闭</div></div>';
+    }
+    var rows = pop.items.map(function(item, i){
+      var isCur = item.id === state.selectedSessionId;
+      return '<button type="button" class="candidate' + (i === pop.activeIndex ? ' active' : '') + '" role="option" aria-selected="' + (i === pop.activeIndex ? 'true' : 'false') + '" data-action="pick-conversation" data-id="' + item.id + '">' +
+        '<span class="conv-avatar">' + esc(item.avatar) + '</span>' +
+        '<span class="cand-main"><span class="cand-title">' + esc(item.title) + (isCur ? '<em class="tag-current">当前</em>' : '') + '</span>' +
+        '<span class="cand-sub">' + esc(item.role) + ' · ' + esc(item.updated) + '</span></span></button>';
+    }).join('');
+    return '<div class="tb-popover" role="dialog" aria-label="选择绑定的 RoleAgent 对话">' +
+      '<div class="pop-head"><span>工作目录 · <b>' + esc(dirName) + '</b></span><span>' + pop.items.length + ' 个绑定对话</span></div>' +
+      '<div class="pop-list" role="listbox" aria-label="绑定当前工作目录的对话">' + rows + '</div>' +
+      '<div class="pop-foot">↑↓ 选择 · Enter 确认 · Esc 关闭</div></div>';
+  }
+
+  function renderOutlineFlyout(file){
+    var rows = file.symbols.map(function(sym){
+      return '<button type="button" class="outline-item' + (state.activeLine === sym.line ? ' current' : '') + '" data-action="outline-jump" data-line="' + sym.line + '" style="padding-left:' + (6 + sym.depth * 12) + 'px">' +
+        '<span class="sym-kind">' + esc(sym.kind) + '</span><span class="sym-name">' + esc(sym.name) + '</span><span class="sym-line">L' + sym.line + '</span></button>';
+    }).join('');
+    return '<div class="outline-flyout tb-popover" role="dialog" aria-label="当前文件大纲">' +
+      '<div class="outline-head"><b>大纲</b><span class="outline-file">' + esc(file.path) + '</span></div>' +
+      '<div class="outline-list" role="listbox" aria-label="符号列表">' + rows + '</div>' +
+      '<div class="pop-foot">↑↓ 选择 · Enter 定位 · Esc 关闭</div></div>';
+  }
+
+  function renderMessage(m){
+    var isUser = m.from === 'user';
+    return '<div class="msg ' + (isUser ? 'user' : 'agent') + '">' +
+      '<span class="msg-avatar">' + esc(isUser ? '我' : (m.avatar || 'A')) + '</span>' +
+      '<div class="msg-col"><div class="msg-meta">' + (isUser ? '<span>你</span>' : '<span>' + esc(m.name || 'RoleAgent') + '</span>') + '<span>' + esc(m.time) + '</span></div>' +
+      '<div class="bubble">' + m.html + '</div></div></div>';
+  }
+
+  function renderChat(){
+    var sess = sessionById(state.selectedSessionId);
+    if (!sess) {
+      return '<div class="surface"><div class="placeholder-view"><h2>未选择对话</h2><p>请从左侧选择一个 RoleAgent 对话。</p></div></div>';
+    }
+    var target = getTargetInfo();
+    var dir = target.dir;
+    var binding;
+    if (sess.dirId === null) {
+      binding = '<span class="binding-chip">未绑定工作目录 · 跟随聚焦目录 ' + esc(dir ? dir.name : '无') + '</span>';
+    } else if (dir && !dir.available) {
+      binding = '<span class="binding-chip warn">绑定工作目录 ' + esc(dir.name) + ' · 不可用</span>';
+    } else {
+      binding = '<span class="binding-chip">绑定工作目录 · ' + esc(dir ? dir.name : '未知') + '</span>';
+    }
+    var msgs = sess.messages.map(renderMessage).join('');
+    return '<div class="surface chat-surface">' +
+      '<div class="chat-head"><div><div class="chat-title">' + esc(sess.title) + '<span class="role-tag">RoleAgent</span></div>' +
+      '<div class="chat-meta"><span>' + esc(sess.role) + '</span><span>·</span>' + binding + '</div></div>' +
+      '<button type="button" class="icon-btn" data-action="noop" title="对话详情（原型）" aria-label="对话详情">' + ICONS.more + '</button></div>' +
+      '<div class="chat-scroll" id="chatScroll">' + msgs + '</div>' +
+      '<div class="composer"><input id="composerInput" type="text" placeholder="给 ' + esc(sess.role) + ' 发送消息…（原型仅演示跳转，不实际发送）" aria-label="消息输入框" />' +
+      '<button type="button" class="btn primary" data-action="noop" title="原型不发送">' + ICONS.send + ' 发送</button></div>' +
+      renderToolbar('chat', target) + '</div>';
+  }
+
+  function inlineMd(text){
+    return text.replace(/[*][*](.+?)[*][*]/g, '<strong>$1</strong>');
+  }
+
+  function renderMarkdown(file){
+    var out = [];
+    file.lines.forEach(function(raw, idx){
+      var line = idx + 1;
+      var text = raw;
+      if (text.indexOf('### ') === 0) out.push('<h3 class="md-block" data-md-line="' + line + '">' + inlineMd(esc(text.slice(4))) + '</h3>');
+      else if (text.indexOf('## ') === 0) out.push('<h2 class="md-block" data-md-line="' + line + '">' + inlineMd(esc(text.slice(3))) + '</h2>');
+      else if (text.indexOf('# ') === 0) out.push('<h1 class="md-block" data-md-line="' + line + '">' + inlineMd(esc(text.slice(2))) + '</h1>');
+      else if (text.indexOf('- ') === 0) out.push('<p class="md-block" data-md-line="' + line + '">· ' + inlineMd(esc(text.slice(2))) + '</p>');
+      else if (text.trim() !== '') out.push('<p class="md-block" data-md-line="' + line + '">' + inlineMd(esc(text)) + '</p>');
+    });
+    return '<div class="md-pane"><div class="md-doc">' + out.join('') + '</div></div>';
+  }
+
+  function renderCode(file){
+    var lineHtml = file.lines.map(function(html, idx){
+      var line = idx + 1;
+      var active = state.activeLine === line;
+      return '<div class="line' + (active ? ' active' : '') + '" data-code-line="' + line + '"><span class="ln" aria-hidden="true"></span><span class="code">' + html + '</span></div>';
+    }).join('');
+    return '<div class="code-pane" role="region" aria-label="' + esc(file.path) + '">' + lineHtml + '</div>';
+  }
+
+  function renderEditorBody(file){
+    if (file.kind === 'image') {
+      return '<div class="preview-pane"><div class="img-mock">' + ICONS.image + '</div><div><b>' + esc(file.tab) + '</b> · 图片预览</div><div class="small">当前预览没有可导航符号，「大纲」按钮置灰并给出提示。</div></div>';
+    }
+    if (file.kind === 'md') {
+      var modeBtn = '<button type="button" class="view-toggle" data-action="toggle-md-mode" aria-label="' + (state.mdSource ? '切换到所见即所得' : '切换到源码') + '" title="' + (state.mdSource ? '切换到所见即所得' : '切换到源码') + '">&lt;/&gt;</button>';
+      return (state.mdSource ? renderCode(file) : renderMarkdown(file)) + modeBtn;
+    }
+    return renderCode(file);
+  }
+
+  function renderEditorStatus(file){
+    return '<div class="editor-status"><span>Ln ' + (state.activeLine || 1) + ', Col 1</span><span>Spaces: 2</span><span>UTF-8</span><span>' + esc(file.language) + '</span><span class="status-right">' + (file.symbols.length > 0 ? '符号大纲：可用（右侧工具栏）' : '符号大纲：无可导航符号') + '</span></div>';
+  }
+
+  function renderExplorer(){
+    if (state.explorerCollapsed) {
+      return '<aside class="explorer collapsed" aria-label="资源管理器">' +
+        '<button type="button" class="icon-btn" data-action="expand-explorer" aria-label="展开资源管理器" title="展开资源管理器">' + ICONS.expandPanel + '</button>' +
+        '<span class="dock-dot" aria-hidden="true">N</span><span class="dock-dot" aria-hidden="true">W</span><span class="dock-dot" aria-hidden="true">D</span>' +
+        '</aside>';
+    }
+    var dir = dirById(state.focusedDirId);
+    var rows;
+    if (!dir || !dir.available) {
+      rows = '<div class="tree-empty">当前聚焦目录不可用，无法列出文件。<br>可从下方选择其他工作目录。</div>';
+    } else {
+      var tree = DIR_TREES[dir.id] || [];
+      rows = tree.map(function(node){
+        var pad = 5 + node.depth * 14;
+        if (node.type === 'folder') {
+          return '<div class="tree-row folder" style="padding-left:' + pad + 'px"><span class="tw">▾</span>' + ICONS.folder + '<span>' + esc(node.name) + '</span></div>';
+        }
+        var f = fileById(node.id);
+        var active = f && f.id === state.activeFileId;
+        return '<button type="button" class="tree-row' + (active ? ' selected' : '') + '" style="padding-left:' + (pad + 10) + 'px" data-action="file-select" data-id="' + node.id + '">' + fileIcon(f) + '<span class="tree-name">' + esc(node.name) + '</span>' + (node.badge ? '<span class="file-ext">' + esc(node.badge) + '</span>' : '') + '</button>';
+      }).join('');
+    }
+    var dirRows = WORK_DIRS.map(function(d){
+      var active = d.id === state.focusedDirId;
+      return '<button type="button" class="dir-row' + (active ? ' active' : '') + (d.available ? '' : ' dim') + '" data-action="focus-dir" data-id="' + d.id + '" title="' + esc(d.path) + '">' +
+        '<span class="dir-initial">' + esc(d.name.charAt(0).toUpperCase()) + '</span><span class="dir-name">' + esc(d.name) + '</span>' + (d.available ? '' : '<span class="file-ext">不可用</span>') + '</button>';
+    }).join('');
+    return '<aside class="explorer" aria-label="资源管理器">' +
+      '<div class="ex-head"><b>资源管理器</b><span class="ex-actions"><button type="button" class="mini-btn" data-action="noop" title="切换工作区（原型）">切换工作区</button><button type="button" class="icon-btn" data-action="collapse-explorer" aria-label="收起资源管理器" title="收起资源管理器">' + ICONS.collapsePanel + '</button></span></div>' +
+      '<div class="ex-workspace">当前工作区 · <b>nuomi</b> · 聚焦目录 <b>' + esc(dir ? dir.name : '无') + '</b></div>' +
+      '<div class="tree">' + rows + '</div>' +
+      '<div class="ex-bottom"><div class="ex-bottom-head"><span>工作目录</span><button type="button" class="mini-btn" data-action="noop" title="浏览新目录（原型）">＋ 添加</button></div><div class="ex-dirs">' + dirRows + '</div></div>' +
+      '</aside>';
+  }
+
+  function renderWorkbench(){
+    var target = getTargetInfo();
+    var file = fileById(state.activeFileId) || fileById('toolbar');
+    var tabs = state.openFiles.map(function(id){
+      var f = fileById(id);
+      if (!f) return '';
+      var active = f.id === file.id;
+      return '<button type="button" class="file-tab' + (active ? ' active' : '') + '" data-action="file-select" data-id="' + f.id + '" role="tab" aria-selected="' + (active ? 'true' : 'false') + '">' + fileIcon(f) + '<span>' + esc(f.tab) + '</span>' + (f.kind === 'md' ? '<span class="file-ext">MD</span>' : '') + '</button>';
+    }).join('');
+    var focusedDir = dirById(state.focusedDirId);
+    var crumb = focusedDir ? (focusedDir.name + ' / ' + file.path) : file.path;
+    return '<div class="surface workbench-surface"><div class="editor-layout"><div class="editor-col">' +
+      '<div class="file-tabs" role="tablist" aria-label="打开的文件">' + tabs + '</div>' +
+      '<div class="breadcrumb">nuomi / ' + esc(crumb) + '</div>' +
+      '<div class="editor-body">' + renderEditorBody(file) + '</div>' +
+      renderEditorStatus(file) +
+      renderToolbar('workbench', target) +
+      '</div>' + renderExplorer() + '</div></div>';
+  }
+
+  function makeTerminal(dir){
+    state.terminalSeq += 1;
+    var id = 't' + state.terminalSeq;
+    var name = dir ? dir.name : 'workspace';
+    var path = dir ? dir.path : '~';
+    return {
+      id:id, title:'终端 ' + state.terminalSeq,
+      lines: [
+        { cls:'cmd', html:'<span class="term-prompt">' + esc(name) + ' $</span> pwd' },
+        { cls:'', html:esc(path) },
+        { cls:'cmd', html:'<span class="term-prompt">' + esc(name) + ' $</span> <span class="term-cursor">▌</span>' }
+      ]
+    };
+  }
+
+  function renderTerminal(){
+    var target = getTargetInfo();
+    var dirId = state.terminalActiveDirId;
+    var dir = dirById(dirId);
+    var list = terminalsByDir[dirId] || [];
+    var activeId = state.activeTerminalByDir[dirId];
+    var activeExists = false;
+    for (var i=0;i<list.length;i++) if (list[i].id === activeId) activeExists = true;
+    if (!activeExists) activeId = list.length ? list[list.length - 1].id : null;
+    var tabs = list.map(function(t){
+      var active = t.id === activeId;
+      return '<button type="button" class="term-tab' + (active ? ' active' : '') + '" role="tab" aria-selected="' + (active ? 'true' : 'false') + '" data-action="terminal-tab" data-id="' + t.id + '">' + ICONS.terminal + '<span>' + esc(t.title) + '</span></button>';
+    }).join('');
+    var body;
+    if (!list.length) {
+      body = '<div class="term-empty">' + (dir && dir.available ? '<p>工作目录 <b>' + esc(dir.name) + '</b> 还没有终端。</p><button type="button" class="btn primary" data-action="terminal-new">' + ICONS.plus + ' 新建终端</button>' : '<p>当前工作目录不可用。</p>') + '</div>';
+    } else {
+      var activeTerm = null;
+      for (var j=0;j<list.length;j++) if (list[j].id === activeId) activeTerm = list[j];
+      var lines = activeTerm.lines.map(function(l){
+        return '<div class="term-line ' + (l.cls || '') + '">' + l.html + '</div>';
+      }).join('');
+      body = '<div class="term-body" role="log" aria-label="终端输出">' + lines + '</div>';
+    }
+    var dirChips = WORK_DIRS.map(function(d){
+      var count = (terminalsByDir[d.id] || []).length;
+      var active = d.id === dirId;
+      return '<button type="button" class="dir-chip' + (active ? ' active' : '') + (d.available ? '' : ' dim') + '" data-action="terminal-dir" data-id="' + d.id + '" title="' + esc(d.path) + '">' + esc(d.name) + '<span class="dir-count">' + count + '</span></button>';
+    }).join('');
+    return '<div class="surface terminal-surface"><div class="editor-layout"><div class="terminal-col">' +
+      '<div class="term-tabs" role="tablist" aria-label="终端"><span class="term-dir-label">' + esc(dir ? dir.name : '工作目录') + '</span>' + tabs +
+      '<button type="button" class="icon-btn" data-action="terminal-new" aria-label="新建终端" title="新建终端">' + ICONS.plus + '</button></div>' +
+      body +
+      '<div class="term-dir-nav" aria-label="终端工作目录"><span class="term-dir-label">工作目录</span>' + dirChips + '</div>' +
+      renderToolbar('terminal', target) +
+      '</div>' + renderExplorer() + '</div></div>';
+  }
+
+  function renderPlaceholder(){
+    var label = state.viewLabel || '其他页面';
+    return '<div class="surface placeholder-view" role="region" aria-label="' + esc(label) + '">' + ICONS.layout +
+      '<h2>' + esc(label) + '</h2>' +
+      '<p>右侧悬浮工具栏只在 <b>对话 / 文件编辑 / 终端</b> 三个主区域显示。</p>' +
+      '<p class="small">当前是非主区域页面，因此不渲染悬浮工具栏。</p>' +
+      '<button type="button" class="btn primary" data-action="set-area" data-area="chat">返回对话</button></div>';
+  }
+
+  function renderMain(){
+    var el = document.getElementById('mainArea');
+    if (state.area === 'workbench') el.innerHTML = renderWorkbench();
+    else if (state.area === 'terminal') el.innerHTML = renderTerminal();
+    else if (state.view === 'chat') el.innerHTML = renderChat();
+    else el.innerHTML = renderPlaceholder();
+  }
+
+  function renderModal(){
+    var root = document.getElementById('modalRoot');
+    if (!state.modal) { root.innerHTML = ''; return; }
+    var dir = dirById(state.modal.dirId);
+    root.innerHTML = '<div class="modal-scrim" data-action="modal-scrim">' +
+      '<div class="modal-card" role="dialog" aria-modal="true" aria-label="新建 RoleAgent 对话">' +
+      '<div class="modal-head"><span>新建 RoleAgent 对话</span><button type="button" class="icon-btn" data-action="close-modal" aria-label="关闭">' + ICONS.close + '</button></div>' +
+      '<label class="modal-field">标题<input id="newConTitle" type="text" placeholder="可选，默认「未命名对话」" /></label>' +
+      '<label class="modal-field">RoleAgent<select id="newConRole"><option>核心工程师</option><option>前端工程师</option><option>文档助手</option></select></label>' +
+      '<div class="modal-row"><span>工作区</span><b>nuomi</b></div>' +
+      '<div class="modal-row"><span>绑定工作目录</span><b>' + esc(dir ? dir.name : '未知') + '</b><span class="file-ext">已预选</span></div>' +
+      '<div class="modal-foot"><button type="button" class="btn" data-action="close-modal">取消</button><button type="button" class="btn primary" data-action="create-conv" data-dir="' + esc(state.modal.dirId) + '">创建并跳转</button></div>' +
+      '</div></div>';
+  }
+
+  function afterRender(){
+    if (focusAfterRender) {
+      var f = document.querySelector(focusAfterRender);
+      if (f && f.focus) f.focus();
+      focusAfterRender = null;
+    }
+    if (pendingFlash !== null) {
+      var line = pendingFlash;
+      pendingFlash = null;
+      var el = document.querySelector('#mainArea [data-code-line="' + line + '"], #mainArea [data-md-line="' + line + '"]');
+      if (el) {
+        if (el.scrollIntoView) el.scrollIntoView({ block:'center', behavior:'smooth' });
+        el.classList.add('flash');
+        setTimeout(function(){ el.classList.remove('flash'); }, 900);
+      }
+    }
+    var cs = document.getElementById('chatScroll');
+    if (cs) cs.scrollTop = cs.scrollHeight;
+  }
+
+  function render(){
+    document.documentElement.setAttribute('data-theme', state.theme);
+    var themeBtns = document.querySelectorAll('[data-theme-btn]');
+    for (var i=0;i<themeBtns.length;i++) {
+      var on = themeBtns[i].getAttribute('data-theme-btn') === state.theme;
+      themeBtns[i].classList.toggle('active', on);
+      themeBtns[i].setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    renderAreaTabs();
+    renderLeftRail();
+    renderMain();
+    renderModal();
+    afterRender();
+  }
+
+  function selectArea(area){
+    state.area = area;
+    if (area === 'chat') state.view = 'chat';
+    state.popover = null;
+    if (area !== 'workbench') state.outlineOpen = false;
+  }
+
+  function selectNav(view, label){
+    if (view === 'chat') {
+      state.view = 'chat';
+      state.viewLabel = '对话';
+      state.area = 'chat';
+    } else {
+      state.view = view;
+      state.viewLabel = label || '其他页面';
+      state.area = 'chat';
+    }
+    state.popover = null;
+    state.outlineOpen = false;
+  }
+
+  function pickConversation(id){
+    var s = sessionById(id);
+    if (!s) return;
+    state.selectedSessionId = id;
+    state.area = 'chat';
+    state.view = 'chat';
+    state.viewLabel = '对话';
+    state.popover = null;
+    state.outlineOpen = false;
+    toast('已跳转到 RoleAgent 对话：' + s.title);
+  }
+
+  function doJumpChat(){
+    var target = getTargetInfo();
+    if (target.invalid) { toast(target.reason); return; }
+    var candidates = sessions.filter(function(s){ return s.dirId === target.dir.id; });
+    candidates.sort(function(a,b){ return b.rank - a.rank; });
+    if (candidates.length === 0) {
+      state.popover = { type:'conv-empty', dirId:target.dir.id };
+      state.outlineOpen = false;
+      focusAfterRender = '.tb-popover .btn.primary';
+      return;
+    }
+    if (candidates.length === 1) { pickConversation(candidates[0].id); return; }
+    var curIdx = 0;
+    for (var i=0;i<candidates.length;i++) if (candidates[i].id === state.selectedSessionId) curIdx = i;
+    state.popover = { type:'conv-list', dirId:target.dir.id, items:candidates, activeIndex:curIdx };
+    state.outlineOpen = false;
+    focusAfterRender = '.candidate.active';
+  }
+
+  function doJumpWorkdir(){
+    var target = getTargetInfo();
+    if (target.invalid) { toast(target.reason); return; }
+    var dir = target.dir;
+    state.focusedDirId = dir.id;
+    state.area = 'workbench';
+    state.popover = null;
+    state.outlineOpen = false;
+    var expanded = false;
+    if (state.explorerCollapsed) { state.explorerCollapsed = false; expanded = true; }
+    toast('已跳转到工作目录：' + dir.name + (expanded ? '（已展开资源管理器）' : ''));
+  }
+
+  function doJumpTerminal(){
+    var target = getTargetInfo();
+    if (target.invalid) { toast(target.reason); return; }
+    var dir = target.dir;
+    state.terminalActiveDirId = dir.id;
+    state.area = 'terminal';
+    state.popover = null;
+    state.outlineOpen = false;
+    var list = terminalsByDir[dir.id] || (terminalsByDir[dir.id] = []);
+    var created = false;
+    if (list.length === 0) {
+      var term = makeTerminal(dir);
+      list.push(term);
+      state.activeTerminalByDir[dir.id] = term.id;
+      created = true;
+    } else {
+      var activeId = state.activeTerminalByDir[dir.id];
+      var exists = false;
+      for (var i=0;i<list.length;i++) if (list[i].id === activeId) exists = true;
+      if (!exists) state.activeTerminalByDir[dir.id] = list[list.length - 1].id;
+    }
+    toast(created ? ('已在 ' + dir.name + ' 自动新建终端并跳转') : ('已跳转到 ' + dir.name + ' 的终端'));
+  }
+
+  function doToggleOutline(){
+    var f = fileById(state.activeFileId);
+    if (!f || !f.symbols || f.symbols.length === 0) {
+      toast('当前文件暂无可导航符号');
+      return;
+    }
+    if (!state.outlineOpen) {
+      state.popover = null;
+      state.outlineOpen = true;
+      focusAfterRender = '.outline-item';
+    } else {
+      state.outlineOpen = false;
+      focusAfterRender = '[data-action="toggle-outline"]';
+    }
+  }
+
+  function doFocusDir(id){
+    var dir = dirById(id);
+    if (!dir) return;
+    if (!dir.available) { toast('工作目录已失效：' + dir.name); return; }
+    state.focusedDirId = id;
+    state.popover = null;
+    toast('已聚焦工作目录：' + dir.name);
+  }
+
+  function doTerminalDir(id){
+    var dir = dirById(id);
+    if (!dir) return;
+    if (!dir.available) { toast('工作目录已失效：' + dir.name); return; }
+    state.terminalActiveDirId = id;
+    state.popover = null;
+  }
+
+  function doTerminalNew(){
+    var dir = dirById(state.terminalActiveDirId);
+    if (!dir || !dir.available) { toast('当前工作目录不可用，无法新建终端'); return; }
+    var list = terminalsByDir[dir.id] || (terminalsByDir[dir.id] = []);
+    var term = makeTerminal(dir);
+    list.push(term);
+    state.activeTerminalByDir[dir.id] = term.id;
+    toast('已在 ' + dir.name + ' 新建终端');
+  }
+
+  function doFileSelect(id){
+    var f = fileById(id);
+    if (!f) return;
+    if (state.openFiles.indexOf(id) === -1) state.openFiles.push(id);
+    state.activeFileId = id;
+    state.activeLine = null;
+    pendingFlash = null;
+    if (state.area !== 'workbench') {
+      state.area = 'workbench';
+      state.outlineOpen = false;
+      state.popover = null;
+    }
+    if (!f.symbols || f.symbols.length === 0) state.outlineOpen = false;
+  }
+
+  function doOpenNewConv(dirId){
+    state.popover = null;
+    state.modal = { dirId:dirId };
+  }
+
+  function doCreateConv(dirId){
+    var roleEl = document.getElementById('newConRole');
+    var titleEl = document.getElementById('newConTitle');
+    var role = roleEl ? roleEl.value : '核心工程师';
+    var title = titleEl && titleEl.value.trim() !== '' ? titleEl.value.trim() : '未命名对话';
+    var dir = dirById(dirId);
+    state.newSessionSeq += 1;
+    var id = 's' + state.newSessionSeq;
+    var avatar = role.charAt(0);
+    sessions.unshift({
+      id:id, title:title, role:role, avatar:avatar, dirId:dirId, updated:'刚刚', rank:99,
+      messages: [
+        { from:'agent', name:role, avatar:avatar, time:'刚刚', html:'已创建并绑定工作目录 <code>' + esc(dir ? dir.name : dirId) + '</code>。可以直接开始协作。' }
+      ]
+    });
+    state.selectedSessionId = id;
+    state.modal = null;
+    state.popover = null;
+    state.area = 'chat';
+    state.view = 'chat';
+    state.viewLabel = '对话';
+    toast('已新建并跳转到 RoleAgent 对话：' + title);
+  }
+
+  function dispatch(action, el){
+    var id;
+    if (action === 'set-area') {
+      selectArea(el.getAttribute('data-area'));
+    } else if (action === 'nav-view') {
+      selectNav(el.getAttribute('data-view'), el.getAttribute('data-label'));
+    } else if (action === 'select-session') {
+      id = el.getAttribute('data-id');
+      if (sessionById(id)) {
+        state.selectedSessionId = id;
+        state.area = 'chat';
+        state.view = 'chat';
+        state.viewLabel = '对话';
+        state.popover = null;
+        state.outlineOpen = false;
+      }
+    } else if (action === 'jump-chat') {
+      doJumpChat();
+    } else if (action === 'jump-workdir') {
+      doJumpWorkdir();
+    } else if (action === 'jump-terminal') {
+      doJumpTerminal();
+    } else if (action === 'toggle-outline') {
+      doToggleOutline();
+    } else if (action === 'outline-jump') {
+      state.activeLine = Number(el.getAttribute('data-line'));
+      pendingFlash = state.activeLine;
+      focusAfterRender = '.outline-item.current';
+    } else if (action === 'pick-conversation') {
+      pickConversation(el.getAttribute('data-id'));
+    } else if (action === 'open-new-conv') {
+      doOpenNewConv(el.getAttribute('data-dir'));
+    } else if (action === 'close-modal') {
+      state.modal = null;
+    } else if (action === 'modal-scrim') {
+      state.modal = null;
+    } else if (action === 'create-conv') {
+      doCreateConv(el.getAttribute('data-dir'));
+    } else if (action === 'collapse-explorer') {
+      state.explorerCollapsed = true;
+    } else if (action === 'expand-explorer') {
+      state.explorerCollapsed = false;
+    } else if (action === 'focus-dir') {
+      doFocusDir(el.getAttribute('data-id'));
+    } else if (action === 'file-select') {
+      doFileSelect(el.getAttribute('data-id'));
+    } else if (action === 'toggle-md-mode') {
+      state.mdSource = !state.mdSource;
+      focusAfterRender = '[data-action="toggle-md-mode"]';
+    } else if (action === 'terminal-new') {
+      doTerminalNew();
+    } else if (action === 'terminal-tab') {
+      state.activeTerminalByDir[state.terminalActiveDirId] = el.getAttribute('data-id');
+    } else if (action === 'terminal-dir') {
+      doTerminalDir(el.getAttribute('data-id'));
+    } else if (action === 'noop') {
+      toast('原型仅演示右侧悬浮工具栏相关交互');
+    }
+    render();
+  }
+
+  document.addEventListener('click', function(e){
+    var target = e.target && e.target.nodeType === 1 ? e.target : null;
+    if (!target) return;
+    var themeBtn = target.closest('[data-theme-btn]');
+    if (themeBtn) {
+      state.theme = themeBtn.getAttribute('data-theme-btn');
+      render();
+      return;
+    }
+    if (state.modal) {
+      var mEl = target.closest('[data-action]');
+      var mAct = mEl ? mEl.getAttribute('data-action') : null;
+      if (mAct === 'modal-scrim') {
+        if (target === mEl) { state.modal = null; render(); }
+        return;
+      }
+      if (mAct && mEl.closest('.modal-card')) {
+        dispatch(mAct, mEl);
+        return;
+      }
+      return;
+    }
+    var actionEl = target.closest('[data-action]');
+    if (actionEl) {
+      dispatch(actionEl.getAttribute('data-action'), actionEl);
+      return;
+    }
+    if (state.popover || state.outlineOpen) {
+      if (target.closest('.tb-popover, .outline-flyout, .float-toolbar')) return;
+      state.popover = null;
+      state.outlineOpen = false;
+      render();
+    }
+  });
+
+  document.addEventListener('keydown', function(e){
+    if (state.modal) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        state.modal = null;
+        render();
+      }
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (state.popover) {
+        e.preventDefault();
+        state.popover = null;
+        focusAfterRender = '[data-action="jump-chat"]';
+        render();
+        return;
+      }
+      if (state.outlineOpen) {
+        e.preventDefault();
+        state.outlineOpen = false;
+        focusAfterRender = '[data-action="toggle-outline"]';
+        render();
+        return;
+      }
+      return;
+    }
+    if (state.popover && state.popover.type === 'conv-list') {
+      var pop = state.popover;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        pop.activeIndex = (pop.activeIndex + 1) % pop.items.length;
+        focusAfterRender = '.candidate.active';
+        render();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        pop.activeIndex = (pop.activeIndex - 1 + pop.items.length) % pop.items.length;
+        focusAfterRender = '.candidate.active';
+        render();
+        return;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (pop.items[pop.activeIndex]) pickConversation(pop.items[pop.activeIndex].id);
+        render();
+        return;
+      }
+    }
+    var active = document.activeElement;
+    if (state.outlineOpen && active && active.closest && active.closest('.outline-flyout')) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        var items = Array.prototype.slice.call(document.querySelectorAll('.outline-item'));
+        if (items.length) {
+          e.preventDefault();
+          var idx = items.indexOf(active);
+          if (idx < 0) idx = 0;
+          var next = e.key === 'ArrowDown' ? Math.min(items.length - 1, idx + 1) : Math.max(0, idx - 1);
+          items[next].focus();
+        }
+      }
+    }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

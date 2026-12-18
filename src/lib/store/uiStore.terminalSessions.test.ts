@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ipc } from "../ipc/client";
+import { injectIpcCommands, ipc } from "../ipc/client";
+import { testDoubleCommands } from "../ipc/test-double";
 import "../../test/helpers";
 import {
   TERMINAL_SESSIONS_SETTINGS_KEY,
@@ -160,5 +161,49 @@ describe("uiStore — terminal session persistence", () => {
     await ipc.appSettingSet(TERMINAL_SESSIONS_SETTINGS_KEY, "{not json");
     await useUiStore.getState().hydrateTerminalSessions();
     expect(useUiStore.getState().terminalByWorkspace[ws]).toBeUndefined();
+  });
+
+  it("defers persistence writes while hydration is still loading", async () => {
+    vi.useFakeTimers();
+    try {
+      const base = testDoubleCommands();
+      const deferred: {
+        resolve: ((result: Awaited<ReturnType<typeof base.appSettingGet>>) => void) | null;
+      } = { resolve: null };
+      const pendingGet = new Promise<Awaited<ReturnType<typeof base.appSettingGet>>>((resolve) => {
+        deferred.resolve = resolve;
+      });
+      let setCalls = 0;
+      injectIpcCommands({
+        ...base,
+        appSettingGet: async (key) => (key === TERMINAL_SESSIONS_SETTINGS_KEY ? pendingGet : base.appSettingGet(key)),
+        appSettingSet: async (key, value) => {
+          if (key === TERMINAL_SESSIONS_SETTINGS_KEY) setCalls += 1;
+          return base.appSettingSet(key, value);
+        },
+      });
+
+      const hydration = useUiStore.getState().hydrateTerminalSessions();
+      useUiStore.getState().addTerminal(ws, term({ id: "live" }));
+      await vi.advanceTimersByTimeAsync(300);
+      expect(setCalls).toBe(0);
+
+      const blob = JSON.stringify({
+        version: 1,
+        workspaces: {
+          [ws]: {
+            activeDirId: "d1",
+            activeTerminalByDir: { d1: "old" },
+            terminals: [{ id: "old", title: "Old", createdAt: 1, dirId: "d1" }],
+          },
+        },
+      });
+      deferred.resolve?.({ status: "ok", data: blob });
+      await hydration;
+      await Promise.resolve();
+      expect(setCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

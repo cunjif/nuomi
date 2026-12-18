@@ -12,7 +12,7 @@ import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { ipc } from "../../lib/ipc/client";
 import { describeError } from "../../i18n";
 import { treeBucketKey, useUiStore } from "../../lib/store/uiStore";
-import { createTerminalInstance } from "../terminal/createTerminal";
+import { createAndAddTerminal } from "../terminal/createTerminal";
 import { useOpenWorkspace } from "../../lib/store/workspaceQueries";
 import { ContextMenu, type ContextMenuItem } from "../../components/ui/ContextMenu";
 import { languageForPath } from "./editorLanguage";
@@ -61,6 +61,13 @@ function useNodeCtx(): NodeContext {
 
 export function FileTree({ workspaceId }: { workspaceId: string }): ReactNode {
   const { t } = useTranslation();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const qc = useQueryClient();
   const { data: openWorkspace } = useOpenWorkspace();
   const hasDirectories = (openWorkspace?.directories ?? []).some((d) => d.mounted);
@@ -128,21 +135,20 @@ export function FileTree({ workspaceId }: { workspaceId: string }): ReactNode {
   const renameMut = useRename();
 
   const setActiveArea = useUiStore((s) => s.setActiveArea);
-  const addTerminal = useUiStore((s) => s.addTerminal);
 
   function createRunTerminal(cmd: string, title: string): void {
     if (workspaceId === null) return;
-    // Bind to the directory currently selected in the terminal bottom nav
-    // (`undefined` lets createTerminalInstance pick the workspace default).
-    const bucket = useUiStore.getState().terminalByWorkspace[workspaceId];
-    void createTerminalInstance({
+    // Omitted dirId binds to the terminal bucket's active directory after
+    // hydration (falling back to the workspace default).
+    void createAndAddTerminal({
       workspaceId,
-      dirId: bucket?.activeDirId ?? undefined,
-      existing: bucket?.terminals ?? [],
       title,
       initialCommand: cmd,
-    }).then((instance) => {
-      addTerminal(workspaceId, instance);
+    }).then(() => {
+      if (!mountedRef.current) return;
+      const live = useUiStore.getState();
+      if (live.activeWorkspaceId !== workspaceId) return;
+      if (live.activeArea !== "workbench" && live.activeArea !== "terminal") return;
       setActiveArea("terminal");
     });
   }

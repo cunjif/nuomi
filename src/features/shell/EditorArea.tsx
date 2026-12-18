@@ -24,6 +24,7 @@ import { WorkspaceListDialog } from "./WorkspaceListDialog";
 import { RunEntryButtons } from "./run/RunEntryButtons";
 import { RunStatusBar } from "./run/RunStatusBar";
 import { RightPanelDock } from "./RightPanelDock";
+import { RightFloatToolbar } from "./right-toolbar/RightFloatToolbar";
 import { EditorSelectionHost } from "../editor-selection/EditorSelectionHost";
 import { PanelResizer } from "../../components/ui/PanelResizer";
 import {
@@ -130,7 +131,7 @@ export function EditorArea({ workspaceId }: { workspaceId: string }): ReactNode 
         {/* Editor column: Monaco header/body/status live inside MonacoTab;
         the column itself never scrolls (Monaco owns its own viewport).
         Overlays (extension floating panels) anchor here. */}
-        <div ref={editorColumnRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div ref={editorColumnRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col pr-16">
           <EditorSelectionHost workspaceId={workspaceId} editorColumnRef={editorColumnRef}>
             {activeTempEntry !== null ? (
               <EditableTempFileTab
@@ -155,6 +156,7 @@ export function EditorArea({ workspaceId }: { workspaceId: string }): ReactNode 
             <overlay.Component key={overlay.id} />
           ))}
           {isEditorExtensionEnabled("workbench.runPanel") && <RunStatusBar />}
+          <RightFloatToolbar workspaceId={workspaceId} surface="workbench" />
         </div>
         {/* Explorer sidebar (right, per 用户截图): workspace actions + root
         label on top, then ONE scroll container for the whole tree. Hidden

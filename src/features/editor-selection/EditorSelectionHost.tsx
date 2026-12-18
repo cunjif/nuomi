@@ -444,11 +444,16 @@ export function EditorSelectionHost({
     const sel = activeSelectionRef.current;
     if (floating === null || card === null || column === null || sel === null) return;
     const host = column.getBoundingClientRect();
+    const hostStyle = window.getComputedStyle(column);
+    const paddingLeft = Number.parseFloat(hostStyle.paddingLeft) || 0;
+    const paddingRight = Number.parseFloat(hostStyle.paddingRight) || 0;
+    const contentLeft = host.left + paddingLeft;
+    const contentRight = host.right - paddingRight;
     const cardRect = card.getBoundingClientRect();
     const s = sel.rect;
     const gap = 10;
     let left = s.left + s.width / 2 - cardRect.width / 2;
-    left = clamp(left, host.left + 8, Math.max(host.left + 8, host.right - cardRect.width - 8));
+    left = clamp(left, contentLeft + 8, Math.max(contentLeft + 8, contentRight - cardRect.width - 8));
     let top = s.top - cardRect.height - gap;
     let below = false;
     if (top < host.top + 8) {

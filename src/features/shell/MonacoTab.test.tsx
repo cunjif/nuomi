@@ -12,6 +12,7 @@ import {
   setEditorExtensionEnabled,
 } from "../../lib/editor-ext";
 import { requestOpenSymbol } from "../../lib/editor-ext/indexer/workspace-index";
+import { getActiveOutline } from "../../lib/editor-ext/activeOutline";
 import {
   applySdkLanguageEntries,
   resetLanguageRegistryForTest,
@@ -83,7 +84,7 @@ describe("MonacoTab — edit + Ctrl+S save flow (AC10)", () => {
     await screen.findByText("文件已保存");
   });
 
-  it("shows the outline beside the WYSIWYG pane and drops the rendered preview in source mode", async () => {
+  it("publishes the markdown outline to the shell toolbar registry and drops the rendered preview in source mode", async () => {
     tdSeedFiles({ "doc.md": "# Title\n\nbody" });
     const base = testDoubleCommands();
     injectIpcCommands({ ...base });
@@ -91,20 +92,20 @@ describe("MonacoTab — edit + Ctrl+S save flow (AC10)", () => {
     renderTab("doc.md");
 
     await screen.findByTestId("wysiwyg-editor");
-    // Outline toggle next to the WYSIWYG pane; the floating panel defaults
-    // closed and opens on click — headings become symbol rows.
-    const outlineToggle = screen.getByRole("button", { name: "大纲" });
-    expect(outlineToggle).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(outlineToggle);
-    expect(outlineToggle).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("button", { name: "Title" })).toBeInTheDocument();
+    // The outline toggle moved into the shell right floating toolbar; the
+    // editor itself only keeps the view-mode toggle here.
+    expect(screen.queryByRole("button", { name: "大纲" })).toBeNull();
+    await waitFor(() => expect(getActiveOutline()?.path).toBe("doc.md"));
+    expect(getActiveOutline()?.symbols.map((s) => s.name)).toContain("Title");
+    expect(getActiveOutline()?.jumpToLine).toBeTypeOf("function");
 
     fireEvent.click(screen.getByRole("button", { name: "源码" }));
     await screen.findByLabelText("editor");
     // Source mode is plain Monaco — no rendered markdown pane (需求: 源码不显示渲染).
     expect(screen.queryByTestId("markdown-preview")).toBeNull();
-    // The open outline survives the mode switch, floating beside the editor.
-    expect(screen.getByRole("button", { name: "Title" })).toBeInTheDocument();
+    // The published outline snapshot survives the mode switch.
+    expect(getActiveOutline()?.path).toBe("doc.md");
+    expect(getActiveOutline()?.symbols.map((s) => s.name)).toContain("Title");
   });
 
   it("lands a pending cross-file jump in WYSIWYG mode (markdown never mounts Monaco)", async () => {

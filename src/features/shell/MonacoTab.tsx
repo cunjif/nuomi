@@ -1,11 +1,10 @@
 import type { ReactNode } from "react";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type * as Monaco from "monaco-editor";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Spinner } from "../../components/ui/Spinner";
 import { ContextMenu, type ContextMenuItem } from "../../components/ui/ContextMenu";
-import { useClickOutside } from "../../components/ui/useClickOutside";
 import { buildMonacoMenu } from "./editor-menu/monacoMenu";
 import { writeClipboardText } from "../../lib/clipboard";
 import { describeError } from "../../i18n";
@@ -27,6 +26,7 @@ import { clearLspMarkers, isLspLanguage, lspBlocked, nextReqId, seqOfDoc, notify
 import { LSP_STATUS_DOT_BG, useLspStatusBadge } from "../../lib/lsp-status-badge";
 import { absoluteDocUri, lspFileUri } from "../../lib/editor-ext/builtin/lsp-uri";
 import { ipc } from "../../lib/ipc/client";
+import { clearActiveOutline, publishActiveOutline } from "../../lib/editor-ext/activeOutline";
 import { monoFontStack } from "../../lib/theme/monoFont";
 import { useTheme } from "../../lib/store/useTheme";
 import { toast } from "../../lib/store/toastStore";
@@ -173,18 +173,8 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
   // Pending jump-flash timer, so a tab switch never clears a disposed
   // editor's decorations collection.
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [outlineOpen, setOutlineOpen] = useState(false);
-  // Outline floating controls container — shared by the showEditor / wysiwygActive
-  // branches (mutually exclusive, so a single ref is enough). Used by
-  // useClickOutside to dismiss the outline panel on outside mousedown.
-  const outlineControlsRef = useRef<HTMLDivElement>(null);
-
-  useClickOutside([outlineControlsRef], {
-    enabled: outlineOpen,
-    onOutside: () => setOutlineOpen(false),
-  });
   // Full-width WYSIWYG toolbar host: format buttons are portaled here by the
-  // wysiwyg editor so the toolbar spans the outline panel too (用户布局).
+  // wysiwyg editor.
   const [wysiwygToolbarHost, setWysiwygToolbarHost] = useState<HTMLDivElement | null>(null);
   // Tab unmount: drop the active-editor registration (reveal/find) even if
   // the Monaco instance was torn down without a dispose event, and cancel a
@@ -326,23 +316,41 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
     }
   };
 
-  const jumpToLine = (line: number): void => {
-    // WYSIWYG pane: reveal + focus the block containing this 0-based line.
-    if (wysiwygActive) {
-      wysiwygApi?.revealLine(line - 1);
-      return;
-    }
-    const editor = editorRef.current;
-    if (editor === null) return;
-    editor.revealLineInCenter(line);
-    editor.setPosition({ lineNumber: line, column: 1 });
-    editor.focus();
-  };
+  const jumpToLine = useCallback(
+    (line: number): void => {
+      // WYSIWYG pane: reveal + focus the block containing this 0-based line.
+      if (wysiwygActive) {
+        wysiwygApi?.revealLine(line - 1);
+        return;
+      }
+      const editor = editorRef.current;
+      if (editor === null) return;
+      editor.revealLineInCenter(line);
+      editor.setPosition({ lineNumber: line, column: 1 });
+      editor.focus();
+    },
+    [wysiwygActive, wysiwygApi],
+  );
 
   // Latest-jump indirection: mount-time effects consume a pending jump and
   // must see the current WYSIWYG/Monaco routing.
   const jumpToLineRef = useRef(jumpToLine);
   jumpToLineRef.current = jumpToLine;
+
+  // Publish this editor's symbols to the shell right floating toolbar. The
+  // toolbar owns the outline flyout; cleanup only on unmount so a dependency
+  // change (typing / LSP landing) replaces the snapshot atomically.
+  const activeOutlinePathRef = useRef(effectivePath);
+  activeOutlinePathRef.current = effectivePath;
+  useEffect(() => {
+    publishActiveOutline({ path: effectivePath, symbols, jumpToLine });
+  }, [effectivePath, symbols, jumpToLine]);
+  useEffect(
+    () => () => {
+      clearActiveOutline(activeOutlinePathRef.current);
+    },
+    [],
+  );
 
   const applyEdit = (next: string): void => {
     setDraft(next);
@@ -395,17 +403,6 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
       {t("editor.virtualBadge")}
     </span>
   );
-  const outlineButton: ReactNode = symbols.length > 0 && (
-    <button
-      type="button"
-      onClick={() => setOutlineOpen((o) => !o)}
-      aria-pressed={outlineOpen}
-      className="sketch-btn px-2 py-0.5 text-xs text-ink-muted focus-visible:ring-2 focus-visible:ring-ink-accent"
-    >
-      {t("editor.outline")}
-    </button>
-  );
-
   // Virtual content stands in for a failed read: the editor mounts read-only
   // with a provenance badge instead of the error page.
   const editorBody = fileQuery.isError && !isVirtualDocument ? (
@@ -622,26 +619,6 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
     },
   ];
 
-  const outlineList = (
-    <ul className="space-y-0.5">
-      {symbols.map((sym, i) => (
-        <li key={`${sym.name}-${i}`}>
-          <button
-            type="button"
-            onClick={() => jumpToLine(sym.range.start.line + 1)}
-            className="block w-full truncate rounded text-left text-xs text-ink-muted hover:bg-surface-overlay hover:text-ink focus-visible:ring-2 focus-visible:ring-ink-accent"
-            title={`${sym.kind} ${sym.name} · L${sym.range.start.line + 1}`}
-          >
-            <span aria-hidden="true" className="mr-1 text-[10px] uppercase text-ink-muted">
-              {sym.kind}
-            </span>
-            {sym.name}
-          </button>
-        </li>
-      ))}
-    </ul>
-  );
-
   return (
     <section
       aria-label={path}
@@ -654,8 +631,8 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
           <span>跨工作区编辑 · 保存将回写源工作区原文件</span>
         </div>
       )}
-      {/* WYSIWYG toolbar row: format buttons only (view toggle + outline
-      float at the editor's top-right corner, stacked vertically). */}
+      {/* WYSIWYG toolbar row: format buttons only; the view toggle floats at
+      the editor's top-right corner (outline lives in the shell toolbar). */}
       {wysiwygActive && wysiwyg !== null && (
         <div className="flex shrink-0 items-center gap-2 border-b border-ink-muted/30 px-2 py-1">
           <div
@@ -673,40 +650,28 @@ export function MonacoTab({ path, workspaceId }: MonacoTabProps): ReactNode {
         scrollbar into an outer scroll container. */}
         {showEditor && (
           <div className="relative min-h-0 min-w-0 flex-1">
-            <div className={`absolute inset-0 ${outlineOpen && symbols.length > 0 ? 'pr-[11vw]' : ''}`}>{editorBody}</div>
-            {/* Top-right floating controls: </> toggle (md only) + outline
-            button row, with the outline panel dropping below as a block. */}
-            {(isMdFile || symbols.length > 0) && (
-              <div ref={outlineControlsRef} className="absolute right-1 top-1 z-20 flex flex-col items-end gap-1">
+            <div className="absolute inset-0">{editorBody}</div>
+            {/* Top-right floating controls: </> view toggle (md only) + virtual
+            badge; the outline lives in the shell's right floating toolbar. */}
+            {(isMdFile || isVirtualDocument) && (
+              <div className="absolute right-1 top-1 z-20 flex flex-col items-end gap-1">
                 <div className="flex items-center gap-1 rounded border border-ink-muted/40 bg-surface-raised p-1 shadow-sm">
                   {viewToggleButton}
                   {virtualBadge}
-          {outlineButton}
                 </div>
-                {outlineOpen && symbols.length > 0 && (
-                  <div className="max-h-[80vh] w-[10.8vw] overflow-y-auto rounded border border-ink-muted/40 bg-surface-raised p-2 shadow-sm">
-                    {outlineList}
-                  </div>
-                )}
               </div>
             )}
           </div>
         )}
         {/* WYSIWYG pane owns its own scrolling (document-style single pane). */}
         {wysiwygActive && (
-          <div className={`relative min-h-0 min-w-0 flex-1 ${outlineOpen && symbols.length > 0 ? 'pr-[11vw]' : ''}`}>
+          <div className="relative min-h-0 min-w-0 flex-1">
             {editorBody}
-            {(isMdFile || symbols.length > 0) && (
-              <div ref={outlineControlsRef} className="absolute right-1 top-1 z-20 flex flex-col items-end gap-1">
+            {isMdFile && (
+              <div className="absolute right-1 top-1 z-20 flex flex-col items-end gap-1">
                 <div className="flex items-center gap-1 rounded border border-ink-muted/40 bg-surface-raised p-1 shadow-sm">
                   {viewToggleButton}
-                  {outlineButton}
                 </div>
-                {outlineOpen && symbols.length > 0 && (
-                  <div className="max-h-[80vh] w-[10.8vw] overflow-y-auto rounded border border-ink-muted/40 bg-surface-raised p-2 shadow-sm">
-                    {outlineList}
-                  </div>
-                )}
               </div>
             )}
           </div>

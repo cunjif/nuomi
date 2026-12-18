@@ -1545,6 +1545,43 @@
       "stillClose": "Close anyway"
     }
   },
+  "rightToolbar": {
+    "toolbarLabel": "Right floating toolbar",
+    "chat": "Chat",
+    "chatHint": "Jump to the RoleAgent conversation bound to this directory",
+    "workdir": "Directory",
+    "workdirHint": "Jump to the bound working directory",
+    "terminal": "Terminal",
+    "terminalHint": "Jump to this work directory's terminal",
+    "outline": "Outline",
+    "outlineHint": "Toggle the current file's outline",
+    "outlineTitle": "Outline",
+    "outlineListLabel": "Symbols",
+    "outlineUnavailable": "No navigable symbols in the current file",
+    "outlineFootHint": "↑↓ select · Enter reveal · Esc close",
+    "pickerTitle": "Choose bound RoleAgent conversation",
+    "pickerWorkdir": "Directory",
+    "pickerCount": "{{count}} bound conversations",
+    "pickerEmptyCount": "0 conversations",
+    "pickerListLabel": "Conversations bound to this work directory",
+    "pickerFootHint": "↑↓ select · Enter confirm · Esc close",
+    "currentConversation": "Current",
+    "emptyTitle": "No bound conversation",
+    "emptyBody": "No RoleAgent conversation is bound to this working directory yet. Create one bound to it.",
+    "newConversation": "New RoleAgent conversation",
+    "emptyFootHint": "Esc to close",
+    "jumpFailed": "Failed to jump to conversation",
+    "jumpTerminalFailed": "Failed to jump to terminal",
+    "invalid": {
+      "missingWorkspace": "No workspace is open; cannot jump",
+      "resolvingTarget": "Resolving the bound working directory…",
+      "resolveFailed": "Could not resolve this conversation's bound working directory",
+      "boundUnavailable": "The bound working directory is unavailable",
+      "noDirectory": "This workspace has no usable work directory",
+      "focusedUnavailable": "The focused working directory is unavailable",
+      "terminalUnavailable": "The terminal's working directory is unavailable"
+    }
+  },
   "capability": {
     "reasoning": "Reasoning",
     "image": "Image",

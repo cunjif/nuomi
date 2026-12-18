@@ -255,12 +255,17 @@ export function AskQaPanel({
           width: window.innerWidth - 16,
           height: window.innerHeight - 16,
         };
+    const hostStyle = hostEl !== null ? window.getComputedStyle(hostEl) : null;
+    const paddingLeft = hostStyle !== null ? Number.parseFloat(hostStyle.paddingLeft) || 0 : 0;
+    const paddingRight = hostStyle !== null ? Number.parseFloat(hostStyle.paddingRight) || 0 : 0;
+    const contentLeft = host.left + paddingLeft;
+    const contentRight = host.right - paddingRight;
     const panelRect = panel.getBoundingClientRect();
     const width = panelRect.width > 0 ? panelRect.width : 420;
     const height = panelRect.height > 0 ? panelRect.height : 480;
     const anchor = context.rect;
     let left = anchor.left + anchor.width / 2 - width / 2;
-    left = clamp(left, host.left + 10, Math.max(host.left + 10, host.right - width - 10));
+    left = clamp(left, contentLeft + 10, Math.max(contentLeft + 10, contentRight - width - 10));
     let top = anchor.top - height - 12;
     if (top < host.top + 10) {
       const below = anchor.bottom + 12;

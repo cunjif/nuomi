@@ -5,6 +5,10 @@ import {
   readAgentProfileId,
   readModelId,
 } from "../../lib/conversation/roleReady";
+import {
+  findBoundConversationsForDirectory,
+  type BoundConversationTarget,
+} from "../../lib/conversation/boundConversations";
 import { useUiStore } from "../../lib/store/uiStore";
 import type { EditorSelectionContext } from "./types";
 import { formatSelectionMessage } from "./selectionMessage";
@@ -15,12 +19,7 @@ export interface SelectionTargetContext {
   workDirectoryName: string | null;
 }
 
-export interface BoundConversationTarget {
-  id: string;
-  title: string;
-  roleNames: string;
-  updatedAt: number;
-}
+export type { BoundConversationTarget } from "../../lib/conversation/boundConversations";
 
 /** Resolve the active workspace + focused work directory for send actions. */
 export async function resolveSelectionTargetContext(
@@ -39,49 +38,14 @@ export async function resolveSelectionTargetContext(
 }
 
 /**
- * Conversations of the active workspace that are bound to the active work
- * directory and have at least one ready, selectable RoleAgent participant.
- * listConversations does not populate workDirectoryId, so each candidate is
- * fetched via getConversation. Sorted by most recently updated.
+ * Conversations of the active workspace bound to the active work directory
+ * with at least one ready, selectable RoleAgent participant (shared with the
+ * right floating toolbar).
  */
 export async function findBoundConversations(
   ctx: SelectionTargetContext,
 ): Promise<BoundConversationTarget[]> {
-  if (ctx.workDirectoryId === null) return [];
-  const [conversations, roles] = await Promise.all([
-    ipc.listConversations("chat", ctx.workspaceId),
-    ipc.listRoles(),
-  ]);
-  const readyRoleIds = new Set(roles.filter(isSelectableRoleAgent).map((r) => r.id));
-  if (readyRoleIds.size === 0) return [];
-  const details = await Promise.all(
-    conversations
-      .filter((c) => c.archivedAt == null)
-      .map(async (c): Promise<ConversationDto | null> => {
-        try {
-          return await ipc.getConversation(c.id);
-        } catch {
-          return null;
-        }
-      }),
-  );
-  const targets: BoundConversationTarget[] = [];
-  for (const full of details) {
-    if (full === null) continue;
-    if (full.workDirectoryId !== ctx.workDirectoryId) continue;
-    const names = full.participantAgents
-      .filter((a) => a.kind === "role" && readyRoleIds.has(a.id))
-      .map((a) => a.name || a.id);
-    if (names.length === 0) continue;
-    targets.push({
-      id: full.id,
-      title: full.title.trim() !== "" ? full.title : full.id,
-      roleNames: names.join(" / "),
-      updatedAt: full.updatedAt,
-    });
-  }
-  targets.sort((a, b) => b.updatedAt - a.updatedAt);
-  return targets;
+  return findBoundConversationsForDirectory(ctx.workspaceId, ctx.workDirectoryId);
 }
 
 export async function listSelectableRoles(): Promise<RoleDto[]> {

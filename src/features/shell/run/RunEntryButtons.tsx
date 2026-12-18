@@ -4,21 +4,27 @@
  * creates a new terminal tab bound to the workspace directory, and
  * executes the constructed command in that terminal.
  */
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "../../../components/ui/Button";
 import { ipc } from "../../../lib/ipc/client";
 import { useUiStore } from "../../../lib/store/uiStore";
-import { createTerminalInstance } from "../../terminal/createTerminal";
+import { createAndAddTerminal } from "../../terminal/createTerminal";
 import { useActiveFileRunSource } from "./useActiveFileRunSource";
 import { detectBuildCommand } from "./languageToRuntime";
 import { SDK_CONFIGS_KEY, parseSdkConfigs } from "./sdkConfigs";
 
 export function RunEntryButtons(): ReactNode {
   const { t } = useTranslation();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const setActiveArea = useUiStore((s) => s.setActiveArea);
-  const addTerminal = useUiStore((s) => s.addTerminal);
   const activeWorkspaceId = useUiStore((s) => s.activeWorkspaceId);
   const activeFile = useUiStore((s) =>
     s.activeWorkspaceId !== null
@@ -49,15 +55,15 @@ export function RunEntryButtons(): ReactNode {
   function createRunTerminal(cmd: string, title: string): void {
     if (activeWorkspaceId === null) return;
     const workspaceId = activeWorkspaceId;
-    const bucket = useUiStore.getState().terminalByWorkspace[workspaceId];
-    void createTerminalInstance({
+    void createAndAddTerminal({
       workspaceId,
-      dirId: bucket?.activeDirId ?? undefined,
-      existing: bucket?.terminals ?? [],
       title,
       initialCommand: cmd,
-    }).then((instance) => {
-      addTerminal(workspaceId, instance);
+    }).then(() => {
+      if (!mountedRef.current) return;
+      const live = useUiStore.getState();
+      if (live.activeWorkspaceId !== workspaceId) return;
+      if (live.activeArea !== "workbench" && live.activeArea !== "terminal") return;
       setActiveArea("terminal");
     });
   }

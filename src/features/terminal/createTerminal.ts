@@ -1,6 +1,6 @@
 import { ipc } from "../../lib/ipc/client";
 import type { WorkspaceEntryDto } from "../../lib/ipc/bindings.gen";
-import type { TerminalInstance } from "../../lib/store/uiStore";
+import { useUiStore, type TerminalInstance } from "../../lib/store/uiStore";
 import { defaultDirId, resolveDirTarget, terminalsOfDir } from "./terminalDirs";
 import { resolveTerminalCwd } from "./resolveTerminalCwd";
 import { nextTerminalTitle } from "./terminalTitle";
@@ -75,4 +75,40 @@ export async function createTerminalInstance(
     dirId: target.dirId,
     ...(opts.initialCommand !== undefined ? { initialCommand: opts.initialCommand } : {}),
   };
+}
+
+export interface CreateAndAddTerminalOptions {
+  workspaceId: string;
+  /**
+   * Target work directory. Omit to use the workspace's active terminal
+   * directory (read after hydration); null explicitly means unassigned.
+   */
+  dirId?: string | null;
+  title?: string;
+  initialCommand?: string;
+}
+
+/**
+ * Hydrates persisted terminal sessions first, then creates the terminal and
+ * appends it to the store. Standard UI creation entry points go through here
+ * so a fresh bucket can never be created while hydration is still in flight
+ * (hydration keeps memory buckets and would otherwise skip the persisted
+ * workspace blob). The right floating toolbar keeps its own cancellation-aware
+ * flow through createTerminalInstance + addTerminal.
+ */
+export async function createAndAddTerminal(
+  opts: CreateAndAddTerminalOptions,
+): Promise<TerminalInstance> {
+  await useUiStore.getState().hydrateTerminalSessions();
+  const bucket = useUiStore.getState().terminalByWorkspace[opts.workspaceId];
+  const dirId = "dirId" in opts ? opts.dirId : (bucket?.activeDirId ?? undefined);
+  const instance = await createTerminalInstance({
+    workspaceId: opts.workspaceId,
+    dirId,
+    existing: bucket?.terminals ?? [],
+    ...(opts.title !== undefined ? { title: opts.title } : {}),
+    ...(opts.initialCommand !== undefined ? { initialCommand: opts.initialCommand } : {}),
+  });
+  useUiStore.getState().addTerminal(opts.workspaceId, instance);
+  return instance;
 }
