@@ -55,6 +55,8 @@ pub enum RegistryV2Error {
     NotFound(String),
     #[error("directory not found for workspace: {0}")]
     DirectoryNotFound(String),
+    #[error("directory order does not match the workspace's directories")]
+    InvalidOrder,
     #[error("another workspace is already open: {0}")]
     AlreadyOpen(String),
     #[error("workspace has no directories to open: {0}")]
@@ -286,6 +288,36 @@ impl WorkspaceRegistryV2 {
         Ok(RemoveDirectoryResult {
             workspace_closed: true,
         })
+    }
+
+    /// Persists the user's drag-reordered directory list. `ordered_ids`
+    /// must contain every directory of the workspace exactly once; the list
+    /// controls display order only (focus / mount flags are untouched).
+    pub fn reorder_directories(
+        &self,
+        workspace_id: &str,
+        ordered_ids: &[String],
+    ) -> Result<WorkspaceView, RegistryV2Error> {
+        let conn = self.conn()?;
+        let existing = work_directories::list_by_workspace(&conn, workspace_id)?;
+        if existing.len() != ordered_ids.len() {
+            return Err(RegistryV2Error::InvalidOrder);
+        }
+        let mut known: Vec<&str> = existing.iter().map(|d| d.id.as_str()).collect();
+        let mut requested: Vec<&str> = ordered_ids.iter().map(|s| s.as_str()).collect();
+        known.sort_unstable();
+        requested.sort_unstable();
+        if known != requested {
+            return Err(RegistryV2Error::InvalidOrder);
+        }
+        work_directories::reorder(&conn, workspace_id, ordered_ids)?;
+        emit_json(
+            &conn,
+            workspace_id,
+            "workspace.directories_reordered",
+            serde_json::json!({ "directory_ids": ordered_ids }),
+        );
+        self.view_of(&conn, workspace_id)
     }
 
     /// Mounts a work directory (back into the visible set).

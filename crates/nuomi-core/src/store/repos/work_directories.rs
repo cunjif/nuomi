@@ -99,8 +99,9 @@ pub fn add(
     Ok(entry)
 }
 
-/// Lists a workspace's directories ordered by `added_at ASC` (id as the
-/// deterministic tiebreaker).
+/// Lists a workspace's directories in display order: custom `sort_order`
+/// when set, falling back to `added_at ASC` (id as the deterministic
+/// tiebreaker) for rows the user has not reordered yet.
 pub fn list_by_workspace(
     conn: &Connection,
     workspace_id: &str,
@@ -108,7 +109,7 @@ pub fn list_by_workspace(
     let mut stmt = conn.prepare(
         "SELECT id, workspace_id, abs_path, display_name, mounted, added_at
          FROM work_directories WHERE workspace_id = ?1
-         ORDER BY added_at ASC, id ASC",
+         ORDER BY COALESCE(sort_order, added_at) ASC, added_at ASC, id ASC",
     )?;
     let rows = stmt.query_map(params![workspace_id], row_to_entry)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -154,6 +155,31 @@ pub fn find_by_path(
     )
     .optional()
     .map_err(StoreError::Sqlite)
+}
+
+/// Persists the user's custom display order for a workspace's directories.
+/// `ordered_ids` must contain every directory of the workspace exactly once
+/// (validated by the caller); each row gets a contiguous 0-based sort_order.
+pub fn reorder(
+    conn: &Connection,
+    workspace_id: &str,
+    ordered_ids: &[String],
+) -> Result<(), StoreError> {
+    let tx = conn.unchecked_transaction()?;
+    for (idx, id) in ordered_ids.iter().enumerate() {
+        let n = tx.execute(
+            "UPDATE work_directories SET sort_order = ?3 WHERE id = ?1 AND workspace_id = ?2",
+            params![id, workspace_id, idx as i64],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound {
+                entity: ENTITY,
+                id: id.clone(),
+            });
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Sets the mounted flag (mount / unmount). Returns `NotFound` when the id
@@ -371,6 +397,30 @@ mod tests {
         assert!(!by_name("stale").available);
         // 纯 DB 读路径不带派生态
         assert_eq!(list_by_workspace(&conn, "w1").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reorder_persists_custom_display_order() {
+        let conn = db();
+        seed_workspace(&conn, "w1");
+        let a = add(&conn, "w1", "C:\\proj\\alpha", "alpha").unwrap();
+        let b = add(&conn, "w1", "C:\\proj\\beta", "beta").unwrap();
+        let c = add(&conn, "w1", "C:\\proj\\gamma", "gamma").unwrap();
+        reorder(&conn, "w1", &[c.id.clone(), a.id.clone(), b.id.clone()]).unwrap();
+        let names: Vec<String> = list_by_workspace(&conn, "w1")
+            .unwrap()
+            .into_iter()
+            .map(|d| d.display_name)
+            .collect();
+        assert_eq!(names, vec!["gamma", "alpha", "beta"]);
+        // 新增目录仍排在自定义顺序之后
+        add(&conn, "w1", "C:\\proj\\delta", "delta").unwrap();
+        let names: Vec<String> = list_by_workspace(&conn, "w1")
+            .unwrap()
+            .into_iter()
+            .map(|d| d.display_name)
+            .collect();
+        assert_eq!(names, vec!["gamma", "alpha", "beta", "delta"]);
     }
 
     #[test]

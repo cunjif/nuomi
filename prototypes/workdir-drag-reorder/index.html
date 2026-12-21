@@ -1,0 +1,823 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>nuomi · 糯米 — 工作目录拖动排序动效（交互原型）</title>
+<style>
+@font-face {
+  font-family: "Patrick Hand";
+  src: url("../../node_modules/@fontsource/patrick-hand/files/patrick-hand-latin-400-normal.woff2") format("woff2");
+  font-display: swap;
+}
+:root {
+  --nuomi-surface: #f4efe1;
+  --nuomi-surface-raised: #fffdf5;
+  --nuomi-surface-overlay: #eee8d9;
+  --nuomi-scrim: rgba(15, 23, 42, 0.35);
+  --nuomi-ink: #2a2520;
+  --nuomi-ink-muted: #6b6358;
+  --nuomi-accent: #9c3f0a;
+  --nuomi-ok: #166a2a;
+  --nuomi-warn: #8a6508;
+  --nuomi-danger: #bd2626;
+  --nuomi-divider: rgba(107, 99, 88, 0.28);
+  --nuomi-scrollbar: #cfc7b6;
+  --nuomi-scrollbar-hover: #a89f8d;
+  --nuomi-paper-texture:
+    url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='140' height='140'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 0.35 0 0 0 0 0.3 0 0 0 0 0.22 0 0 0 0.06 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+  --ease-out-soft: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+body.dark {
+  --nuomi-surface: #000000;
+  --nuomi-surface-raised: #0d0d0d;
+  --nuomi-surface-overlay: #141414;
+  --nuomi-scrim: rgba(0, 0, 0, 0.6);
+  --nuomi-ink: #e8e8e8;
+  --nuomi-ink-muted: #9aa3ad;
+  --nuomi-accent: #5b9bf8;
+  --nuomi-ok: #9ece6a;
+  --nuomi-warn: #e0af68;
+  --nuomi-danger: #f7768e;
+  --nuomi-divider: rgba(154, 163, 173, 0.26);
+  --nuomi-scrollbar: #3a3d42;
+  --nuomi-scrollbar-hover: #565b63;
+  --nuomi-paper-texture: none;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  min-height: 100vh;
+  background-color: var(--nuomi-surface);
+  background-image: var(--nuomi-paper-texture);
+  color: var(--nuomi-ink);
+  font-family: "Kalam", "Patrick Hand", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 13px;
+  padding: 44px 28px 40px;
+}
+.status-bar {
+  position: fixed; inset: 0 0 auto 0; z-index: 200;
+  display: flex; align-items: center; gap: 14px;
+  height: 32px; padding: 0 16px;
+  background: var(--nuomi-surface-raised);
+  border-bottom: 1px dashed var(--nuomi-divider);
+  font-size: 11px; color: var(--nuomi-ink-muted);
+}
+.status-bar .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--nuomi-warn); }
+.status-bar b { color: var(--nuomi-ink); font-weight: 600; }
+.status-bar .spacer { flex: 1; }
+.status-bar label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.status-bar button {
+  border: 1px dashed var(--nuomi-divider); background: transparent; color: var(--nuomi-ink-muted);
+  border-radius: 6px; padding: 2px 8px; font: inherit; font-size: 11px; cursor: pointer;
+}
+.status-bar button:hover { background: var(--nuomi-surface-overlay); color: var(--nuomi-ink); }
+.stage {
+  max-width: 1080px; margin: 18px auto 0;
+  display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 28px; align-items: start;
+}
+@media (max-width: 860px) { .stage { grid-template-columns: 1fr; } }
+.brief {
+  border: 1px solid var(--nuomi-ink-muted);
+  border-radius: 12px 255px 15px 225px / 225px 15px 255px 12px;
+  background: var(--nuomi-surface-raised);
+  padding: 16px 18px;
+}
+.brief h1 { margin: 0 0 4px; font-size: 18px; font-family: "Patrick Hand", cursive; font-weight: 400; }
+.brief p { margin: 0 0 10px; color: var(--nuomi-ink-muted); line-height: 1.65; font-size: 12px; }
+.brief ul { margin: 0 0 12px; padding-left: 18px; color: var(--nuomi-ink-muted); line-height: 1.75; font-size: 12px; }
+.brief kbd {
+  border: 1px solid var(--nuomi-divider); border-radius: 4px; padding: 0 4px;
+  background: var(--nuomi-surface-overlay); color: var(--nuomi-ink); font: inherit; font-size: 11px;
+}
+.telemetry {
+  display: grid; grid-template-columns: auto 1fr; gap: 4px 12px;
+  border-top: 1px dashed var(--nuomi-divider); padding-top: 10px; font-size: 11.5px;
+}
+.telemetry dt { color: var(--nuomi-ink-muted); }
+.telemetry dd { margin: 0; font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; }
+.motion-table { margin-top: 10px; width: 100%; border-collapse: collapse; font-size: 11px; color: var(--nuomi-ink-muted); }
+.motion-table th, .motion-table td { border-top: 1px dashed var(--nuomi-divider); padding: 4px 2px; text-align: left; }
+.motion-table th { color: var(--nuomi-ink); font-weight: 600; }
+
+/* Mock explorer panel (matches WorkspaceBottomBar tokens) */
+.explorer {
+  width: 280px; max-width: 100%; margin: 0 auto; display: flex; flex-direction: column;
+  border: 1px solid var(--nuomi-ink-muted);
+  border-radius: 12px 255px 15px 225px / 225px 15px 255px 12px;
+  background: var(--nuomi-surface); overflow: hidden;
+  box-shadow: 3px 3px 0 var(--nuomi-ink-muted);
+}
+.explorer-head {
+  padding: 8px 12px; border-bottom: 1px dashed var(--nuomi-divider);
+  font-size: 11px; color: var(--nuomi-ink-muted);
+}
+.explorer-head b { color: var(--nuomi-ink); }
+.explorer-tree { padding: 10px 12px; min-height: 84px; color: var(--nuomi-ink-muted); font-size: 11.5px; }
+.explorer-tree div { padding: 2px 0; }
+.panel { border-top: 1px dashed var(--nuomi-divider); background: var(--nuomi-surface); position: relative; }
+.panel-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 6px 8px 4px;
+}
+.panel-title { font-size: 11px; letter-spacing: .04em; color: var(--nuomi-ink-muted); }
+.mini-btn {
+  border: 1px dashed var(--nuomi-divider); background: transparent; color: var(--nuomi-ink-muted);
+  border-radius: 5px; padding: 1px 6px; font: inherit; font-size: 10px; line-height: 1.5; cursor: pointer;
+}
+.mini-btn:hover { background: var(--nuomi-surface-overlay); color: var(--nuomi-accent); }
+.dir-list {
+  position: relative; display: flex; flex-direction: column; gap: 2px;
+  max-height: 160px; overflow-y: auto; padding: 0 4px 6px; scrollbar-width: thin;
+  scrollbar-color: var(--nuomi-scrollbar) transparent;
+}
+.dir-row {
+  position: relative; display: flex; align-items: center; gap: 2px; flex: none;
+  min-height: 28px; padding: 0 2px; border-radius: 7px 3px 7px 4px;
+  border: 1px solid transparent; background: transparent; color: var(--nuomi-ink-muted);
+  transition: transform 180ms var(--ease-out-soft), background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  will-change: transform;
+}
+.dir-row:hover { background: var(--nuomi-surface-overlay); color: var(--nuomi-ink); }
+.dir-row.is-active {
+  border-color: color-mix(in srgb, var(--nuomi-accent) 40%, transparent);
+  background: color-mix(in srgb, var(--nuomi-accent) 11%, transparent);
+  color: var(--nuomi-accent);
+}
+.dir-row.is-unavailable { opacity: .62; }
+.dir-row.is-source {
+  border: 1px dashed color-mix(in srgb, var(--nuomi-accent) 50%, transparent);
+  background: color-mix(in srgb, var(--nuomi-accent) 7%, transparent);
+  opacity: 1;
+}
+.dir-row.is-source > .row-tab,
+.dir-row.is-source > .row-action { opacity: 0; }
+.dir-row.is-landing { animation: landing-flash 240ms ease-out; }
+@keyframes landing-flash {
+  from { background-color: color-mix(in srgb, var(--nuomi-accent) 18%, transparent); }
+  to { background-color: transparent; }
+}
+.row-tab {
+  display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1;
+  border: 0; background: transparent; color: inherit; font: inherit; font-size: 11.5px;
+  text-align: left; padding: 4px 5px; cursor: pointer; border-radius: 5px;
+}
+.row-tab:focus-visible, .row-action:focus-visible {
+  outline: none; box-shadow: 0 0 0 1px var(--nuomi-accent);
+}
+.avatar {
+  width: 18px; height: 18px; flex: none; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 50%; background: color-mix(in srgb, var(--nuomi-accent) 15%, transparent);
+  color: var(--nuomi-accent); font-size: 9.5px; font-weight: 600;
+}
+.row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-badge {
+  flex: none; border: 1px solid color-mix(in srgb, var(--nuomi-ink-muted) 40%, transparent);
+  border-radius: 4px; padding: 0 4px; font-size: 9px; line-height: 1.4; color: var(--nuomi-ink-muted);
+}
+.row-action {
+  width: 20px; height: 20px; flex: none; display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 5px; background: transparent; color: color-mix(in srgb, var(--nuomi-ink-muted) 70%, transparent);
+  cursor: pointer; opacity: .75; transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+.dir-row:hover .row-action, .dir-row:focus-within .row-action { opacity: 1; }
+.row-action.handle { cursor: grab; touch-action: none; user-select: none; }
+.row-action.handle:active { cursor: grabbing; }
+.row-action.handle:hover { background: var(--nuomi-surface-overlay); color: var(--nuomi-ink); }
+.row-action.remove:hover { background: var(--nuomi-surface-overlay); color: var(--nuomi-danger); }
+
+/* Floating ghost (portaled to body) */
+.ghost {
+  position: fixed; z-index: 100; pointer-events: none; will-change: transform;
+}
+.ghost .dir-row {
+  border: 1px solid color-mix(in srgb, var(--nuomi-accent) 55%, transparent);
+  background: var(--nuomi-surface-raised); color: var(--nuomi-ink);
+  box-shadow: 3px 3px 0 var(--nuomi-ink-muted);
+  transform: scale(1); opacity: 1;
+  transition: transform 120ms ease-out, box-shadow 120ms ease-out, opacity 140ms ease-out;
+}
+.ghost.lifted .dir-row { transform: scale(1.02); box-shadow: 5px 5px 0 var(--nuomi-ink-muted); }
+.ghost.flying .dir-row { opacity: 0; }
+.ghost .dir-row:hover { background: var(--nuomi-surface-raised); }
+.ghost .row-action { visibility: hidden; }
+.ghost .row-tab { cursor: grabbing; }
+
+.toast-root { position: fixed; right: 18px; bottom: 18px; z-index: 150; display: flex; flex-direction: column; gap: 8px; }
+.toast {
+  border: 1px solid var(--nuomi-ink-muted); border-radius: 12px 255px 15px 225px / 225px 15px 255px 12px;
+  background: var(--nuomi-surface-raised); padding: 8px 13px; font-size: 12px; color: var(--nuomi-ink);
+  box-shadow: 3px 3px 0 var(--nuomi-ink-muted);
+}
+.ctx-menu {
+  position: fixed; z-index: 120; min-width: 132px; padding: 3px 0;
+  border: 1px solid color-mix(in srgb, var(--nuomi-ink-muted) 40%, transparent);
+  border-radius: 6px; background: var(--nuomi-surface-raised); box-shadow: 3px 3px 0 var(--nuomi-ink-muted);
+  font-size: 12px;
+}
+.ctx-menu button {
+  display: block; width: 100%; border: 0; background: transparent; color: var(--nuomi-ink-muted);
+  padding: 4px 12px; text-align: left; font: inherit; cursor: pointer;
+}
+.ctx-menu button:hover { background: var(--nuomi-surface-overlay); color: var(--nuomi-ink); }
+.ctx-menu button.danger:hover { color: var(--nuomi-danger); }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+body.reduced-motion * { transition-duration: 0ms !important; animation-duration: 0ms !important; }
+</style>
+</head>
+<body>
+<div class="status-bar">
+  <span class="dot"></span>
+  <b>已实现 · v1</b>
+  <span>2026-12-19</span>
+  <span>关联需求：工作目录拖动排序动效</span>
+  <span class="spacer"></span>
+  <label><input type="checkbox" id="reducedToggle" /> 减弱动效</label>
+  <button type="button" id="themeToggle">切换主题（paper-light / chalkboard-dark）</button>
+</div>
+
+<div class="stage">
+  <div class="brief">
+    <h1>工作目录拖动排序动效</h1>
+    <p>克制的「抬起 — 让位 — 落位」：拖动柄超过 4px 才开始抬起；原位变成虚线占位槽，同组目录平滑让位，松手时幽灵行飞入槽位并淡出，落位行闪一下强调色。</p>
+    <ul>
+      <li>拖动任意行右侧的 <b>⋮⋮</b> 排序柄，向上/向下跨越其他行。</li>
+      <li>拖动中按 <kbd>Esc</kbd> 取消（幽灵飞回原位，不提交）。</li>
+      <li>聚焦排序柄后按 <kbd>↑</kbd> / <kbd>↓</kbd> 键盘移动并提交，<span class="sr-only">播报区域</span>会读出位置。</li>
+      <li>列表超过 5 项可滚动：拖到上下边缘 12px 自动滚动。</li>
+      <li>右侧 <b>＋ 添加</b> 增加目录以测试滚动；<b>×</b> 删除目录；右键行打开菜单。</li>
+    </ul>
+    <dl class="telemetry">
+      <dt>状态</dt><dd id="tState">idle</dd>
+      <dt>拖动项</dt><dd id="tItem">—</dd>
+      <dt>位置</dt><dd id="tIndex">—</dd>
+      <dt>最近提交</dt><dd id="tLast">—</dd>
+    </dl>
+    <table class="motion-table">
+      <thead><tr><th>阶段</th><th>时长</th><th>缓动</th></tr></thead>
+      <tbody>
+        <tr><td>抬起</td><td>120ms</td><td>ease-out</td></tr>
+        <tr><td>让位 / 占位槽</td><td>180ms</td><td>cubic-bezier(.2,.8,.2,1)</td></tr>
+        <tr><td>落位飞行</td><td>160ms</td><td>cubic-bezier(.2,.8,.2,1)</td></tr>
+        <tr><td>取消回家</td><td>140ms</td><td>cubic-bezier(.2,.8,.2,1)</td></tr>
+        <tr><td>落位提示</td><td>240ms</td><td>ease-out</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="explorer" aria-label="资源管理器">
+    <div class="explorer-head">当前工作区 · <b>nuomi</b> · 聚焦目录 <b id="focusedName">nuomi-core</b></div>
+    <div class="explorer-tree">
+      <div>▾ src</div>
+      <div style="padding-left:14px">index.ts</div>
+      <div style="padding-left:14px">styles.css</div>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">工作目录</span>
+        <button type="button" class="mini-btn" id="addDirBtn" aria-label="添加目录">＋ 添加</button>
+      </div>
+      <div class="dir-list" id="dirList" role="tablist" aria-label="工作目录"></div>
+      <div id="liveRegion" class="sr-only" aria-live="polite"></div>
+    </div>
+  </div>
+</div>
+
+<div class="toast-root" id="toastRoot"></div>
+<div id="ghostHost"></div>
+<div id="ctxHost"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  const K = {
+    lift: 120,
+    shift: 180,
+    fly: 160,
+    cancel: 140,
+    flash: 240,
+    threshold: 4,
+    edge: 12,
+    scrollStep: 8
+  };
+  const reduceQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  const reducedCheckbox = document.getElementById("reducedToggle");
+  function reduced() {
+    return reducedCheckbox.checked || (reduceQuery && reduceQuery.matches);
+  }
+  function dur(ms) { return reduced() ? 0 : ms; }
+
+  let dirs = [
+    { id: "nuomi-core", name: "nuomi-core", available: true },
+    { id: "web-app", name: "web-app", available: true },
+    { id: "docs-site", name: "docs-site", available: true },
+    { id: "legacy-dir", name: "legacy-dir", available: false },
+    { id: "api-server", name: "api-server", available: true },
+    { id: "desktop-shell", name: "desktop-shell", available: true }
+  ];
+  let activeId = "nuomi-core";
+  let contextFor = null;
+
+  const list = document.getElementById("dirList");
+  const ghostHost = document.getElementById("ghostHost");
+  const liveRegion = document.getElementById("liveRegion");
+  const ctxHost = document.getElementById("ctxHost");
+  const toastRoot = document.getElementById("toastRoot");
+  const tState = document.getElementById("tState");
+  const tItem = document.getElementById("tItem");
+  const tIndex = document.getElementById("tIndex");
+  const tLast = document.getElementById("tLast");
+  const focusedName = document.getElementById("focusedName");
+
+  function iconDrag() {
+    return '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="9" cy="6" r="1.2"/><circle cx="15" cy="6" r="1.2"/><circle cx="9" cy="12" r="1.2"/><circle cx="15" cy="12" r="1.2"/><circle cx="9" cy="18" r="1.2"/><circle cx="15" cy="18" r="1.2"/></svg>';
+  }
+  function iconClose() {
+    return '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5.5 5.4 18.5 18.6M18.5 5.4 5.5 18.6"/></svg>';
+  }
+
+  function buildRow(d) {
+    const row = document.createElement("div");
+    row.className = "dir-row" + (d.id === activeId ? " is-active" : "") + (d.available ? "" : " is-unavailable");
+    row.dataset.workdirId = d.id;
+    const initial = (d.name.trim().charAt(0) || "?").toUpperCase();
+    row.innerHTML =
+      '<button type="button" class="row-tab" role="tab" aria-selected="' + (d.id === activeId) + '" title="' + d.name + '">' +
+        '<span class="avatar" aria-hidden="true">' + initial + '</span>' +
+        '<span class="row-name">' + d.name + '</span>' +
+        (d.available ? "" : '<span class="row-badge">不可用</span>') +
+      '</button>' +
+      '<button type="button" class="row-action handle" aria-label="拖动调整顺序 ' + d.name + '" title="拖动调整顺序">' + iconDrag() + '</button>' +
+      '<button type="button" class="row-action remove" aria-label="从工作区移除 ' + d.name + '" title="从工作区移除">' + iconClose() + '</button>';
+    return row;
+  }
+
+  function render() {
+    list.innerHTML = "";
+    dirs.forEach((d) => list.appendChild(buildRow(d)));
+    focusedName.textContent = (dirs.find((d) => d.id === activeId) || {}).name || "—";
+  }
+
+  function toast(msg) {
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = msg;
+    toastRoot.appendChild(el);
+    setTimeout(() => el.remove(), 2200);
+  }
+  function announce(msg) { liveRegion.textContent = msg; }
+  function setTelemetry(state, item, index) {
+    tState.textContent = state;
+    if (item !== undefined) tItem.textContent = item;
+    if (index !== undefined) tIndex.textContent = index;
+  }
+
+  function rowElements() {
+    return Array.from(list.querySelectorAll(".dir-row"));
+  }
+  function indexOfId(id) {
+    return dirs.findIndex((d) => d.id === id);
+  }
+
+  /* ── Drag session ─────────────────────────────────────────────── */
+  let drag = null;
+  let activeCleanup = null;
+
+  function baseMetrics() {
+    const lr = list.getBoundingClientRect();
+    const rows = rowElements();
+    return {
+      rows,
+      listTop: lr.top,
+      listBottom: lr.bottom,
+      scrollTop: list.scrollTop,
+      items: rows.map((r) => ({
+        el: r,
+        id: r.dataset.workdirId,
+        top: lr.top - list.scrollTop + r.offsetTop,
+        height: r.offsetHeight
+      }))
+    };
+  }
+
+  function computeInsert(pointerY) {
+    if (!drag) return 0;
+    const m = baseMetrics();
+    let count = 0;
+    for (const it of m.items) {
+      if (it.id === drag.id) continue;
+      if (it.top + it.height / 2 < pointerY) count++;
+    }
+    return Math.max(0, Math.min(dirs.length - 1, count));
+  }
+
+  function applyShiftTransforms() {
+    if (!drag) return;
+    const rows = rowElements();
+    const stride = drag.stride;
+    rows.forEach((row, i) => {
+      if (i === drag.fromIndex) {
+        row.style.transform = "translateY(" + (drag.insertIndex - drag.fromIndex) * stride + "px)";
+      } else if (drag.fromIndex < drag.insertIndex && i > drag.fromIndex && i <= drag.insertIndex) {
+        row.style.transform = "translateY(" + (-stride) + "px)";
+      } else if (drag.insertIndex < drag.fromIndex && i >= drag.insertIndex && i < drag.fromIndex) {
+        row.style.transform = "translateY(" + stride + "px)";
+      } else {
+        row.style.transform = "";
+      }
+    });
+  }
+
+  function resetTransforms(rows) {
+    (rows || rowElements()).forEach((r) => { r.style.transform = ""; });
+  }
+
+  function startDrag(session) {
+    const m = baseMetrics();
+    const source = m.items[session.fromIndex].el;
+    const rect = source.getBoundingClientRect();
+    session.active = true;
+    session.baseTop = rect.top;
+    session.baseLeft = rect.left;
+    session.width = rect.width;
+    session.height = rect.height;
+    session.sourceEl = source;
+    session.grabOffsetY = session.startY - rect.top;
+    session.ghostDy = rect.top;
+    session.ghost = document.createElement("div");
+    session.ghost.className = "ghost";
+    session.ghost.style.left = rect.left + "px";
+    session.ghost.style.top = "0px";
+    session.ghost.style.width = rect.width + "px";
+    const clone = source.cloneNode(true);
+    clone.classList.remove("is-source", "is-landing");
+    clone.querySelectorAll("button").forEach((b) => { b.tabIndex = -1; b.disabled = true; });
+    session.ghost.appendChild(clone);
+    session.ghost.style.transform = "translate3d(0," + rect.top + "px,0)";
+    ghostHost.appendChild(session.ghost);
+    source.classList.add("is-source");
+    requestAnimationFrame(() => { if (session.ghost) session.ghost.classList.add("lifted"); });
+    const strideInfo = m.items.length > 1
+      ? m.items[1].top - m.items[0].top
+      : m.items[0].height + 2;
+    session.stride = strideInfo || (m.items[0].height + 2);
+    session.insertIndex = session.fromIndex;
+    setTelemetry("dragging", session.id, session.fromIndex);
+  }
+
+  function moveGhost(session, pointerY) {
+    if (!session.ghost) return;
+    const translateY = pointerY - session.grabOffsetY;
+    session.ghostDy = translateY;
+    session.ghost.style.transform = "translate3d(0," + translateY + "px,0)";
+  }
+
+  function finishSourceReveal(session) {
+    if (session.sourceEl) session.sourceEl.classList.remove("is-source");
+    if (session.ghost) session.ghost.remove();
+  }
+
+  function flyGhostTo(session, top, onDone) {
+    const g = session.ghost;
+    if (!g) { if (onDone) onDone(); return; }
+    const duration = dur(session.mode === "cancel" ? K.cancel : K.fly);
+    if (duration === 0) { g.remove(); if (onDone) onDone(); return; }
+    g.classList.remove("lifted");
+    g.style.transition = "transform " + duration + "ms cubic-bezier(0.2,0.8,0.2,1)";
+    g.style.transform = "translate3d(0," + top + "px,0)";
+    g.classList.add("flying");
+    setTimeout(() => { g.remove(); if (onDone) onDone(); }, duration + 10);
+  }
+
+  let autoScrollRaf = null;
+  function stopAutoScroll() {
+    if (autoScrollRaf !== null) { cancelAnimationFrame(autoScrollRaf); autoScrollRaf = null; }
+  }
+  function tickAutoScroll() {
+    if (!drag || !drag.active || drag.finished) { stopAutoScroll(); return; }
+    const lr = list.getBoundingClientRect();
+    let delta = 0;
+    if (drag.pointerY < lr.top + K.edge && list.scrollTop > 0) delta = -K.scrollStep;
+    else if (drag.pointerY > lr.bottom - K.edge && list.scrollTop + list.clientHeight < list.scrollHeight) delta = K.scrollStep;
+    if (delta !== 0) {
+      list.scrollTop += delta;
+      const next = computeInsert(drag.pointerY);
+      if (next !== drag.insertIndex) {
+        drag.insertIndex = next;
+        applyShiftTransforms();
+        tIndex.textContent = String(next);
+      }
+    }
+    autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+  }
+
+  function startAutoScroll() {
+    if (autoScrollRaf === null) autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+  }
+
+  function commitOrder(id) {
+    if (!drag) return;
+    const from = drag.fromIndex;
+    const to = drag.insertIndex;
+    tLast.textContent = drag.id + " → 第 " + (to + 1) + " 位";
+    const session = drag;
+    drag = null;
+    stopAutoScroll();
+    detachGlobal();
+    const rows = rowElements();
+    const moving = session.insertIndex !== session.fromIndex;
+    if (moving) {
+      const slot = session.sourceEl ? session.sourceEl.getBoundingClientRect() : null;
+      const targetTop = slot ? slot.top : session.baseTop + (to - from) * session.stride;
+      const [moved] = dirs.splice(from, 1);
+      dirs.splice(to, 0, moved);
+      list.style.pointerEvents = "none";
+      resetTransforms(rows);
+      render();
+      list.style.pointerEvents = "";
+      const landed = list.querySelector('[data-workdir-id="' + id + '"]');
+      if (landed) landed.classList.add("is-landing");
+      session.sourceEl = null;
+      flyGhostTo(session, targetTop, null);
+      announce("已移动到第 " + (to + 1) + " 位，共 " + dirs.length + " 个");
+      setTelemetry("idle", id, to);
+      setTimeout(() => { if (landed) landed.classList.remove("is-landing"); }, dur(K.flash) + 20);
+    } else {
+      resetTransforms(rowElements());
+      session.mode = "cancel";
+      const source = session.sourceEl;
+      flyGhostTo(session, session.baseTop, () => {
+        if (source) source.classList.remove("is-source");
+        session.sourceEl = null;
+        setTelemetry("idle", id, to);
+      });
+      setTelemetry("idle", id, to);
+    }
+    activeCleanup = null;
+  }
+
+  function cancelDrag() {
+    if (!drag) return;
+    const session = drag;
+    drag = null;
+    stopAutoScroll();
+    detachGlobal();
+    session.mode = "cancel";
+    session.insertIndex = session.fromIndex;
+    resetTransforms(rowElements());
+    const source = session.sourceEl;
+    flyGhostTo(session, session.baseTop, () => {
+      if (source) source.classList.remove("is-source");
+      session.sourceEl = null;
+    });
+    setTelemetry("idle", "—", "—");
+    announce("已取消排序");
+    activeCleanup = null;
+  }
+
+  function onPointerMove(e) {
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    drag.pointerX = e.clientX;
+    drag.pointerY = e.clientY;
+    if (!drag.active) {
+      if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < K.threshold) return;
+      startDrag(drag);
+      startAutoScroll();
+    }
+    e.preventDefault();
+    requestAnimationFrame(() => {
+      if (!drag || !drag.ghost) return;
+      moveGhost(drag, drag.pointerY);
+    });
+    const next = computeInsert(drag.pointerY);
+    if (next !== drag.insertIndex) {
+      drag.insertIndex = next;
+      applyShiftTransforms();
+      tIndex.textContent = String(next);
+    }
+  }
+
+  function onPointerUp(e) {
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    if (!drag.active) {
+      drag = null;
+      detachGlobal();
+      activeCleanup = null;
+      return;
+    }
+    drag.pointerY = e.clientY;
+    const next = computeInsert(e.clientY);
+    if (next !== drag.insertIndex) {
+      drag.insertIndex = next;
+    }
+    commitOrder(drag.id);
+  }
+
+  function onPointerCancel(e) {
+    if (!drag) return;
+    cancelDrag();
+  }
+
+  function onKeyDownGlobal(e) {
+    if (e.key === "Escape" && drag) {
+      e.preventDefault();
+      cancelDrag();
+    }
+  }
+
+  function detachGlobal() {
+    window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointercancel", onPointerCancel);
+    window.removeEventListener("keydown", onKeyDownGlobal, true);
+    if (activeCleanup) { try { activeCleanup(); } catch (_) {} activeCleanup = null; }
+  }
+
+  function beginPointerDrag(e, id) {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeContextMenu();
+    const handle = e.currentTarget;
+    const fromIndex = indexOfId(id);
+    if (fromIndex < 0) return;
+    drag = {
+      id,
+      fromIndex,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      pointerX: e.clientX,
+      pointerY: e.clientY,
+      active: false,
+      finished: false,
+      insertIndex: fromIndex,
+      ghost: null,
+      sourceEl: null
+    };
+    try { handle.setPointerCapture(e.pointerId); activeCleanup = () => handle.releasePointerCapture(e.pointerId); } catch (_) {}
+    window.addEventListener("pointermove", onPointerMove, { passive: false });
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerCancel);
+    window.addEventListener("keydown", onKeyDownGlobal, true);
+  }
+
+  /* ── Keyboard reorder (FLIP) ───────────────────────────────────── */
+  function keyboardMove(id, delta) {
+    const from = indexOfId(id);
+    const to = Math.max(0, Math.min(dirs.length - 1, from + delta));
+    if (to === from) return;
+    const before = new Map(rowElements().map((r) => [r.dataset.workdirId, r.getBoundingClientRect().top]));
+    const [moved] = dirs.splice(from, 1);
+    dirs.splice(to, 0, moved);
+    render();
+    const afterRows = rowElements();
+    if (dur(1) === 0) {
+      afterRows.forEach((r) => {
+        if (r.dataset.workdirId === id) r.classList.add("is-landing");
+      });
+    } else {
+      afterRows.forEach((r) => {
+        const idr = r.dataset.workdirId;
+        const prev = before.get(idr);
+        if (prev === undefined) return;
+        const dy = prev - r.getBoundingClientRect().top;
+        if (dy === 0) return;
+        r.style.transition = "none";
+        r.style.transform = "translateY(" + dy + "px)";
+      });
+      void list.offsetHeight;
+      requestAnimationFrame(() => {
+        afterRows.forEach((r) => {
+          r.style.transition = "";
+          r.style.transform = "";
+        });
+      });
+    }
+    const landed = list.querySelector('[data-workdir-id="' + id + '"]');
+    if (landed) {
+      landed.classList.add("is-landing");
+      const handle = landed.querySelector(".handle");
+      if (handle) handle.focus();
+      setTimeout(() => landed.classList.remove("is-landing"), dur(K.flash) + 20);
+    }
+    tLast.textContent = id + " → 第 " + (to + 1) + " 位";
+    setTelemetry("idle", id, to);
+    announce("已移动到第 " + (to + 1) + " 位，共 " + dirs.length + " 个");
+  }
+
+  /* ── Row interactions and delegation ───────────────────────────── */
+  list.addEventListener("pointerdown", (e) => {
+    const handle = e.target.closest(".handle");
+    if (!handle) return;
+    const row = handle.closest("[data-workdir-id]");
+    if (!row) return;
+    beginPointerDrag(e, row.dataset.workdirId);
+  });
+
+  list.addEventListener("keydown", (e) => {
+    const handle = e.target.closest(".handle");
+    if (!handle) return;
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    e.preventDefault();
+    const row = handle.closest("[data-workdir-id]");
+    if (row) keyboardMove(row.dataset.workdirId, e.key === "ArrowUp" ? -1 : 1);
+  });
+
+  list.addEventListener("click", (e) => {
+    const remove = e.target.closest(".remove");
+    if (remove) {
+      const row = remove.closest("[data-workdir-id]");
+      if (!row) return;
+      const id = row.dataset.workdirId;
+      const d = dirs.find((x) => x.id === id);
+      dirs = dirs.filter((x) => x.id !== id);
+      if (activeId === id) activeId = (dirs.find((x) => x.available) || dirs[0] || {}).id || null;
+      closeContextMenu();
+      render();
+      if (d) { toast("已从工作区移除 " + d.name); announce("已移除 " + d.name); }
+      return;
+    }
+    const tab = e.target.closest(".row-tab");
+    if (!tab) return;
+    const row = tab.closest("[data-workdir-id]");
+    if (!row) return;
+    const d = dirs.find((x) => x.id === row.dataset.workdirId);
+    if (!d) return;
+    if (!d.available) { toast("目录不存在，可移除或重新定位"); return; }
+    activeId = d.id;
+    render();
+  });
+
+  list.addEventListener("contextmenu", (e) => {
+    const row = e.target.closest("[data-workdir-id]");
+    if (!row) return;
+    e.preventDefault();
+    openContextMenu(e.clientX, e.clientY, row.dataset.workdirId);
+  });
+
+  function closeContextMenu() {
+    contextFor = null;
+    ctxHost.innerHTML = "";
+  }
+  function openContextMenu(x, y, id) {
+    contextFor = id;
+    const d = dirs.find((it) => it.id === id);
+    if (!d) return;
+    const menu = document.createElement("div");
+    menu.className = "ctx-menu";
+    menu.style.left = Math.min(x, window.innerWidth - 150) + "px";
+    menu.style.top = Math.min(y, window.innerHeight - 80) + "px";
+    menu.innerHTML =
+      '<button type="button" data-act="focus">聚焦此目录</button>' +
+      '<button type="button" data-act="remove" class="danger">从工作区移除</button>';
+    menu.addEventListener("click", (ev) => {
+      const act = ev.target.closest("button") && ev.target.closest("button").dataset.act;
+      closeContextMenu();
+      if (act === "focus") {
+        if (!d.available) { toast("目录不存在，可移除或重新定位"); return; }
+        activeId = id;
+        render();
+      } else if (act === "remove") {
+        dirs = dirs.filter((it) => it.id !== id);
+        if (activeId === id) activeId = (dirs.find((it) => it.available) || dirs[0] || {}).id || null;
+        render();
+        toast("已从工作区移除 " + d.name);
+      }
+    });
+    ctxHost.appendChild(menu);
+  }
+  document.addEventListener("pointerdown", (e) => {
+    if (!e.target.closest(".ctx-menu")) closeContextMenu();
+  });
+
+  document.getElementById("addDirBtn").addEventListener("click", () => {
+    const names = ["data-pipeline", "mobile-app", "infra-tools", "design-system", "cli-utils"];
+    const next = names.find((n) => !dirs.some((d) => d.name === n)) || ("new-dir-" + (dirs.length + 1));
+    dirs.push({ id: next + "-" + Date.now(), name: next, available: true });
+    render();
+    toast("目录已添加：" + next);
+    announce("已添加目录 " + next);
+  });
+
+  document.getElementById("themeToggle").addEventListener("click", () => {
+    document.body.classList.toggle("dark");
+  });
+  reducedCheckbox.addEventListener("change", () => {
+    document.body.classList.toggle("reduced-motion", reducedCheckbox.checked);
+  });
+
+  if (reduceQuery) {
+    const sync = () => { document.body.classList.toggle("reduced-motion", reduced()); };
+    reduceQuery.addEventListener && reduceQuery.addEventListener("change", sync);
+  }
+
+  window.addEventListener("beforeunload", () => { stopAutoScroll(); detachGlobal(); });
+
+  render();
+  setTelemetry("idle", "—", "—");
+})();
+</script>
+</body>
+</html>

@@ -829,6 +829,16 @@ pub async fn workspace_unmount_directory(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn workspace_reorder_directories(
+    state: tauri::State<'_, AppState>,
+    workspace_id: String,
+    directory_ids: Vec<String>,
+) -> Result<(), IpcError> {
+    commands::impl_workspace_reorder_directories(&state, workspace_id, directory_ids).await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn workspace_close(
     state: tauri::State<'_, AppState>,
     workspace_id: String,

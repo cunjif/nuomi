@@ -102,6 +102,7 @@ fn map_registry_v2_error(err: &nuomi_core::services::RegistryV2Error) -> IpcErro
         E::DirectoryMissing(_) => IpcError::new("workspace.directory_missing", err.to_string()),
         E::NotFound(_) => IpcError::new("workspace.not_found", err.to_string()),
         E::DirectoryNotFound(_) => IpcError::new("workspace.directory_not_found", err.to_string()),
+        E::InvalidOrder => IpcError::new("workspace.invalid_order", err.to_string()),
         E::AlreadyOpen(_) => IpcError::new("workspace.already_open", err.to_string()),
         E::NoDirectories(_) => IpcError::new("workspace.no_directories", err.to_string()),
         E::NoOpenWorkspace(_) => IpcError::new("workspace.no_open_workspace", err.to_string()),

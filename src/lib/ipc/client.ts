@@ -413,6 +413,8 @@ export const ipc = {
     unwrap(current.workspaceMountDirectory(workspaceId, directoryId)),
   workspaceUnmountDirectory: (workspaceId: string, directoryId: string) =>
     unwrap(current.workspaceUnmountDirectory(workspaceId, directoryId)),
+  workspaceReorderDirectories: (workspaceId: string, directoryIds: string[]) =>
+    unwrap(current.workspaceReorderDirectories(workspaceId, directoryIds)),
   workspaceClose: (workspaceId: string, force = false) =>
     unwrap(current.workspaceClose(workspaceId, force)),
   workspaceClosePreview: (workspaceId: string) =>

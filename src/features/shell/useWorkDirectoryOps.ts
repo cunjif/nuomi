@@ -24,6 +24,10 @@ export interface WorkDirectoryOps {
   mountDir: (dir: WorkDirectoryDto) => Promise<boolean>;
   /** Browses for a new directory; resolves true only when one was added. */
   browseNewDir: () => Promise<boolean>;
+  /** Persists a custom directory display order (every workspace dir id).
+   * Resolves true on success; on failure toasts and resolves false so the
+   * caller can roll back its optimistic order. */
+  reorderDirs: (orderedIds: string[]) => Promise<boolean>;
 }
 
 /**
@@ -118,6 +122,20 @@ export function useWorkDirectoryOps(workspaceId: string): WorkDirectoryOps {
       });
   }, [invalidate, t]);
 
+  const reorderDirs = useCallback(
+    async (orderedIds: string[]): Promise<boolean> => {
+      try {
+        await ipc.workspaceReorderDirectories(workspaceId, orderedIds);
+        invalidate();
+        return true;
+      } catch (e) {
+        toast.error(`${t("workspace.dirOpFailed")}: ${String(e)}`);
+        return false;
+      }
+    },
+    [invalidate, t, workspaceId],
+  );
+
   // Render only when the open workspace is the host (a mismatch means a
   // switch is in flight — hide until the query settles).
   const matched = open && open.id === workspaceId ? open : null;
@@ -136,5 +154,6 @@ export function useWorkDirectoryOps(workspaceId: string): WorkDirectoryOps {
     removeDir,
     mountDir,
     browseNewDir,
+    reorderDirs,
   };
 }

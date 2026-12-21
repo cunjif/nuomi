@@ -646,6 +646,14 @@ async workspaceUnmountDirectory(workspaceId: string, directoryId: string) : Prom
     else return { status: "error", error: e  as any };
 }
 },
+async workspaceReorderDirectories(workspaceId: string, directoryIds: string[]) : Promise<Result<null, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("workspace_reorder_directories", { workspaceId, directoryIds }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async workspaceClose(workspaceId: string, force: boolean | null) : Promise<Result<boolean, IpcError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("workspace_close", { workspaceId, force }) };

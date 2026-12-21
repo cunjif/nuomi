@@ -47,6 +47,25 @@ function seedOpenWs(dirs: WorkDirectoryDto[]): WorkspaceEntryDto {
   return ws;
 }
 
+/** jsdom has no PointerEvent constructor, so fireEvent drops clientX/Y.
+ * Dispatch a MouseEvent with the pointer event names + pointerId instead. */
+function firePointer(
+  target: Element | Window,
+  type: "pointerdown" | "pointermove" | "pointerup",
+  x: number,
+  y: number,
+): void {
+  const ev = new MouseEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    clientX: x,
+    clientY: y,
+    button: 0,
+  });
+  Object.defineProperty(ev, "pointerId", { value: 1 });
+  fireEvent(target, ev);
+}
+
 function renderBar(workspaceId = "ws-1"): ReturnType<typeof renderWithProviders> {
   return renderWithProviders(
     <>
@@ -193,6 +212,211 @@ describe("WorkspaceBottomBar — right-click menu", () => {
     await waitFor(() => {
       expect(tdState.workspaces[0]?.directories?.map((d) => d.id)).toEqual(["dir-alpha"]);
     });
+  });
+});
+
+describe("WorkspaceBottomBar — collapse toggle", () => {
+  it("collapses and expands the directory list from the header button", async () => {
+    seedOpenWs([
+      makeDir({ id: "dir-alpha", displayName: "alpha" }),
+      makeDir({ id: "dir-beta", displayName: "beta" }),
+    ]);
+    renderBar();
+    const firstTab = await screen.findByRole("tab", { name: "alpha" });
+    const collapseBtn = screen.getByRole("button", { name: "折叠工作目录" });
+    expect(collapseBtn).toHaveAttribute("aria-expanded", "true");
+    expect(collapseBtn).toHaveAttribute("aria-controls", "workdir-list-ws-1");
+
+    fireEvent.click(collapseBtn);
+    expect(screen.getByRole("button", { name: "展开工作目录" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(firstTab).not.toBeVisible();
+    expect(screen.getByRole("tablist", { hidden: true })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "展开工作目录" }));
+    expect(await screen.findByRole("tab", { name: "alpha" })).toBeVisible();
+  });
+});
+
+describe("WorkspaceBottomBar — inline row actions", () => {
+  it("reorders directories by dragging the handle onto another row", async () => {
+    seedOpenWs([
+      makeDir({ id: "dir-alpha", displayName: "alpha" }),
+      makeDir({ id: "dir-beta", displayName: "beta" }),
+      makeDir({ id: "dir-gamma", displayName: "gamma", mounted: false }),
+    ]);
+    renderBar();
+    await screen.findByRole("tab", { name: "alpha" });
+
+    const handle = screen.getByRole("button", { name: "拖动调整顺序 alpha" });
+    firePointer(handle, "pointerdown", 4, 4);
+    firePointer(handle, "pointermove", 4, 60);
+    firePointer(handle, "pointerup", 4, 60);
+
+    await waitFor(() => {
+      expect(tdState.workspaces[0]?.directories?.map((d) => d.id)).toEqual([
+        "dir-beta",
+        "dir-alpha",
+        "dir-gamma",
+      ]);
+    });
+    await waitFor(() => {
+      const tabs = screen.getAllByRole("tab").map((el) => el.getAttribute("title"));
+      expect(tabs).toEqual(["C:\\dirs\\beta", "C:\\dirs\\alpha"]);
+    });
+  });
+
+  it("does not start a drag before passing the 4px threshold", async () => {
+    seedOpenWs([
+      makeDir({ id: "dir-alpha", displayName: "alpha" }),
+      makeDir({ id: "dir-beta", displayName: "beta" }),
+    ]);
+    renderBar();
+    await screen.findByRole("tab", { name: "alpha" });
+
+    const handle = screen.getByRole("button", { name: "拖动调整顺序 alpha" });
+    firePointer(handle, "pointerdown", 4, 4);
+    firePointer(handle, "pointermove", 4, 6);
+    firePointer(handle, "pointerup", 4, 6);
+
+    expect(document.querySelector("[data-ghost-id]")).toBeNull();
+    expect(tdState.workspaces[0]?.directories?.map((d) => d.id)).toEqual([
+      "dir-alpha",
+      "dir-beta",
+    ]);
+  });
+
+  it("cancels an active drag on Escape without committing", async () => {
+    seedOpenWs([
+      makeDir({ id: "dir-alpha", displayName: "alpha" }),
+      makeDir({ id: "dir-beta", displayName: "beta" }),
+    ]);
+    renderBar();
+    await screen.findByRole("tab", { name: "alpha" });
+
+    const handle = screen.getByRole("button", { name: "拖动调整顺序 alpha" });
+    firePointer(handle, "pointerdown", 4, 4);
+    firePointer(handle, "pointermove", 4, 60);
+    expect(document.querySelector("[data-ghost-id]")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    await waitFor(() => {
+      expect(tdState.workspaces[0]?.directories?.map((d) => d.id)).toEqual([
+        "dir-alpha",
+        "dir-beta",
+      ]);
+    });
+    const titles = screen.getAllByRole("tab").map((el) => el.getAttribute("title"));
+    expect(titles).toEqual(["C:\\dirs\\alpha", "C:\\dirs\\beta"]);
+  });
+
+  it("reorders with ArrowUp / ArrowDown on the focused handle", async () => {
+    seedOpenWs([
+      makeDir({ id: "dir-alpha", displayName: "alpha" }),
+      makeDir({ id: "dir-beta", displayName: "beta" }),
+    ]);
+    renderBar();
+    await screen.findByRole("tab", { name: "alpha" });
+
+    const handle = screen.getByRole("button", { name: "拖动调整顺序 alpha" });
+    fireEvent.keyDown(handle, { key: "ArrowDown" });
+
+    await waitFor(() => {
+      expect(tdState.workspaces[0]?.directories?.map((d) => d.id)).toEqual([
+        "dir-beta",
+        "dir-alpha",
+      ]);
+    });
+    expect(await screen.findByText("已移动到第 2 位，共 2 个")).toBeTruthy();
+
+    fireEvent.keyDown(screen.getByRole("button", { name: "拖动调整顺序 alpha" }), {
+      key: "ArrowUp",
+    });
+    await waitFor(() => {
+      expect(tdState.workspaces[0]?.directories?.map((d) => d.id)).toEqual([
+        "dir-alpha",
+        "dir-beta",
+      ]);
+    });
+  });
+
+  it("completes reordering under prefers-reduced-motion and leaves no ghost", async () => {
+    const originalMatchMedia = window.matchMedia;
+    const reducedMatchMedia = (query: string): MediaQueryList =>
+      ({
+        matches: query.includes("prefers-reduced-motion"),
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }) as unknown as MediaQueryList;
+    window.matchMedia = reducedMatchMedia as typeof window.matchMedia;
+    try {
+      seedOpenWs([
+        makeDir({ id: "dir-alpha", displayName: "alpha" }),
+        makeDir({ id: "dir-beta", displayName: "beta" }),
+      ]);
+      renderBar();
+      await screen.findByRole("tab", { name: "alpha" });
+
+      const handle = screen.getByRole("button", { name: "拖动调整顺序 alpha" });
+      firePointer(handle, "pointerdown", 4, 4);
+      firePointer(handle, "pointermove", 4, 60);
+      firePointer(handle, "pointerup", 4, 60);
+
+      await waitFor(() => {
+        expect(tdState.workspaces[0]?.directories?.map((d) => d.id)).toEqual([
+          "dir-beta",
+          "dir-alpha",
+        ]);
+      });
+      expect(document.querySelector("[data-ghost-id]")).toBeNull();
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
+
+  it("removes a directory from its inline delete button", async () => {
+    seedOpenWs([
+      makeDir({ id: "dir-alpha", displayName: "alpha" }),
+      makeDir({ id: "dir-beta", displayName: "beta" }),
+    ]);
+    renderBar();
+    await screen.findByRole("tab", { name: "alpha" });
+
+    fireEvent.click(screen.getByRole("button", { name: "从工作区移除 beta" }));
+    await waitFor(() => {
+      expect(tdState.workspaces[0]?.directories?.map((d) => d.id)).toEqual(["dir-alpha"]);
+    });
+  });
+
+  it("routes the active directory's inline delete through the dirty-files confirm dialog", async () => {
+    seedOpenWs([makeDir({ id: "dir-alpha", displayName: "alpha" })]);
+    useUiStore.setState({
+      editorByWorkspace: {
+        "ws-1": {
+          openFiles: ["notes.txt"],
+          activeFile: "notes.txt",
+          selectedPaths: [],
+          lastSelectedPath: null,
+          clipboardPaths: [],
+          clipboardMode: null,
+          dirtyPaths: { "notes.txt": true },
+          crossRefs: {},
+        },
+      },
+    });
+    renderBar();
+    await screen.findByRole("tab", { name: "alpha" });
+
+    fireEvent.click(screen.getByRole("button", { name: "从工作区移除 alpha" }));
+    expect(screen.getByText("该目录下有未保存的文件，移除目录将丢弃修改：")).toBeTruthy();
+    expect(tdState.workspaces[0]?.directories?.length).toBe(1);
   });
 });
 

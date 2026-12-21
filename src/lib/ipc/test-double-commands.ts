@@ -729,6 +729,20 @@ export function testDoubleCommands(): CommandSet {
       if (tdState.activeDirectoryId === directoryId) tdState.activeDirectoryId = null;
       return ok(null);
     },
+    async workspaceReorderDirectories(workspaceId: string, directoryIds: string[]) {
+      const target = (tdState.workspaces ?? []).find((w) => w.id === workspaceId);
+      if (!target) return err("workspace.not_found", `workspace #${workspaceId} not found`);
+      const dirs = target.directories ?? [];
+      const byId = new Map(dirs.map((d) => [d.id, d]));
+      const reordered = directoryIds
+        .map((id) => byId.get(id))
+        .filter((d): d is WorkDirectoryDto => d !== undefined);
+      if (reordered.length !== dirs.length) {
+        return err("workspace.invalid_order", "directory order does not match the workspace's directories");
+      }
+      target.directories = reordered;
+      return ok(null);
+    },
     async workspaceClose(workspaceId: string, force: boolean | null) {
       // Mirror backend: idempotent close — the registry row and its
       // directories stay intact, only the open state is dropped. Without

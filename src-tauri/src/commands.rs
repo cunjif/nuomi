@@ -8445,6 +8445,21 @@ pub async fn impl_workspace_unmount_directory(
     .map_err(join_err)?
 }
 
+pub async fn impl_workspace_reorder_directories(
+    state: &AppState,
+    workspace_id: String,
+    directory_ids: Vec<String>,
+) -> Result<(), IpcError> {
+    let db_path = state.db_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), IpcError> {
+        let svc = nuomi_core::services::WorkspaceRegistryV2::new(PathBuf::from(db_path.as_ref()));
+        svc.reorder_directories(&workspace_id, &directory_ids)?;
+        Ok(())
+    })
+    .await
+    .map_err(join_err)?
+}
+
 /// Closes the open workspace (ADR-0021 single-open): the registry row and
 /// its directories stay intact — reopening restores the workspace. The v2
 /// replacement for the retired `close_workspace` shim. Idempotent; returns
