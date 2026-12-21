@@ -220,6 +220,9 @@ describe("RightFloatToolbar — jump to conversation", () => {
     fireEvent.click(within(emptyDialog).getByRole("button", { name: /新建 RoleAgent 对话/ }));
 
     const dialog = await screen.findByRole("dialog", { name: "新建会话" });
+    // Portaled to <body> so the toolbar's -translate-y-1/2 transform never
+    // becomes the containing block of the fixed overlay (which squeezed it).
+    expect(screen.getByTestId("right-float-toolbar").contains(dialog)).toBe(false);
     await waitFor(() => {
       const selector = screen.getByTestId("directory-selector");
       expect(within(selector).getByRole("button", { name: /empty/ })).toHaveTextContent("✓");

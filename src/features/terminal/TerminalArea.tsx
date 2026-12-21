@@ -110,7 +110,7 @@ export function TerminalArea({ workspaceId }: { workspaceId: string }): ReactNod
     <section aria-label={t("terminal.areaLabel")} className="flex h-full min-h-0 flex-1 flex-col bg-surface-raised">
       <div className="flex min-h-0 flex-1">
         {/* Terminal column: tabs / viewport / directory nav share one width. */}
-        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-surface pr-16">
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
           <TerminalTabs workspaceId={workspaceId} dirId={activeDirId} />
           <div className="relative flex min-h-0 flex-1 flex-col">
             {dirTerminals.length === 0 && (

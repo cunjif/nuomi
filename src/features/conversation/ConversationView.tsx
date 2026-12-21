@@ -78,13 +78,7 @@ export function ConversationView(): ReactNode {
 
   return (
     <div className="relative flex h-full flex-col">
-      <div
-        className={
-          activeWorkspaceId !== null
-            ? "flex min-h-0 flex-1 flex-col pr-16"
-            : "flex min-h-0 flex-1 flex-col"
-        }
-      >
+      <div className="flex min-h-0 flex-1 flex-col">
         {convQuery.data && (
           <div className="flex shrink-0 justify-end px-3 pt-1 pb-0">
             <button

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { useEffect } from "react";
+import { createPortal } from "react-dom";
 import { Icon } from "./Icon/Icon";
 
 /**
@@ -29,7 +30,10 @@ export function Dialog({ open, title, onClose, children, footer, className = "" 
 
   if (!open) return null;
 
-  return (
+  // Portal to <body>: a `position: fixed` overlay nested inside a transformed
+  // ancestor (e.g. RightFloatToolbar's -translate-y-1/2) would otherwise use
+  // that ancestor as its containing block and collapse to its tiny width.
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-surface-scrim p-4"
       onClick={onClose}
@@ -60,6 +64,7 @@ export function Dialog({ open, title, onClose, children, footer, className = "" 
         <div className="text-sm text-ink">{children}</div>
         {footer !== undefined && <div className="mt-4 flex justify-end gap-2">{footer}</div>}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

@@ -131,7 +131,7 @@ export function EditorArea({ workspaceId }: { workspaceId: string }): ReactNode 
         {/* Editor column: Monaco header/body/status live inside MonacoTab;
         the column itself never scrolls (Monaco owns its own viewport).
         Overlays (extension floating panels) anchor here. */}
-        <div ref={editorColumnRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col pr-16">
+        <div ref={editorColumnRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           <EditorSelectionHost workspaceId={workspaceId} editorColumnRef={editorColumnRef}>
             {activeTempEntry !== null ? (
               <EditableTempFileTab

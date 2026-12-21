@@ -1,9 +1,10 @@
 # 右侧悬浮工具栏（大纲 + 三向一键跳转）设计说明
 
-> 状态：**已实现** · v1 · 2026-12-17  
+> 状态：**已实现** · v2 · 2026-12-21（v1 已实现；v2 通透玻璃化已确认并实施）  
 > 原型：[prototypes/right-float-toolbar/index.html](./index.html)  
 > 关联需求：整合包含「大纲」按钮在内的功能，新建右侧悬浮工具栏，在 **RoleAgent 对话 / 绑定的工作目录 / 绑定的 Terminal** 之间实现一键跳转。  
-> 确认：2026-12-17 · 用户确认「可以」，按本说明实施
+> 确认：2026-12-17 · 用户确认「可以」，按本说明实施  
+> v2 确认：2026-12-21 · 用户选择「通透」档位，按 v2 玻璃化设计进入 src/ 实施
 
 ## 1. 已确认的决策
 
@@ -183,3 +184,54 @@
 - **目标上下文变化取消在途请求**：RightFloatToolbar 计算 targetContextKey（surface / workspaceId / dirId / invalidReason / selectedSessionId）并用 ref 跟踪；context 变化时 effect 调用 invalidateAsyncActions 并关闭候选气泡。两个异步跳转在 await 后额外校验 contextStillCurrent（context key ref + 实时 selectedSessionId + terminal 表面的实时 activeDirId），旧目录/旧会话的迟到结果不再弹气泡或跳转。新增「查询中切换选中会话取消旧结果」回归用例。
 - **文件树 / Run 入口不再无条件切换终端区**：FileTree 与 RunEntryButtons 增加 mountedRef（StrictMode 安全：setup 置 true、cleanup 置 false），createAndAddTerminal 完成后仅在仍挂载、activeWorkspaceId 仍匹配、activeArea 仍为 workbench 或 terminal 时才 setActiveArea("terminal")。RunEntryButtons 新增等待期间切换工作区不切区域的回归用例。
 - **验证**：pnpm typecheck、pnpm lint 通过；right-toolbar 2 文件 22 例 + RunEntryButtons / FileTree / terminal 等定向 8 文件 57 例通过；相关套件 58 文件 407 例通过。
+
+---
+
+## 12. 玻璃化设计（v2 草案 · 2026-12-21）
+
+> 状态：**已实现**（确认：2026-12-21 · 用户选择「通透」档位，按本设计进入 src/ 实施）。  
+> 关联需求：右侧悬浮栏使用透明背景 + 玻璃效果；悬浮栏已覆盖内容（不占用内容页面积），本次只调整材质。
+
+### 12.1 已确认的决策
+
+| 问题 | 结论 |
+|---|---|
+| 玻璃效果范围 | **竖向悬浮栏 + 向左展开的候选会话 / 大纲浮层**统一玻璃材质 |
+| eink-paper / high-contrast 主题 | 与其余主题共用同一「通透」玻璃参数（初版曾自动降级为高不透明；2026-12-21 用户反馈改为自定通透度，不再降级） |
+| 实施门禁 | 原型确认前不修改任何 `src/` 文件 |
+
+### 12.2 视觉参数（原型三档可在顶部状态条实时切换）
+
+| 档位 | 底色（悬浮栏 / 浮层） | 模糊 | 边框 / 高光 / 投影 |
+|---|---|---|---|
+| 轻磨砂（推荐） | `--raised` 62% / 74% | `blur(14px) saturate(1.35)` | 边框 `--ink` 45%；内高光 `#fff` 26%；投影 `0 10px 28px -12px` `--ink` 40% |
+| 通透（选定，已按反馈再调清） | `--raised` 12% / 26% | `blur(4px) saturate(1.15)` | 边框 32%；内高光 22%；投影 `0 8px 24px -12px` 32% |
+| 实底（对照） | `--raised` 100% / 100% | `none` | 原实底描边 + 手绘阴影 |
+
+- 按钮 hover 底色改为 `color-mix(in srgb, var(--overlay) 72%, transparent)`，避免玻璃上出现实心色块。
+- 浮层底色不透明度比竖条略高（74% vs 62%），保证候选会话/大纲长列表文字可读。
+- 原型将竖条本体拆为 `.float-toolbar`（定位根）> `.float-toolbar-bar`（玻璃容器），浮层与竖条本体平级，避免嵌套 `backdrop-filter` 导致浮层模糊失效；生产端根容器与工具条/浮层本来就是兄弟节点，无此问题。
+
+### 12.3 主题适用规则
+
+五套主题（paper-light / chalkboard-dark / grid-notebook / eink-paper / high-contrast）共用同一「通透」玻璃参数，无主题特殊覆盖；电纸 / 高对比不再自动降级为实底（2026-12-21 用户反馈调整，此条取代 12.1 表格中的初版降级结论）。
+
+### 12.4 令牌映射（生产实施参考）
+
+- 原型 `--raised` ↔ 生产 `rgb(var(--nuomi-surface-raised-rgb) / <alpha>)`
+- 原型 `--ink` ↔ 生产 `--nuomi-ink-rgb` / `rgb(var(--nuomi-surface-raised-rgb) / ...)` 与半透明边框 `border-ink-muted/..` 或 `border-ink/..`
+- 生产可在 `src/styles/global.css` 增加组件类（使用现有 RGB 令牌 + `backdrop-filter`），并为 `[data-theme="eink-paper"]`、`[data-theme="high-contrast"]` 写降级覆盖；不新增 hex 颜色令牌，避免触发 `themeContrast.test.ts` 的 hex↔rgb 守卫。
+- 需修改：`RightFloatToolbar.tsx` 的工具条容器、候选气泡弹层、大纲浮层三处 class；其余交互/布局/层级（z-[15]）不变。
+
+### 12.5 原型验证与确认
+
+- 验证：浏览器打开原型，5 套主题 × 3 档玻璃强度切换正常；悬浮栏与浮层计算样式分别为 62%/74% 透明底 + `blur(14px) saturate(1.35)`，高对比主题降级为 96% 底 + `no blur`；浮层不在玻璃容器内嵌套；键盘 ↑↓/Enter/Esc 与原有交互未受影响。
+- 确认记录：2026-12-21 · 用户选择「通透」档位；首次实施 45%/58% + blur(20px) 后用户反馈「背景不是透明的，看不到编辑页的内容」，调清为 18%/34% + blur(6px)；二次反馈要求电纸/高对比也使用自定通透度、所有主题继续调低毛玻璃，最终定稿：悬浮栏 12% / 浮层 26% 底色 + blur(4px) saturate(1.15)，删除全部主题降级覆盖。
+
+### 12.6 实现落点与验证（2026-12-21）
+
+- 修改 src/styles/global.css：新增 .glass-panel（浮层：26% 底色、ink 32% 边框、内高光 22% + 柔和投影、blur(4px) saturate(1.15)）与 .glass-panel-bar（工具条竖条：12% 底色）；五套主题共用同一参数，不再包含任何 [data-theme] 降级覆盖。
+- 修改 src/features/shell/right-toolbar/RightFloatToolbar.tsx：工具条容器加 glass-panel glass-panel-bar，候选会话气泡与大纲浮层加 glass-panel，移除原 bg-surface-raised / border-ink-muted/60 / shadow-lg|shadow-md；按钮 hover 改用 hover:bg-surface-overlay/70（原型为 72%，取 Tailwind 常用档 70%，视觉一致）。
+- 未新增颜色令牌，无 hex↔rgb 守卫变更；令牌与降级规则均与原型一致。
+- 验证：pnpm typecheck、pnpm lint 通过；vitest run right-toolbar + EditorArea + ConversationView + terminal + styles 共 10 文件 309 例通过。
+

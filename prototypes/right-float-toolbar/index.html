@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="paper-light">
+<html lang="zh-CN" data-theme="paper-light" data-glass="clear">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>nuomi · 糯米 — 右侧悬浮工具栏（交互原型 v1）</title>
+<title>nuomi · 糯米 — 右侧悬浮工具栏（交互原型 v2 · 玻璃化草案）</title>
 <style>
 @font-face{font-family:"Patrick Hand";src:url("../../node_modules/@fontsource/patrick-hand/files/patrick-hand-latin-400-normal.woff2") format("woff2");font-weight:400;font-display:swap}
 @font-face{font-family:"Kalam";src:url("../../node_modules/@fontsource/kalam/files/kalam-latin-400-normal.woff2") format("woff2");font-weight:400;font-display:swap}
@@ -79,7 +79,8 @@ button:focus-visible, input:focus-visible, select:focus-visible{outline:2px soli
 }
 .proto-meta{opacity:.95}
 .proto-sep{opacity:.5}
-.theme-picker{margin-left:auto; display:flex; align-items:center; gap:4px}
+.proto-controls{margin-left:auto; display:flex; align-items:center; gap:10px}
+.theme-picker{display:flex; align-items:center; gap:4px}
 .theme-label{font-size:10px; opacity:.8}
 .theme-btn{
   border:1px solid var(--divider); background:transparent; color:var(--muted);
@@ -163,12 +164,42 @@ button:focus-visible, input:focus-visible, select:focus-visible{outline:2px soli
 .surface{position:relative; flex:1; min-height:0; display:flex; flex-direction:column; overflow:hidden}
 
 /* ── 右侧悬浮工具栏 ───────────────────────────── */
+/* ── 玻璃材质（v2 草案）：悬浮栏与候选/大纲浮层共用 ── */
+[data-theme]{
+  --glass-bg:color-mix(in srgb,var(--raised) 62%,transparent);
+  --glass-pop-bg:color-mix(in srgb,var(--raised) 74%,transparent);
+  --glass-blur:blur(14px) saturate(1.35);
+  --glass-border:color-mix(in srgb,var(--ink) 45%,transparent);
+  --glass-highlight:inset 0 1px 0 color-mix(in srgb,#fff 26%,transparent);
+  --glass-shadow:0 10px 28px -12px color-mix(in srgb,var(--ink) 40%,transparent);
+}
+[data-theme][data-glass="clear"]{
+  --glass-bg:color-mix(in srgb,var(--raised) 12%,transparent);
+  --glass-pop-bg:color-mix(in srgb,var(--raised) 26%,transparent);
+  --glass-blur:blur(4px) saturate(1.15);
+  --glass-border:color-mix(in srgb,var(--ink) 32%,transparent);
+  --glass-highlight:inset 0 1px 0 color-mix(in srgb,#fff 22%,transparent);
+  --glass-shadow:0 8px 24px -12px color-mix(in srgb,var(--ink) 32%,transparent);
+}
+[data-theme][data-glass="solid"]{
+  --glass-bg:var(--raised);
+  --glass-pop-bg:var(--raised);
+  --glass-blur:none;
+  --glass-border:color-mix(in srgb,var(--ink) 55%,transparent);
+  --glass-highlight:0 0 0 transparent;
+  --glass-shadow:3px 3px 0 color-mix(in srgb,var(--ink) 20%,transparent);
+}
+/* 五套主题共用同一通透玻璃参数（电纸 / 高对比不再自动降级为实底） */
 .float-toolbar{
   position:absolute; right:10px; top:50%; transform:translateY(-50%); z-index:35;
-  display:flex; flex-direction:column; gap:2px; width:56px; padding:5px 4px;
-  background:var(--raised); border:1px solid color-mix(in srgb,var(--ink) 55%,transparent);
+  display:flex; flex-direction:column; width:56px;
+}
+.float-toolbar-bar{
+  display:flex; flex-direction:column; gap:2px; width:100%; padding:5px 4px;
+  background:var(--glass-bg); border:1px solid var(--glass-border);
   border-radius:14px 4px 16px 5px / 5px 16px 4px 14px;
-  box-shadow:3px 3px 0 color-mix(in srgb,var(--ink) 20%,transparent);
+  box-shadow:var(--glass-highlight), var(--glass-shadow);
+  -webkit-backdrop-filter:var(--glass-blur); backdrop-filter:var(--glass-blur);
 }
 .tb-btn{
   display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px;
@@ -176,7 +207,7 @@ button:focus-visible, input:focus-visible, select:focus-visible{outline:2px soli
   background:transparent; color:var(--muted); font-size:10px; line-height:1.05;
   border-radius:8px 3px 9px 4px; transition:background .12s,color .12s;
 }
-.tb-btn:hover{background:var(--overlay); color:var(--ink)}
+.tb-btn:hover{background:color-mix(in srgb,var(--overlay) 72%,transparent); color:var(--ink)}
 .tb-btn.active{
   background:color-mix(in srgb,var(--accent) 13%,transparent); color:var(--accent);
   border-color:color-mix(in srgb,var(--accent) 55%,transparent);
@@ -191,9 +222,10 @@ button:focus-visible, input:focus-visible, select:focus-visible{outline:2px soli
 .tb-popover{
   position:absolute; right:calc(100% + 10px); top:50%; transform:translateY(-50%);
   width:276px; max-height:min(430px,72vh); overflow:auto; z-index:45;
-  background:var(--raised); border:1px solid color-mix(in srgb,var(--ink) 55%,transparent);
+  background:var(--glass-pop-bg); border:1px solid var(--glass-border);
   border-radius:12px 4px 14px 5px / 5px 14px 4px 12px;
-  box-shadow:4px 4px 0 color-mix(in srgb,var(--ink) 18%,transparent); padding:8px;
+  box-shadow:var(--glass-highlight), var(--glass-shadow); padding:8px;
+  -webkit-backdrop-filter:var(--glass-blur); backdrop-filter:var(--glass-blur);
 }
 .outline-flyout{width:246px; max-height:min(520px,74vh)}
 .pop-head{
@@ -463,18 +495,26 @@ button:focus-visible, input:focus-visible, select:focus-visible{outline:2px soli
 <body>
 <div class="proto-bar" role="banner">
   <span class="proto-status">已实现</span>
-  <span>v1</span>
+  <span>v2</span>
   <span class="proto-sep">·</span>
-  <span>2026-12-17</span>
+  <span>2026-12-21</span>
   <span class="proto-sep">·</span>
-  <span class="proto-meta">关联需求：右侧悬浮工具栏（整合大纲按钮 + 对话 / 工作目录 / 终端三向一键跳转）</span>
-  <span class="theme-picker" role="group" aria-label="主题切换">
-    <span class="theme-label">主题</span>
-    <button type="button" class="theme-btn active" data-theme-btn="paper-light">纸白</button>
-    <button type="button" class="theme-btn" data-theme-btn="chalkboard-dark">黑板</button>
-    <button type="button" class="theme-btn" data-theme-btn="grid-notebook">网格</button>
-    <button type="button" class="theme-btn" data-theme-btn="eink-paper">电纸</button>
-    <button type="button" class="theme-btn" data-theme-btn="high-contrast">高对比</button>
+  <span class="proto-meta">关联需求：右侧悬浮栏玻璃化（透明背景 + 磨砂玻璃；悬浮栏与候选/大纲浮层统一材质）</span>
+  <span class="proto-controls">
+    <span class="theme-picker" role="group" aria-label="玻璃强度切换">
+      <span class="theme-label">玻璃</span>
+      <button type="button" class="theme-btn" data-glass-btn="light">轻磨砂</button>
+      <button type="button" class="theme-btn active" data-glass-btn="clear">通透</button>
+      <button type="button" class="theme-btn" data-glass-btn="solid">实底</button>
+    </span>
+    <span class="theme-picker" role="group" aria-label="主题切换">
+      <span class="theme-label">主题</span>
+      <button type="button" class="theme-btn active" data-theme-btn="paper-light">纸白</button>
+      <button type="button" class="theme-btn" data-theme-btn="chalkboard-dark">黑板</button>
+      <button type="button" class="theme-btn" data-theme-btn="grid-notebook">网格</button>
+      <button type="button" class="theme-btn" data-theme-btn="eink-paper">电纸</button>
+      <button type="button" class="theme-btn" data-theme-btn="high-contrast">高对比</button>
+    </span>
   </span>
 </div>
 
@@ -799,6 +839,7 @@ button:focus-visible, input:focus-visible, select:focus-visible{outline:2px soli
 
   var state = {
     theme:'paper-light',
+    glass:'clear',
     area:'chat',
     view:'chat',
     viewLabel:'对话',
@@ -922,6 +963,7 @@ button:focus-visible, input:focus-visible, select:focus-visible{outline:2px soli
         '<span class="tb-ico">' + icon + '</span><span>' + label + '</span></button>';
     }
     var html = '<div class="float-toolbar" role="toolbar" aria-label="右侧悬浮工具栏" aria-orientation="vertical">';
+    html += '<div class="float-toolbar-bar">';
     html += tb('jump-chat', ICONS.chat, '对话', surface === 'chat', invalid, invalid ? '跳转到 RoleAgent 对话（' + target.reason + '）' : '跳转到绑定当前目录的 RoleAgent 对话');
     html += tb('jump-workdir', ICONS.workdir, '工作目录', surface === 'workbench', invalid, invalid ? '跳转到工作目录（' + target.reason + '）' : '跳转到绑定的工作目录');
     html += tb('jump-terminal', ICONS.terminal, '终端', surface === 'terminal', invalid, invalid ? '跳转到终端（' + target.reason + '）' : '跳转到该工作目录的终端');
@@ -931,6 +973,7 @@ button:focus-visible, input:focus-visible, select:focus-visible{outline:2px soli
       html += '<div class="tb-sep" aria-hidden="true"></div>';
       html += tb('toggle-outline', ICONS.outline, '大纲', state.outlineOpen && !noSymbols, noSymbols, noSymbols ? '当前文件暂无可导航符号' : '展开或收起当前文件的大纲', ' aria-pressed="' + (state.outlineOpen && !noSymbols ? 'true' : 'false') + '"');
     }
+    html += '</div>';
     if (state.popover) html += renderPopover(state.popover);
     if (surface === 'workbench' && state.outlineOpen) {
       var activeFile = fileById(state.activeFileId);
@@ -1213,11 +1256,18 @@ button:focus-visible, input:focus-visible, select:focus-visible{outline:2px soli
 
   function render(){
     document.documentElement.setAttribute('data-theme', state.theme);
+    document.documentElement.setAttribute('data-glass', state.glass);
     var themeBtns = document.querySelectorAll('[data-theme-btn]');
     for (var i=0;i<themeBtns.length;i++) {
       var on = themeBtns[i].getAttribute('data-theme-btn') === state.theme;
       themeBtns[i].classList.toggle('active', on);
       themeBtns[i].setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    var glassBtns = document.querySelectorAll('[data-glass-btn]');
+    for (var gi=0;gi<glassBtns.length;gi++) {
+      var gon = glassBtns[gi].getAttribute('data-glass-btn') === state.glass;
+      glassBtns[gi].classList.toggle('active', gon);
+      glassBtns[gi].setAttribute('aria-pressed', gon ? 'true' : 'false');
     }
     renderAreaTabs();
     renderLeftRail();
@@ -1466,6 +1516,12 @@ button:focus-visible, input:focus-visible, select:focus-visible{outline:2px soli
   document.addEventListener('click', function(e){
     var target = e.target && e.target.nodeType === 1 ? e.target : null;
     if (!target) return;
+    var glassBtn = target.closest('[data-glass-btn]');
+    if (glassBtn) {
+      state.glass = glassBtn.getAttribute('data-glass-btn');
+      render();
+      return;
+    }
     var themeBtn = target.closest('[data-theme-btn]');
     if (themeBtn) {
       state.theme = themeBtn.getAttribute('data-theme-btn');

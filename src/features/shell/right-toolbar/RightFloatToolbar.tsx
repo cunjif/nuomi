@@ -36,7 +36,7 @@ function toolbarButtonClass(active: boolean, dim: boolean): string {
     ? "border-ink-accent/50 bg-ink-accent/10 text-ink-accent"
     : dim
       ? "border-transparent text-ink-muted"
-      : "border-transparent text-ink-muted hover:bg-surface-overlay hover:text-ink";
+      : "border-transparent text-ink-muted hover:bg-surface-overlay/70 hover:text-ink";
   return base + " " + state + (dim ? " opacity-40" : "");
 }
 
@@ -404,7 +404,7 @@ export function RightFloatToolbar({ workspaceId, surface }: RightFloatToolbarPro
         <div
           role="dialog"
           aria-label={popover.kind === "list" ? t("rightToolbar.pickerTitle") : t("rightToolbar.emptyTitle")}
-          className="absolute right-full top-1/2 z-30 mr-2.5 max-h-[min(430px,72vh)] w-[276px] -translate-y-1/2 overflow-auto rounded-[12px_4px_14px_5px/5px_14px_4px_12px] border border-ink-muted/60 bg-surface-raised p-2 shadow-lg"
+          className="glass-panel absolute right-full top-1/2 z-30 mr-2.5 max-h-[min(430px,72vh)] w-[276px] -translate-y-1/2 overflow-auto rounded-[12px_4px_14px_5px/5px_14px_4px_12px] border p-2"
         >
           <div className="mb-1 flex items-center justify-between gap-1.5 border-b border-dashed border-ink-muted/30 px-0.5 pb-1.5 text-[11px] text-ink-muted">
             <span>
@@ -492,7 +492,7 @@ export function RightFloatToolbar({ workspaceId, surface }: RightFloatToolbarPro
         <div
           role="dialog"
           aria-label={t("rightToolbar.outlineTitle")}
-          className="absolute right-full top-1/2 z-30 mr-2.5 flex max-h-[min(520px,74vh)] w-[246px] -translate-y-1/2 flex-col overflow-hidden rounded-[12px_4px_14px_5px/5px_14px_4px_12px] border border-ink-muted/60 bg-surface-raised p-2 shadow-lg"
+          className="glass-panel absolute right-full top-1/2 z-30 mr-2.5 flex max-h-[min(520px,74vh)] w-[246px] -translate-y-1/2 flex-col overflow-hidden rounded-[12px_4px_14px_5px/5px_14px_4px_12px] border p-2"
         >
           <div className="mb-1 flex items-center justify-between gap-1.5 border-b border-dashed border-ink-muted/30 px-0.5 pb-1.5 text-[11px] text-ink-muted">
             <b className="text-xs font-semibold text-ink">{t("rightToolbar.outlineTitle")}</b>
@@ -545,7 +545,7 @@ export function RightFloatToolbar({ workspaceId, surface }: RightFloatToolbarPro
         role="toolbar"
         aria-label={t("rightToolbar.toolbarLabel")}
         aria-orientation="vertical"
-        className="flex w-14 flex-col gap-0.5 rounded-[14px_4px_16px_5px/5px_16px_4px_14px] border border-ink-muted/60 bg-surface-raised p-1 shadow-md"
+        className="glass-panel glass-panel-bar flex w-14 flex-col gap-0.5 rounded-[14px_4px_16px_5px/5px_16px_4px_14px] border p-1"
       >
         <button
           ref={chatBtnRef}
