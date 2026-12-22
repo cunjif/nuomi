@@ -2749,7 +2749,7 @@ export type MessageStatsDto = { total: number; clearedAt: number | null }
  * One model exposed by a provider endpoint plus its capability tags
  * (KiloCode-style per-model capabilities).
  */
-export type ModelEntryDto = { id: string; capabilities: CapabilityDto[]; temperature?: number | null; topP?: number | null; maxTokens?: number | null }
+export type ModelEntryDto = { id: string; capabilities: CapabilityDto[]; temperature?: number | null; topP?: number | null; maxTokens?: number | null; reasoningEffort?: ReasoningEffortDto | null }
 export type OnlineLearningConfigDto = { authorized: boolean; allowlist: string[] }
 /**
  * A session whose `workspace_id` points to a removed workspace.
@@ -2831,9 +2831,17 @@ models?: ModelEntryDto[]; defaultModel?: string | null; temperature?: number | n
 /**
  * Per-provider local network proxy (`http://host:port`); `None` = direct.
  */
-proxy?: string | null; enabled?: boolean }
+proxy?: string | null; 
+/**
+ * Per-provider reasoning levels (empty = protocol default).
+ */
+supportedReasoningEfforts?: ReasoningEffortDto[]; enabled?: boolean }
 export type ProviderSummaryDto = { id: string; name: string; protocol: string }
 export type PruneRecordDto = { occurredAt: number; budgetTokens: number; approxTokens: number; duplicatesCollapsed: number; resultsSummarized: number; foldedMessages: number }
+/**
+ * Per-model reasoning level (mirrors `nuomi_core::domain::ReasoningEffort`).
+ */
+export type ReasoningEffortDto = "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
 /**
  * A recent workspace entry.
  */

@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::ReasoningEffort;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageRole {
@@ -258,6 +260,10 @@ pub enum StreamEvent {
     Completed(ChatResponse),
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// One-shot request. `stream` is implied by which method is called.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRequest {
@@ -266,7 +272,17 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolDef>,
     pub temperature: Option<f64>,
+    /// Nucleus sampling cutoff; omitted on the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
     pub max_tokens: Option<i64>,
+    /// Per-model reasoning level; `None` leaves the protocol default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Internal helper calls (compaction, selector, prompt optimization) opt
+    /// out of provider/model hyperparameter defaults.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_model_defaults: bool,
     /// Prompt-cache retention hint honored by providers that support it.
     pub cache_retention: CacheRetention,
     /// Cache-lineage scope (session lineage root) for providers that route
@@ -282,6 +298,8 @@ pub struct ChatRequest {
 }
 
 impl ChatRequest {
+    /// Minimal one-shot request for internal helper calls; skips provider
+    /// model-default injection by default so utility calls stay unaffected.
     pub fn simple(model: &str, system: &str, user: &str) -> Self {
         Self {
             model: model.to_string(),
@@ -289,7 +307,10 @@ impl ChatRequest {
             messages: vec![ChatMessage::user(user)],
             tools: Vec::new(),
             temperature: None,
+            top_p: None,
             max_tokens: None,
+            reasoning_effort: None,
+            skip_model_defaults: true,
             cache_retention: CacheRetention::None,
             cache_scope: None,
             external_session_id: None,

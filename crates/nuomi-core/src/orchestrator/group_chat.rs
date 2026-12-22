@@ -447,7 +447,10 @@ impl GroupChatExecutor {
             messages: vec![ChatMessage::user(convo)],
             tools: vec![handoff_tool_def()],
             temperature: role.temperature,
+            top_p: None,
             max_tokens: role.max_tokens,
+            reasoning_effort: None,
+            skip_model_defaults: false,
             cache_retention: Default::default(),
             cache_scope: None,
             // Resume the speaker's own CLI session when it ran before

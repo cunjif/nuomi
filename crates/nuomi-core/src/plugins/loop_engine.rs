@@ -817,7 +817,10 @@ impl LoopEngine {
                 messages: request_messages,
                 tools: defs.clone(),
                 temperature: turn_override.temperature,
+                top_p: None,
                 max_tokens: turn_override.max_tokens,
+                reasoning_effort: None,
+                skip_model_defaults: false,
                 // ADR-0043: ask the effective endpoint (a turn hook may
                 // hot-swap it) instead of hardcoding None.
                 cache_retention: provider.cache_capability().retention(),

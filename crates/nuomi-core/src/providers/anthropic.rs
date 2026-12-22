@@ -165,10 +165,40 @@ pub(crate) fn build_body(request: &ChatRequest, stream: bool) -> Value {
             }))
             .collect::<Vec<_>>());
     }
-    if let Some(t) = request.temperature {
-        body["temperature"] = json!(t);
+    // Anthropic extended thinking needs budget_tokens >= 1024 and strictly
+    // less than max_tokens. Reserve at least 1024 output tokens when the
+    // caller set an explicit cap; never raise that explicit cap. Extra levels
+    // are capped at the High budget because Anthropic providers only expose
+    // low/medium/high by default.
+    let thinking = request.reasoning_effort.and_then(|effort| {
+        let desired = match effort {
+            crate::domain::ReasoningEffort::Low => 1024,
+            crate::domain::ReasoningEffort::Medium => 2048,
+            crate::domain::ReasoningEffort::High
+            | crate::domain::ReasoningEffort::XHigh
+            | crate::domain::ReasoningEffort::Max
+            | crate::domain::ReasoningEffort::Ultra => 4096,
+        };
+        match request.max_tokens {
+            Some(mt) => {
+                let budget = desired.min(mt.saturating_sub(1024));
+                (budget >= 1024).then_some((budget, mt))
+            }
+            None => Some((desired, 4096.max(desired + 1024))),
+        }
+    });
+    if thinking.is_none() {
+        if let Some(t) = request.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(p) = request.top_p {
+            body["top_p"] = json!(p);
+        }
     }
-    if let Some(mt) = request.max_tokens {
+    if let Some((budget, max_tokens)) = thinking {
+        body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+        body["max_tokens"] = json!(max_tokens);
+    } else if let Some(mt) = request.max_tokens {
         body["max_tokens"] = json!(mt);
     } else {
         // Anthropic requires max_tokens.
@@ -450,6 +480,62 @@ mod tests {
         });
         assert_eq!(body, legacy);
         assert!(body["messages"][0]["content"].is_string());
+    }
+
+    #[test]
+    fn reasoning_effort_maps_to_thinking_budget_and_top_p_maps_when_plain() {
+        let mut request = ChatRequest::simple("claude", "sys", "hi");
+        request.temperature = Some(0.7);
+        request.top_p = Some(0.9);
+        let body = build_body(&request, false);
+        assert_eq!(body["temperature"], 0.7);
+        assert_eq!(body["top_p"], 0.9);
+        assert!(body.get("thinking").is_none());
+
+        request.reasoning_effort = Some(crate::domain::ReasoningEffort::High);
+        request.max_tokens = Some(4096);
+        let body = build_body(&request, false);
+        // Explicit max_tokens stays untouched; budget fits below it while
+        // reserving 1024 output tokens.
+        assert_eq!(
+            body["thinking"],
+            json!({ "type": "enabled", "budget_tokens": 3072 })
+        );
+        assert_eq!(body["max_tokens"], 4096);
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
+
+        // No explicit max_tokens: default grows just enough for the budget.
+        request.max_tokens = None;
+        let body = build_body(&request, false);
+        assert_eq!(
+            body["thinking"],
+            json!({ "type": "enabled", "budget_tokens": 4096 })
+        );
+        assert_eq!(body["max_tokens"], 5120);
+
+        // Extra levels are capped at the same safe Anthropic budget.
+        request.reasoning_effort = Some(crate::domain::ReasoningEffort::Ultra);
+        let body = build_body(&request, false);
+        assert_eq!(
+            body["thinking"],
+            json!({ "type": "enabled", "budget_tokens": 4096 })
+        );
+        assert_eq!(body["max_tokens"], 5120);
+    }
+
+    #[test]
+    fn tight_max_tokens_does_not_enable_thinking_or_override_cap() {
+        let mut request = ChatRequest::simple("claude", "sys", "hi");
+        request.temperature = Some(0.7);
+        request.top_p = Some(0.9);
+        request.max_tokens = Some(1500);
+        request.reasoning_effort = Some(crate::domain::ReasoningEffort::High);
+        let body = build_body(&request, false);
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["max_tokens"], 1500);
+        assert_eq!(body["temperature"], 0.7);
+        assert_eq!(body["top_p"], 0.9);
     }
 
     #[test]

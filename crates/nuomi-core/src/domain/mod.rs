@@ -18,11 +18,11 @@ pub use entities::{
     EventRecord, EventRollback, EvolutionSettings, GrantKind, GrantStatus, Integration,
     IntegrationKind, MemoryAudience, MemoryEntry, MemoryGrant, MemoryPolicy, MemoryReader,
     MemoryScope, MessageQueueEntry, ModelEntry, OnlineLearningConfig, PromptStatus, PromptVersion,
-    Proposal, ProposalStatus, ProviderConfig, ProviderProtocol, QueueStatus, RefineConfig,
-    RefineStrategy, RetrievalStrategy, Role, RoleMemoryConfig, RouteMode, Run, Schedule,
-    ScheduleSessionMode, ScheduleTargetKind, Session, SessionBtwCliHandle, SessionCliHandle,
-    SkillCreationConfig, SkillFormat, Task, TaskStatus, Team, TeamTopology, TodoItem,
-    WhiteBoardNote, WhiteboardRouteMode,
+    Proposal, ProposalStatus, ProviderConfig, ProviderProtocol, QueueStatus, ReasoningEffort,
+    RefineConfig, RefineStrategy, RetrievalStrategy, Role, RoleMemoryConfig, RouteMode, Run,
+    Schedule, ScheduleSessionMode, ScheduleTargetKind, Session, SessionBtwCliHandle,
+    SessionCliHandle, SkillCreationConfig, SkillFormat, Task, TaskStatus, Team, TeamTopology,
+    TodoItem, WhiteBoardNote, WhiteboardRouteMode,
 };
 pub use evolution_run_state::{transition as evolution_transition, EvolutionRunState};
 pub use run_state::{

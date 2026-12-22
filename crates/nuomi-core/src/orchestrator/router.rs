@@ -137,7 +137,10 @@ impl RouterExecutor {
             messages: vec![ChatMessage::user(input.task.clone())],
             tools: Vec::new(),
             temperature: role.temperature,
+            top_p: None,
             max_tokens: role.max_tokens,
+            reasoning_effort: None,
+            skip_model_defaults: false,
             cache_retention: Default::default(),
             cache_scope: None,
             // Resume the routed member's own CLI session when it ran before

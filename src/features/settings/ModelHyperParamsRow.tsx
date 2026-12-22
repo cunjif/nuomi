@@ -1,8 +1,13 @@
 import type { ReactNode } from "react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { CapabilityDto, ModelEntryDto } from "../../lib/ipc/bindings.gen";
+import type {
+  CapabilityDto,
+  ModelEntryDto,
+  ReasoningEffortDto,
+} from "../../lib/ipc/bindings.gen";
 import { fieldClass as field } from "../../components/ui/Field";
+import { Tooltip } from "../../components/ui/Tooltip";
 import { recommendHyperparams } from "./recommendHyperparams";
 
 const CAP_KEYS: ReadonlyArray<{ key: CapabilityDto; short: string; cls: string }> = [
@@ -14,14 +19,24 @@ const CAP_KEYS: ReadonlyArray<{ key: CapabilityDto; short: string; cls: string }
 
 interface ModelHyperParamsRowProps {
   model: ModelEntryDto;
+  /** Provider-supported reasoning levels (persisted per provider). */
+  efforts: readonly ReasoningEffortDto[];
   onChange: (next: ModelEntryDto) => void;
   onRemove: () => void;
 }
 
 /** Per-model row: inline capability toggles + collapsible hyperparams + auto-recommend. */
-export function ModelHyperParamsRow({ model, onChange, onRemove }: ModelHyperParamsRowProps): ReactNode {
+export function ModelHyperParamsRow({
+  model,
+  efforts,
+  onChange,
+  onRemove,
+}: ModelHyperParamsRowProps): ReactNode {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
+  const selectedEffort = model.reasoningEffort && efforts.includes(model.reasoningEffort)
+    ? model.reasoningEffort
+    : "";
 
   const toggleCap = (cap: CapabilityDto) => {
     const caps = model.capabilities.includes(cap)
@@ -51,17 +66,21 @@ export function ModelHyperParamsRow({ model, onChange, onRemove }: ModelHyperPar
         />
         {CAP_KEYS.map((cap) => {
           const active = model.capabilities.includes(cap.key);
+          const hint = t(`capability.${cap.key}Hint`, { short: cap.short });
           return (
-            <button
-              key={cap.key}
-              type="button"
-              onClick={() => toggleCap(cap.key)}
-              className={`rounded border px-1.5 py-0.5 text-[10px] leading-none ${
-                active ? cap.cls : "border-ink-muted/40 text-ink-muted"
-              }`}
-            >
-              {cap.short}
-            </button>
+            <Tooltip key={cap.key} label={hint}>
+              <button
+                type="button"
+                onClick={() => toggleCap(cap.key)}
+                aria-label={t(`capability.${cap.key}`)}
+                aria-pressed={active}
+                className={`rounded border px-1.5 py-0.5 text-[10px] leading-none ${
+                  active ? cap.cls : "border-ink-muted/40 text-ink-muted"
+                }`}
+              >
+                {cap.short}
+              </button>
+            </Tooltip>
           );
         })}
         <button
@@ -89,11 +108,11 @@ export function ModelHyperParamsRow({ model, onChange, onRemove }: ModelHyperPar
               min="0"
               max="2"
               step="0.1"
-              value={model.temperature ?? 0.7}
+              value={model.temperature ?? 1}
               onChange={(e) => onChange({ ...model, temperature: parseFloat(e.target.value) })}
               className="w-24"
             />
-            <span className="tabular-nums">{(model.temperature ?? 0.7).toFixed(1)}</span>
+            <span className="tabular-nums">{(model.temperature ?? 1).toFixed(1)}</span>
           </label>
           <label className="flex flex-col gap-0.5 text-[10px] text-ink-muted">
             {t("provider.topP")}
@@ -118,6 +137,29 @@ export function ModelHyperParamsRow({ model, onChange, onRemove }: ModelHyperPar
               }
               className={`${field} bg-surface-raised text-xs w-24`}
             />
+          </label>
+          <label
+            className="flex flex-col gap-0.5 text-[10px] text-ink-muted"
+            title={t("provider.reasoningEffortHint")}
+          >
+            {t("provider.reasoningEffort")}
+            <select
+              value={selectedEffort}
+              onChange={(e) => {
+                const next = efforts.find((option) => option === e.target.value) ?? null;
+                onChange({ ...model, reasoningEffort: next });
+              }}
+              className={`${field} bg-surface-raised text-xs w-24`}
+              aria-label={t("provider.reasoningEffort")}
+              title={t("provider.reasoningEffortHint")}
+            >
+              <option value="">{t("provider.reasoningEffortDefault")}</option>
+              {efforts.map((effort) => (
+                <option key={effort} value={effort}>
+                  {effort}
+                </option>
+              ))}
+            </select>
           </label>
           <button
             type="button"

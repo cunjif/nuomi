@@ -3028,6 +3028,9 @@ pub struct ProviderSettingsDto {
     /// Per-provider local network proxy (`http://host:port`); `None` = direct.
     #[serde(default)]
     pub proxy: Option<String>,
+    /// Per-provider reasoning levels (empty = protocol default).
+    #[serde(default)]
+    pub supported_reasoning_efforts: Vec<ReasoningEffortDto>,
     #[serde(default)]
     pub enabled: bool,
 }
@@ -3045,6 +3048,46 @@ pub struct ModelEntryDto {
     pub top_p: Option<f64>,
     #[serde(default)]
     pub max_tokens: Option<i64>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffortDto>,
+}
+
+/// Per-model reasoning level (mirrors `nuomi_core::domain::ReasoningEffort`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffortDto {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+    Ultra,
+}
+
+impl From<nuomi_core::domain::ReasoningEffort> for ReasoningEffortDto {
+    fn from(e: nuomi_core::domain::ReasoningEffort) -> Self {
+        match e {
+            nuomi_core::domain::ReasoningEffort::Low => Self::Low,
+            nuomi_core::domain::ReasoningEffort::Medium => Self::Medium,
+            nuomi_core::domain::ReasoningEffort::High => Self::High,
+            nuomi_core::domain::ReasoningEffort::XHigh => Self::XHigh,
+            nuomi_core::domain::ReasoningEffort::Max => Self::Max,
+            nuomi_core::domain::ReasoningEffort::Ultra => Self::Ultra,
+        }
+    }
+}
+
+impl From<ReasoningEffortDto> for nuomi_core::domain::ReasoningEffort {
+    fn from(e: ReasoningEffortDto) -> Self {
+        match e {
+            ReasoningEffortDto::Low => Self::Low,
+            ReasoningEffortDto::Medium => Self::Medium,
+            ReasoningEffortDto::High => Self::High,
+            ReasoningEffortDto::XHigh => Self::XHigh,
+            ReasoningEffortDto::Max => Self::Max,
+            ReasoningEffortDto::Ultra => Self::Ultra,
+        }
+    }
 }
 
 /// System modality capability (mirrors `nuomi_core::domain::Capability`).
@@ -3118,6 +3161,7 @@ impl ProviderSettingsDto {
                     temperature: m.temperature,
                     top_p: m.top_p,
                     max_tokens: m.max_tokens,
+                    reasoning_effort: m.reasoning_effort.map(ReasoningEffortDto::from),
                 })
                 .collect(),
             default_model: settings.default_model,
@@ -3130,6 +3174,11 @@ impl ProviderSettingsDto {
             priority: settings.priority,
             roles: settings.roles,
             proxy: settings.proxy,
+            supported_reasoning_efforts: settings
+                .supported_reasoning_efforts
+                .into_iter()
+                .map(ReasoningEffortDto::from)
+                .collect(),
             enabled: settings.enabled,
         }
     }
@@ -3145,6 +3194,7 @@ impl ProviderSettingsDto {
                     temperature: m.temperature,
                     top_p: m.top_p,
                     max_tokens: m.max_tokens,
+                    reasoning_effort: m.reasoning_effort.map(Into::into),
                 })
                 .collect(),
             default_model: self.default_model,
@@ -3157,6 +3207,11 @@ impl ProviderSettingsDto {
             priority: self.priority,
             roles: self.roles,
             proxy: self.proxy,
+            supported_reasoning_efforts: self
+                .supported_reasoning_efforts
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             enabled: self.enabled,
         }
     }

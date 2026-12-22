@@ -334,6 +334,7 @@ fn provider_input(
                 temperature: None,
                 top_p: None,
                 max_tokens: None,
+                reasoning_effort: None,
             }],
             ..Default::default()
         },

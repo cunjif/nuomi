@@ -105,8 +105,16 @@ pub(crate) fn build_body(request: &ChatRequest, stream: bool) -> Value {
         })).collect();
         body["tools"] = json!(tools);
     }
-    if let Some(t) = request.temperature {
-        body["temperature"] = json!(t);
+    if let Some(effort) = request.reasoning_effort {
+        body["reasoning_effort"] = json!(effort.as_str());
+    } else {
+        // Reasoning-enabled requests reject/ignore sampling knobs.
+        if let Some(t) = request.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(p) = request.top_p {
+            body["top_p"] = json!(p);
+        }
     }
     if let Some(mt) = request.max_tokens {
         body["max_tokens"] = json!(mt);
@@ -356,6 +364,23 @@ mod tests {
         let request = ChatRequest::simple("gpt", "sys", "hi");
         let body = build_body(&request, false);
         assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn reasoning_effort_and_top_p_map_to_wire_fields() {
+        let mut request = ChatRequest::simple("gpt", "sys", "hi");
+        request.temperature = Some(0.7);
+        request.top_p = Some(0.9);
+        let body = build_body(&request, false);
+        assert_eq!(body["temperature"], 0.7);
+        assert_eq!(body["top_p"], 0.9);
+        assert!(body.get("reasoning_effort").is_none());
+
+        request.reasoning_effort = Some(crate::domain::ReasoningEffort::Medium);
+        let body = build_body(&request, false);
+        assert_eq!(body["reasoning_effort"], "medium");
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
     }
 
     #[test]

@@ -152,6 +152,12 @@ pub async fn materialize_with_mode(
                     .with_http_client(http),
             ),
         };
+        // Apply per-model hyperparams/reasoning level at the request boundary
+        // (explicit Role/caller values still take precedence; unsupported
+        // reasoning levels are filtered against this provider's capability set).
+        let supported_efforts = settings.effective_reasoning_efforts(config.protocol);
+        let client =
+            crate::providers::wrap_with_model_defaults(client, &settings, &supported_efforts);
         // Master wins over list order; otherwise the first entry sticks.
         if config.is_master || default.is_none() {
             default = Some(client.clone());

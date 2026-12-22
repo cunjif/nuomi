@@ -1185,6 +1185,9 @@
     "temperature": "temperature",
     "topP": "top_p",
     "maxTokens": "max tokens",
+    "reasoningEffort": "推理等级",
+    "reasoningEffortDefault": "默认（不发送）",
+    "reasoningEffortHint": "可选档位由当前 Provider 的配置决定（默认按 Provider 类型预设），档位名固定显示为 low / medium / high / xhigh / max / ultra。OpenAI 兼容端点原样传 reasoning_effort；Anthropic 端点启用 thinking 并按档位映射 token 预算。Role/调用方显式设置 temperature 或 top_p 时优先保留采样参数，不应用模型推理等级。",
     "timeoutSecs": "超时时间(秒)",
     "retry": "重试次数",
     "maxConcurrency": "最大并发",
@@ -1608,9 +1611,13 @@
   },
   "capability": {
     "reasoning": "推理",
+    "reasoningHint": "推理 {{short}}：标记该模型具备推理能力；路由按此匹配。自动推荐 0.7 / 0.95 / 8192",
     "image": "图像",
+    "imageHint": "图像 {{short}}：标记该模型支持图像理解/生成；路由按此匹配。自动推荐 0.8 / 1.0 / 4096",
     "voice": "语音",
-    "video": "视频"
+    "voiceHint": "语音 {{short}}：标记该模型支持语音能力；路由按此匹配。自动推荐 0.5 / 0.9 / 2048",
+    "video": "视频",
+    "videoHint": "视频 {{short}}：标记该模型支持视频能力；路由按此匹配。自动推荐 0.5 / 0.9 / 2048"
   },
   "errors": {
     "generic": "操作失败：{{message}}",

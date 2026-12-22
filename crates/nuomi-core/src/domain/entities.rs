@@ -232,6 +232,19 @@ pub enum ProviderProtocol {
     SenseNova,
 }
 
+impl ProviderProtocol {
+    /// Reasoning levels assumed when a provider has no explicit
+    /// `supported_reasoning_efforts` list. Per-provider overrides win.
+    pub fn default_reasoning_efforts(self) -> &'static [ReasoningEffort] {
+        match self {
+            ProviderProtocol::OpenAiCompatible => &ReasoningEffort::ALL,
+            ProviderProtocol::AnthropicCompatible | ProviderProtocol::SenseNova => {
+                &ReasoningEffort::STANDARD
+            }
+        }
+    }
+}
+
 /// Provider-level model/routing settings, persisted under the `"settings"`
 /// key inside `ProviderConfig::params` (JSON params extension — no schema
 /// change; unknown params keys are preserved).
@@ -267,6 +280,10 @@ pub struct ProviderSettings {
     /// feature). `None`/empty = direct connection via the shared pool.
     #[serde(default)]
     pub proxy: Option<String>,
+    /// Per-provider reasoning levels offered in the settings UI and accepted
+    /// on outbound requests. Empty = fall back to the protocol default.
+    #[serde(default)]
+    pub supported_reasoning_efforts: Vec<ReasoningEffort>,
     #[serde(default = "crate::domain::entities::provider_enabled_default")]
     pub enabled: bool,
 }
@@ -321,6 +338,62 @@ impl Capability {
     }
 }
 
+/// Per-model reasoning level. Serialized lowercase (`low`, `medium`, `high`).
+///
+/// Transport mapping lives in the provider clients: OpenAI-compatible sends
+/// `reasoning_effort`, Anthropic-compatible enables extended thinking with a
+/// matching token budget. `None` = protocol default (field omitted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+    Ultra,
+}
+
+impl ReasoningEffort {
+    pub const STANDARD: [ReasoningEffort; 3] = [
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+    ];
+
+    pub const ALL: [ReasoningEffort; 6] = [
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::XHigh,
+        ReasoningEffort::Max,
+        ReasoningEffort::Ultra,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::XHigh => "xhigh",
+            ReasoningEffort::Max => "max",
+            ReasoningEffort::Ultra => "ultra",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "low" => Some(ReasoningEffort::Low),
+            "medium" => Some(ReasoningEffort::Medium),
+            "high" => Some(ReasoningEffort::High),
+            "xhigh" => Some(ReasoningEffort::XHigh),
+            "max" => Some(ReasoningEffort::Max),
+            "ultra" => Some(ReasoningEffort::Ultra),
+            _ => None,
+        }
+    }
+}
+
 /// One model exposed by a provider endpoint plus its per-model capabilities
 /// (KiloCode-style: each model is individually tagged) and per-model hyperparams.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -334,6 +407,8 @@ pub struct ModelEntry {
     pub top_p: Option<f64>,
     #[serde(default)]
     pub max_tokens: Option<i64>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl ModelEntry {
@@ -344,6 +419,7 @@ impl ModelEntry {
             temperature: None,
             top_p: None,
             max_tokens: None,
+            reasoning_effort: None,
         }
     }
 }
@@ -373,6 +449,7 @@ where
                 temperature: None,
                 top_p: None,
                 max_tokens: None,
+                reasoning_effort: None,
             },
         })
         .collect())
@@ -392,6 +469,7 @@ impl Default for ProviderSettings {
             priority: None,
             roles: Vec::new(),
             proxy: None,
+            supported_reasoning_efforts: Vec::new(),
             enabled: true,
         }
     }
@@ -401,6 +479,21 @@ impl ProviderSettings {
     /// Plain model ids in list order (display + default-model pickers).
     pub fn model_ids(&self) -> Vec<String> {
         self.models.iter().map(|m| m.id.clone()).collect()
+    }
+
+    /// Configured model entry by id (for per-model hyperparams).
+    pub fn model(&self, id: &str) -> Option<&ModelEntry> {
+        self.models.iter().find(|m| m.id == id)
+    }
+
+    /// Explicit per-provider reasoning levels, or the protocol default when
+    /// the provider predates per-provider capability metadata.
+    pub fn effective_reasoning_efforts(&self, protocol: ProviderProtocol) -> Vec<ReasoningEffort> {
+        if self.supported_reasoning_efforts.is_empty() {
+            protocol.default_reasoning_efforts().to_vec()
+        } else {
+            self.supported_reasoning_efforts.clone()
+        }
     }
 
     /// The model id an outbound `ChatRequest.model` should carry for this
@@ -1760,5 +1853,80 @@ mod tests {
             decoded.online_learning.allowlist,
             defaults.online_learning.allowlist
         );
+    }
+
+    #[test]
+    fn reasoning_effort_roundtrips_all_six_levels() {
+        for (wire, variant) in [
+            ("low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::Medium),
+            ("high", ReasoningEffort::High),
+            ("xhigh", ReasoningEffort::XHigh),
+            ("max", ReasoningEffort::Max),
+            ("ultra", ReasoningEffort::Ultra),
+        ] {
+            assert_eq!(variant.as_str(), wire);
+            assert_eq!(ReasoningEffort::parse(wire), Some(variant));
+            assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<ReasoningEffort>(serde_json::json!(wire)).unwrap(),
+                variant
+            );
+        }
+        assert_eq!(ReasoningEffort::ALL.len(), 6);
+    }
+
+    #[test]
+    fn provider_reasoning_efforts_use_provider_override_or_protocol_default() {
+        let mut settings = ProviderSettings::default();
+        assert_eq!(
+            settings.effective_reasoning_efforts(ProviderProtocol::OpenAiCompatible),
+            ReasoningEffort::ALL.to_vec()
+        );
+        assert_eq!(
+            settings.effective_reasoning_efforts(ProviderProtocol::AnthropicCompatible),
+            ReasoningEffort::STANDARD.to_vec()
+        );
+        settings.supported_reasoning_efforts = vec![ReasoningEffort::Ultra];
+        assert_eq!(
+            settings.effective_reasoning_efforts(ProviderProtocol::AnthropicCompatible),
+            vec![ReasoningEffort::Ultra]
+        );
+    }
+
+    #[test]
+    fn legacy_model_strings_default_reasoning_effort_to_none() {
+        let params = serde_json::json!({
+            "settings": { "models": ["gpt-4o", "o3"] }
+        });
+        let settings = ProviderSettings::from_params(&params);
+        assert_eq!(settings.models.len(), 2);
+        assert!(settings
+            .models
+            .iter()
+            .all(|m| m.reasoning_effort.is_none() && m.top_p.is_none()));
+        assert_eq!(settings.models[0].capabilities, vec![Capability::Reasoning]);
+    }
+
+    #[test]
+    fn model_entry_reasoning_effort_roundtrips_lowercase() {
+        let params = serde_json::json!({
+            "settings": {
+                "models": [{
+                    "id": "o3",
+                    "capabilities": ["reasoning"],
+                    "temperature": 0.2,
+                    "top_p": 0.9,
+                    "max_tokens": 2048,
+                    "reasoning_effort": "high"
+                }]
+            }
+        });
+        let settings = ProviderSettings::from_params(&params);
+        let entry = settings.model("o3").expect("model entry");
+        assert_eq!(entry.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(entry.top_p, Some(0.9));
+        let encoded = serde_json::to_value(&settings).unwrap();
+        assert_eq!(encoded["models"][0]["reasoning_effort"], "high");
     }
 }

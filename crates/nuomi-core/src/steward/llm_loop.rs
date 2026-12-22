@@ -566,7 +566,10 @@ pub async fn run_with_config(
             messages: pruned.messages.clone(),
             tools: tool_defs.clone(),
             temperature,
+            top_p: None,
             max_tokens: None,
+            reasoning_effort: None,
+            skip_model_defaults: false,
             // Ask the endpoint, not the protocol: Anthropic emits explicit
             // breakpoints, OpenAI-compatible endpoints cache by prefix with
             // no wire marker, CLI agents opt out (ADR-0043).

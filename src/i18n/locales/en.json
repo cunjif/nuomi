@@ -1185,6 +1185,9 @@
     "temperature": "temperature",
     "topP": "top_p",
     "maxTokens": "max tokens",
+    "reasoningEffort": "Reasoning level",
+    "reasoningEffortDefault": "Default (omit)",
+    "reasoningEffortHint": "Available levels come from this provider's configuration (preset-based until saved); level labels always render as low / medium / high / xhigh / max / ultra. OpenAI-compatible endpoints send reasoning_effort verbatim; Anthropic endpoints enable thinking with a per-level token budget. Explicit Role/caller temperature or top_p wins and suppresses the model reasoning level.",
     "timeoutSecs": "Timeout (s)",
     "retry": "Retries",
     "maxConcurrency": "Max concurrency",
@@ -1589,9 +1592,13 @@
   },
   "capability": {
     "reasoning": "Reasoning",
+    "reasoningHint": "Reasoning {{short}}: model supports reasoning; used for routing. Auto-recommend 0.7 / 0.95 / 8192",
     "image": "Image",
+    "imageHint": "Image {{short}}: model supports image input/output; used for routing. Auto-recommend 0.8 / 1.0 / 4096",
     "voice": "Voice",
-    "video": "Video"
+    "voiceHint": "Voice {{short}}: model supports voice; used for routing. Auto-recommend 0.5 / 0.9 / 2048",
+    "video": "Video",
+    "videoHint": "Video {{short}}: model supports video; used for routing. Auto-recommend 0.5 / 0.9 / 2048"
   },
   "errors": {
     "generic": "Operation failed: {{message}}",

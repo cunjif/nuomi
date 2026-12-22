@@ -7,6 +7,7 @@ import type {
   ProviderDto,
   ProviderInput,
   ProviderProtocolDto,
+  ReasoningEffortDto,
   TestProviderConnectionInput,
 } from "../../lib/ipc/bindings.gen";
 import { describeError } from "../../i18n";
@@ -15,6 +16,8 @@ import { fieldClass as field } from "../../components/ui/Field";
 import { IpcCommandError, ipc } from "../../lib/ipc/client";
 import { toast } from "../../lib/store/toastStore";
 import { ModelHyperParamsRow } from "./ModelHyperParamsRow";
+import { normalizeModelReasoningEffort, reasoningEffortsForPreset } from "./reasoningEfforts";
+import type { ProviderPreset } from "./reasoningEfforts";
 
 /** Persisted per-provider connectivity outcome (drives the list dot). */
 export type ProviderTestStatus = "ok" | "error";
@@ -41,7 +44,7 @@ function referencedRoleCount(details: unknown): number {
   return Array.isArray(roles) ? roles.length : 0;
 }
 
-type TypeKey = "openai" | "anthropic" | "sensenova" | "deepseek" | "ollama" | "custom";
+type TypeKey = ProviderPreset;
 const TYPE_OPTIONS: ReadonlyArray<{ key: TypeKey; labelKey: string }> = [
   { key: "openai", labelKey: "provider.typeOpenAi" },
   { key: "anthropic", labelKey: "provider.typeAnthropic" },
@@ -62,9 +65,12 @@ function protocolOf(key: TypeKey): ProviderProtocolDto {
   return "open_ai_compatible";
 }
 
-function typeKeyOf(protocol: ProviderProtocolDto): TypeKey {
+function typeKeyOf(protocol: ProviderProtocolDto, baseUrl = ""): TypeKey {
   if (protocol === "anthropic_compatible") return "anthropic";
   if (protocol === "sense_nova") return "sensenova";
+  const normalized = baseUrl.toLowerCase();
+  if (normalized.includes("api.deepseek.com")) return "deepseek";
+  if (normalized.includes(":11434")) return "ollama";
   return "openai";
 }
 
@@ -89,16 +95,27 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
   const { t } = useTranslation();
   const qc = useQueryClient();
   const settings = provider?.settings;
+  const initialTypeKey: TypeKey = typeKeyOf(
+    provider?.protocol ?? "open_ai_compatible",
+    provider?.baseUrl ?? "",
+  );
+  const storedEfforts = settings?.supportedReasoningEfforts;
+  const initialEfforts: readonly ReasoningEffortDto[] =
+    storedEfforts && storedEfforts.length > 0
+      ? storedEfforts
+      : reasoningEffortsForPreset(initialTypeKey);
 
   const [name, setName] = useState(provider?.name ?? "");
-  const [typeKey, setTypeKey] = useState<TypeKey>(
-    typeKeyOf(provider?.protocol ?? "open_ai_compatible"),
-  );
+  const [typeKey, setTypeKey] = useState<TypeKey>(initialTypeKey);
+  const [supportedEfforts, setSupportedEfforts] =
+    useState<readonly ReasoningEffortDto[]>(initialEfforts);
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? "");
   const [proxy, setProxy] = useState(settings?.proxy ?? "");
   const [apiKey, setApiKey] = useState("");
   const [showKey, setShowKey] = useState(false);
-  const [models, setModels] = useState<ModelEntryDto[]>(settings?.models ?? []);
+  const [models, setModels] = useState<ModelEntryDto[]>(() =>
+    normalizeModelReasoningEffort(settings?.models ?? [], initialEfforts),
+  );
   const [modelInput, setModelInput] = useState("");
   const [defaultModel, setDefaultModel] = useState<string>(settings?.defaultModel ?? "");
   const [timeoutSecs, setTimeoutSecs] = useState<string>(settings?.timeoutSecs?.toString() ?? "");
@@ -196,6 +213,9 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
     setTypeKey(next);
     const preset = PRESET_URLS[next];
     if (preset !== undefined && baseUrl.trim().length === 0) setBaseUrl(preset);
+    const nextEfforts = reasoningEffortsForPreset(next);
+    setSupportedEfforts(nextEfforts);
+    setModels((prev) => normalizeModelReasoningEffort(prev, nextEfforts));
   }
 
   function addModel(): void {
@@ -248,7 +268,7 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
           isMaster: provider?.isMaster ?? false,
           apiKey: apiKey.length > 0 ? apiKey : null,
           settings: {
-            models,
+            models: normalizeModelReasoningEffort(models, supportedEfforts),
             defaultModel: defaultModel.length > 0 ? defaultModel : null,
             temperature: null,
             topP: null,
@@ -262,6 +282,7 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
             // existing configs survive this edit round-trip.
             roles: provider?.settings?.roles ?? [],
             proxy: proxyInput,
+            supportedReasoningEfforts: [...supportedEfforts],
             enabled,
           },
         });
@@ -470,6 +491,7 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
             <li key={model.id}>
               <ModelHyperParamsRow
                 model={model}
+                efforts={supportedEfforts}
                 onChange={(next) => setModels(models.map((m, i) => i === idx ? next : m))}
                 onRemove={() => setModels(models.filter((_, i) => i !== idx))}
               />
