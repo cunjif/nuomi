@@ -121,6 +121,27 @@ describe("EditorArea — workspace sidebar toolbar", () => {
 
     const label = await screen.findByText("D:\\projects\\demo");
     expect(label).toHaveAttribute("title", "D:\\projects\\demo");
+    // 整合后名称位于工作区切换按钮内部（整行为切换入口）。
+    expect(label.closest("button")).toHaveAttribute("aria-label", "切换工作区");
+  });
+
+  it("uses the workspace header row itself as the switch trigger (no standalone button)", async () => {
+    tdState.workspaceRoot = "D:\\projects\\demo";
+    renderWithToolbar();
+
+    // Only one switch trigger exists — the 工作区 row — and it exposes dialog semantics.
+    const triggers = await screen.findAllByRole("button", { name: "切换工作区" });
+    expect(triggers).toHaveLength(1);
+    const trigger = triggers[0];
+    if (trigger === undefined) throw new Error("workspace switch trigger not found");
+    expect(trigger).toHaveAttribute("aria-haspopup", "dialog");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(within(trigger).getByText("工作区")).toBeInTheDocument();
+    expect(await within(trigger).findByText("D:\\projects\\demo")).toBeInTheDocument();
+
+    fireEvent.click(trigger);
+    await screen.findByRole("dialog", { name: "切换工作区" });
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
   });
 
   it("opens the switch dialog and activates a workspace on row click", async () => {

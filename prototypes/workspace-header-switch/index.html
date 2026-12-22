@@ -1,0 +1,630 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper-light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>nuomi · 糯米 — 工作区标题行整合切换入口（交互原型 v1 · 草案）</title>
+<style>
+@font-face{font-family:"Patrick Hand";src:url("../../node_modules/@fontsource/patrick-hand/files/patrick-hand-latin-400-normal.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"Kalam";src:url("../../node_modules/@fontsource/kalam/files/kalam-latin-400-normal.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 设计令牌 —— 逐字复制自 src/styles/global.css（5 套主题） */
+[data-theme="paper-light"]{
+  --surface:#f4efe1; --raised:#fffdf5; --overlay:#eee8d9; --scrim:rgba(15,23,42,.35);
+  --ink:#2a2520; --muted:#6b6358; --accent:#9c3f0a;
+  --ok:#166a2a; --warn:#8a6508; --danger:#bd2626;
+  --divider:rgba(107,99,88,.28); --sel-ink:#fffdf5;
+  --scrollbar:#cfc7b6; --scrollbar-hover:#a89f8d;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+[data-theme="chalkboard-dark"]{
+  --surface:#000000; --raised:#0d0d0d; --overlay:#141414; --scrim:rgba(0,0,0,.6);
+  --ink:#e8e8e8; --muted:#9aa3ad; --accent:#5b9bf8;
+  --ok:#9ece6a; --warn:#e0af68; --danger:#f7768e;
+  --divider:rgba(154,163,173,.26); --sel-ink:#000000;
+  --scrollbar:#3a3d42; --scrollbar-hover:#565b63;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+[data-theme="grid-notebook"]{
+  --surface:#f8f9fa; --raised:#ffffff; --overlay:#eceef2; --scrim:rgba(15,23,42,.35);
+  --ink:#1f2430; --muted:#5b6572; --accent:#3150cb;
+  --ok:#166a2a; --warn:#8a6508; --danger:#bd2626;
+  --divider:rgba(91,101,114,.28); --sel-ink:#ffffff;
+  --scrollbar:#c3c7cf; --scrollbar-hover:#9aa1ad;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+[data-theme="eink-paper"]{
+  --surface:#e8e8e6; --raised:#f6f6f4; --overlay:#e2e2e0; --scrim:rgba(30,30,30,.35);
+  --ink:#1a1a1a; --muted:#55575a; --accent:#1a1a1a;
+  --ok:#1e5f41; --warn:#80600a; --danger:#ab2222;
+  --divider:rgba(85,87,90,.28); --sel-ink:#f6f6f4;
+  --scrollbar:#c9c9c7; --scrollbar-hover:#a0a09e;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+[data-theme="high-contrast"]{
+  --surface:#000000; --raised:#0a0a0a; --overlay:#141414; --scrim:rgba(0,0,0,.75);
+  --ink:#ffffff; --muted:#cccccc; --accent:#ffff00;
+  --ok:#00ff00; --warn:#ffff00; --danger:#ff0000;
+  --divider:rgba(204,204,204,.5); --sel-ink:#000000;
+  --scrollbar:#565b63; --scrollbar-hover:#9aa1ad;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+[data-theme="grid-notebook"] body{
+  background-image:linear-gradient(rgba(49,80,203,.08) 1px,transparent 1px),linear-gradient(90deg,rgba(49,80,203,.08) 1px,transparent 1px);
+  background-size:24px 24px;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{
+  background:var(--surface); color:var(--ink); overflow:auto;
+  font-family:"Kalam","Patrick Hand",system-ui,-apple-system,"Segoe UI",sans-serif; font-size:13px;
+}
+button{font:inherit;color:inherit;cursor:pointer}
+::selection{background:var(--accent);color:var(--sel-ink)}
+button:focus-visible, [tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.mono{font-family:var(--font-mono)}
+
+/* ── 顶部固定状态条 ───────────────────────────── */
+.proto-bar{
+  position:fixed; top:0; left:0; right:0; z-index:100; height:34px;
+  display:flex; align-items:center; gap:8px; padding:0 12px;
+  background:var(--raised); border-bottom:1px dashed var(--divider);
+  font-size:11px; color:var(--muted); white-space:nowrap; overflow-x:auto;
+}
+.proto-status{
+  display:inline-flex; align-items:center; gap:4px; padding:1px 8px;
+  border:1px dashed var(--accent); color:var(--accent); font-weight:600;
+  border-radius:255px 9px 225px 9px / 9px 225px 9px 255px; flex:none;
+}
+.proto-meta{opacity:.95; flex:none}
+.proto-sep{opacity:.5; flex:none}
+.proto-controls{margin-left:auto; display:flex; align-items:center; gap:12px; flex:none}
+.theme-picker,.version-toggle{display:flex; align-items:center; gap:4px}
+.theme-label{font-size:10px; opacity:.8}
+.theme-btn,.ver-btn{
+  border:1px solid var(--divider); background:transparent; color:var(--muted);
+  padding:1px 7px; border-radius:6px; font-size:10.5px; line-height:1.5;
+}
+.theme-btn:hover,.ver-btn:hover{background:var(--overlay); color:var(--ink)}
+.theme-btn.active,.ver-btn.active{background:var(--overlay); color:var(--ink); border-color:var(--accent)}
+
+/* ── App 壳层 ─────────────────────────────────── */
+.app{
+  height:calc(100vh - 34px); min-height:660px; min-width:1040px; margin-top:34px;
+  display:flex; flex-direction:column; padding:0 10px 10px 8px;
+}
+.area-nav{
+  flex:none; height:38px; display:flex; align-items:center; position:relative;
+  border-bottom:1px dashed var(--divider); margin-bottom:8px; padding:0 2px;
+}
+.brand{display:flex; align-items:center; gap:6px; font-family:"Patrick Hand",cursive; font-size:19px}
+.brand-mark{
+  width:22px; height:22px; display:flex; align-items:center; justify-content:center;
+  border:1px dashed var(--muted); color:var(--accent); font-size:11px; font-weight:700;
+  border-radius:155px 12px 155px 12px / 12px 155px 12px 155px; background:var(--overlay);
+}
+.area-tabs{position:absolute; left:50%; transform:translateX(-50%); display:flex; gap:4px}
+.area-tab{
+  display:flex; align-items:center; padding:4px 14px; border:1px solid transparent;
+  background:transparent; color:var(--muted); font-size:12px; border-radius:7px;
+}
+.area-tab.active{background:var(--overlay); color:var(--accent); border-color:color-mix(in srgb,var(--accent) 40%,transparent)}
+
+.workbench{flex:1; min-height:0; display:flex; gap:8px}
+.editor-col{
+  flex:1; min-width:0; display:flex; flex-direction:column; gap:10px;
+  border:1px solid var(--divider); border-radius:10px; background:var(--raised); padding:16px 20px; overflow:auto;
+}
+.editor-col h1{font-family:"Patrick Hand",cursive; font-size:22px; margin:0 0 2px; letter-spacing:.01em}
+.editor-col .sub{color:var(--muted); font-size:12px; margin-bottom:6px}
+.note-card{border:1px dashed var(--divider); border-radius:10px; padding:10px 12px; background:var(--surface)}
+.note-card h2{font-size:13px; margin:0 0 6px; color:var(--accent)}
+.note-card ul{margin:0; padding-left:18px; color:var(--muted); line-height:1.85; font-size:12px}
+.note-card li b{color:var(--ink); font-weight:600}
+.kbd{
+  display:inline-block; padding:0 5px; border:1px solid var(--divider); border-bottom-width:2px;
+  border-radius:4px; font-family:var(--font-mono); font-size:10.5px; color:var(--ink); background:var(--overlay);
+}
+.state-strip{display:flex; gap:8px; flex-wrap:wrap; margin-top:2px}
+.chip{
+  display:inline-flex; align-items:center; gap:5px; padding:2px 9px; border-radius:999px;
+  border:1px solid var(--divider); font-size:11px; color:var(--muted); background:var(--surface);
+}
+.chip b{color:var(--ink); font-weight:600}
+.chip.accent{border-color:color-mix(in srgb,var(--accent) 50%,transparent); color:var(--accent)}
+
+/* ── 资源管理器侧栏 ───────────────────────────── */
+.explorer{
+  width:300px; flex:none; display:flex; flex-direction:column; min-height:0;
+  border:1px solid var(--divider); border-radius:10px; background:var(--raised); overflow:hidden;
+}
+.explorer-toolbar{
+  display:flex; align-items:center; gap:4px; padding:6px; flex:none;
+  border-bottom:1px solid var(--divider);
+}
+.tool-btn{
+  border:1px solid var(--muted); border-radius:255px 15px 225px 15px / 15px 225px 15px 255px;
+  background:transparent; padding:3px 8px; font-size:11px; color:var(--muted); line-height:1.4;
+  white-space:nowrap;
+}
+.tool-btn:hover{background:var(--overlay); color:var(--ink)}
+.tool-btn.dashed{border-style:dashed}
+.tool-btn.accent{color:var(--accent)}
+.tool-btn .puzzle{display:inline-block; margin-right:3px; color:var(--ok)}
+
+/* 工作区标题行 —— 新版：整行按钮；旧版：静态文本 */
+.workspace-header{
+  display:flex; align-items:center; gap:5px; width:100%; flex:none;
+  border:0; border-bottom:1px solid var(--divider); background:transparent;
+  padding:5px 8px; font-size:12px; text-align:left; color:var(--muted);
+}
+.ws-label{flex:none; font-weight:600; letter-spacing:.02em}
+.ws-name{min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:var(--font-mono)}
+.ws-chevron{flex:none; width:14px; height:14px; opacity:.75}
+
+/* 新版交互态 */
+[data-version="new"] .workspace-header{cursor:pointer; transition:background .12s ease}
+[data-version="new"] .workspace-header:hover{background:var(--overlay); color:var(--ink)}
+[data-version="new"] .workspace-header:hover .ws-chevron{opacity:1; color:var(--accent)}
+[data-version="new"] .workspace-header:active{background:color-mix(in srgb,var(--overlay) 70%,var(--surface))}
+/* 旧版：静态行，无 hover / 无箭头 / 无焦点 */
+[data-version="old"] .workspace-header{cursor:default; pointer-events:none}
+[data-version="old"] .ws-chevron{visibility:hidden}
+[data-version="old"] .new-only{display:none !important}
+[data-version="new"] .old-only{display:none !important}
+
+.tree{flex:1; min-height:0; overflow-y:auto; padding:6px 4px; font-size:13px}
+.tree-row{
+  display:flex; align-items:center; gap:6px; padding:2px 8px; border-radius:4px;
+  color:var(--ink); white-space:nowrap;
+}
+.tree-row:hover{background:var(--overlay)}
+.tree-row .caret{width:9px; flex:none; color:var(--muted); font-size:10px}
+.tree-row .dirname{font-family:var(--font-mono); font-size:12px}
+.tree-row .dirname.file{color:var(--muted)}
+.tree-row.selected{background:var(--overlay); color:var(--accent)}
+.dir-tools{
+  margin-left:auto; display:none; gap:2px;
+}
+.tree-row:hover .dir-tools{display:inline-flex}
+.dir-tools span{
+  font-size:10px; border:1px solid var(--divider); border-radius:4px; padding:0 3px; color:var(--muted);
+}
+
+/* ── 模态对话框 mock（对应 WorkspaceListDialog） ── */
+.dialog-layer{
+  position:fixed; inset:0; z-index:60; display:flex; align-items:center; justify-content:center;
+}
+.dialog-layer[hidden]{display:none}
+.dialog-scrim{position:absolute; inset:0; background:var(--scrim)}
+.dialog{
+  position:relative; width:min(520px, calc(100vw - 32px));
+  border:1px solid var(--muted); border-radius:12px 255px 15px 225px / 225px 15px 255px 12px;
+  background:var(--raised); padding:16px; box-shadow:0 18px 48px rgba(0,0,0,.22);
+}
+.dialog-head{display:flex; align-items:center; justify-content:space-between; margin-bottom:10px}
+.dialog-head h2{margin:0; font-size:14px; font-weight:600}
+.add-btn{
+  display:inline-flex; align-items:center; gap:4px; border:1px dashed var(--divider);
+  background:transparent; color:var(--muted); padding:3px 8px; border-radius:6px; font-size:11px;
+}
+.add-btn:hover{background:var(--overlay); color:var(--accent)}
+.ws-list{list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:2px; max-height:270px; overflow-y:auto}
+.ws-row{
+  display:flex; align-items:center; gap:8px; width:100%; padding:6px 8px; border:0; border-radius:5px;
+  background:transparent; text-align:left; font-size:12px; color:var(--muted);
+  outline-offset:-2px;
+}
+.ws-row:hover, .ws-row.kb-active{background:var(--overlay)}
+.ws-row.focused{background:var(--overlay); color:var(--accent); cursor:default}
+.ws-dot{width:10px; height:10px; border-radius:999px; flex:none; border:1px solid var(--divider)}
+.ws-row .ws-title{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:var(--font-mono)}
+.ws-row .ws-date{font-size:10px; color:var(--muted); flex:none}
+.ws-row .ws-mark{font-size:10px; font-weight:700; color:var(--accent); flex:none}
+.ws-row .ws-remove{
+  flex:none; border:0; background:transparent; color:var(--muted); font-size:11px;
+  padding:0 3px; border-radius:4px; opacity:.55;
+}
+.ws-row .ws-remove:hover{color:var(--danger); opacity:1; background:color-mix(in srgb,var(--danger) 14%,transparent)}
+.dialog-foot{display:flex; justify-content:flex-end; margin-top:12px}
+.cancel-btn{
+  border:1px solid var(--muted); border-radius:255px 15px 225px 15px / 15px 225px 15px 255px;
+  background:transparent; padding:4px 12px; font-size:12px; color:var(--muted);
+}
+.cancel-btn:hover{background:var(--overlay); color:var(--ink)}
+.dialog-hint{margin:8px 0 0; font-size:10.5px; color:var(--muted)}
+
+/* ── toast ─────────────────────────────────────── */
+.toast{
+  position:fixed; left:50%; bottom:26px; transform:translate(-50%, 12px); z-index:90;
+  padding:6px 14px; border-radius:8px; border:1px solid var(--muted);
+  background:var(--raised); color:var(--ink); font-size:12px; box-shadow:0 8px 24px rgba(0,0,0,.18);
+  opacity:0; pointer-events:none; transition:opacity .16s ease, transform .16s ease;
+}
+.toast.show{opacity:1; transform:translate(-50%, 0)}
+</style>
+</head>
+<body data-version="new">
+
+<div class="proto-bar">
+  <span class="proto-status">草案</span>
+  <span class="proto-meta">v1 · 2026-12-22 · 关联需求：将「切换工作区」按钮整合进「工作区」标题行</span>
+  <span class="proto-sep">·</span>
+  <span class="proto-meta">点击「工作区」行 / 旧版按钮打开切换对话框；键盘 ↑↓ · Enter · Esc</span>
+  <span class="proto-controls">
+    <span class="version-toggle" role="group" aria-label="版本对比">
+      <span class="theme-label">对比</span>
+      <button type="button" class="ver-btn active" data-version-btn="new">新版</button>
+      <button type="button" class="ver-btn" data-version-btn="old">旧版</button>
+    </span>
+    <span class="theme-picker" role="group" aria-label="主题">
+      <span class="theme-label">主题</span>
+      <button type="button" class="theme-btn active" data-theme-btn="paper-light">纸</button>
+      <button type="button" class="theme-btn" data-theme-btn="chalkboard-dark">板</button>
+      <button type="button" class="theme-btn" data-theme-btn="grid-notebook">格</button>
+      <button type="button" class="theme-btn" data-theme-btn="eink-paper">墨</button>
+      <button type="button" class="theme-btn" data-theme-btn="high-contrast">高</button>
+    </span>
+  </span>
+</div>
+
+<div class="app">
+  <div class="area-nav">
+    <div class="brand"><span class="brand-mark">糯</span><span>nuomi</span></div>
+    <div class="area-tabs" role="tablist" aria-label="主区域">
+      <button type="button" class="area-tab" role="tab" aria-selected="false">对话</button>
+      <button type="button" class="area-tab active" role="tab" aria-selected="true">文件编辑</button>
+      <button type="button" class="area-tab" role="tab" aria-selected="false">终端</button>
+    </div>
+  </div>
+
+  <div class="workbench">
+    <main class="editor-col">
+      <h1>工作区标题行整合切换入口</h1>
+      <div class="sub">原型演示：右侧资源管理器侧栏顶部两行。「切换工作区」不再是独立按钮，而是并入「工作区 &lt;name&gt;」这一行。</div>
+
+      <div class="note-card">
+        <h2>交互规格（新版）</h2>
+        <ul>
+          <li><b>工具行</b>只保留扩展动作：运行代码 / 构建应用 / 扩展；独立「切换工作区」按钮移除。</li>
+          <li><b>工作区标题行</b>整行是一个按钮：<span class="mono">工作区</span> + <span class="mono">当前工作区名</span> + 右侧 <span class="mono">chevron-down</span> 指示；hover 背景高亮、chevron 转为强调色。</li>
+          <li>点击整行（或键盘 <span class="kbd">Enter</span> / <span class="kbd">Space</span>）打开现有「切换工作区」对话框（WorkspaceListDialog，形态不变）。</li>
+          <li>对话框内：<span class="kbd">↑</span><span class="kbd">↓</span> 移动高亮行，<span class="kbd">Enter</span> 切换，<span class="kbd">Esc</span> 关闭并把焦点还给工作区行。</li>
+          <li>切换后标题行名称即时更新，toast「已切换工作区」。名称过长时省略号截断，<span class="mono">title</span> 悬停显示完整名称。</li>
+          <li><b>不改动</b>：折叠态图标坞（RightPanelDock）已有独立切换图标；隐藏态不渲染侧栏。</li>
+        </ul>
+      </div>
+
+      <div class="note-card">
+        <h2>旧版差异（点顶部「旧版」对照）</h2>
+        <ul>
+          <li>旧版工具行第一位是独立的「切换工作区」描边按钮，下方工作区行是纯静态文本（不可点、无箭头）。</li>
+          <li>新版把两个入口合二为一，减少一行按钮占用与语义重复。</li>
+        </ul>
+      </div>
+
+      <div class="state-strip">
+        <span class="chip accent">当前工作区：<b id="stateWsName" class="mono">jimi-nuomi-codereader-sfq</b></span>
+        <span class="chip">对话框：<b id="stateDialog">关闭</b></span>
+        <span class="chip">版本：<b id="stateVersion">新版</b></span>
+      </div>
+    </main>
+
+    <aside class="explorer" aria-label="工作区文件">
+      <div class="explorer-toolbar">
+        <button type="button" id="legacySwitchBtn" class="tool-btn old-only">切换工作区</button>
+        <button type="button" class="tool-btn">运行代码</button>
+        <button type="button" class="tool-btn dashed">构建应用</button>
+        <button type="button" class="tool-btn"><span class="puzzle" aria-hidden="true">✚</span>扩展</button>
+      </div>
+
+      <button type="button" id="workspaceHeaderBtn" class="workspace-header" aria-label="切换工作区" aria-haspopup="dialog" aria-expanded="false" title="切换工作区">
+        <span class="ws-label">工作区</span>
+        <span class="ws-name" id="wsName" title="jimi-nuomi-codereader-sfq">jimi-nuomi-codereader-sfq</span>
+        <svg class="ws-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 9.5 12 15.5l6.5-6"/></svg>
+      </button>
+
+      <div class="tree" id="tree"></div>
+    </aside>
+  </div>
+</div>
+
+<div class="dialog-layer" id="dialogLayer" hidden>
+  <div class="dialog-scrim" data-close-dialog></div>
+  <div class="dialog" role="dialog" aria-modal="true" aria-label="切换工作区" id="workspaceDialog">
+    <div class="dialog-head">
+      <h2>工作区列表</h2>
+      <button type="button" class="add-btn" id="addWorkspaceBtn">＋ 新增工作区</button>
+    </div>
+    <ul class="ws-list" id="wsList" role="listbox" aria-label="工作区"></ul>
+    <p class="dialog-hint">提示：原型内「新增工作区」仅 toast 示意；销毁/移除操作不在本次范围。</p>
+    <div class="dialog-foot">
+      <button type="button" class="cancel-btn" id="cancelDialogBtn">取消</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  var workspaces = [
+    { id: "ws-codereader", name: "jimi-nuomi-codereader-sfq", color: "#9c3f0a", date: "2026-12-22", focused: true },
+    { id: "ws-nuomi", name: "nuomi-harness-kernel", color: "#0369a1", date: "2026-12-20", focused: false },
+    { id: "ws-design", name: "design-prototype-lab", color: "#86198f", date: "2026-12-18", focused: false },
+    { id: "ws-long", name: "a-very-long-workspace-name-to-demonstrate-truncation-behavior", color: "#166a2a", date: "2026-12-15", focused: false }
+  ];
+
+  var treeEntries = [
+    { name: ".bugfix", dir: true },
+    { name: ".codegraph", dir: true },
+    { name: ".git", dir: true },
+    { name: ".github", dir: true },
+    { name: ".gitignore", dir: false },
+    { name: "nuomi", dir: true, selected: true }
+  ];
+
+  var headerBtn = document.getElementById("workspaceHeaderBtn");
+  var legacyBtn = document.getElementById("legacySwitchBtn");
+  var wsName = document.getElementById("wsName");
+  var stateWsName = document.getElementById("stateWsName");
+  var stateDialog = document.getElementById("stateDialog");
+  var stateVersion = document.getElementById("stateVersion");
+  var dialogLayer = document.getElementById("dialogLayer");
+  var dialog = document.getElementById("workspaceDialog");
+  var wsList = document.getElementById("wsList");
+  var toastEl = document.getElementById("toast");
+  var addWorkspaceBtn = document.getElementById("addWorkspaceBtn");
+  var cancelDialogBtn = document.getElementById("cancelDialogBtn");
+  var treeEl = document.getElementById("tree");
+
+  var dialogOpen = false;
+  var activeIndex = 0;
+  var toastTimer = null;
+
+  function currentVersion() {
+    return document.body.getAttribute("data-version") || "new";
+  }
+  function focusedWorkspace() {
+    for (var i = 0; i < workspaces.length; i++) if (workspaces[i].focused) return workspaces[i];
+    return workspaces[0];
+  }
+  function triggerEl() {
+    return currentVersion() === "new" ? headerBtn : legacyBtn;
+  }
+
+  function setHeaderName(name) {
+    wsName.textContent = name;
+    wsName.setAttribute("title", name);
+    headerBtn.setAttribute("title", "切换工作区 · " + name);
+    stateWsName.textContent = name;
+    stateWsName.setAttribute("title", name);
+  }
+
+  function toast(message) {
+    toastEl.textContent = message;
+    toastEl.classList.add("show");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.classList.remove("show"); }, 1800);
+  }
+
+  function renderTree() {
+    treeEl.innerHTML = "";
+    treeEntries.forEach(function (entry) {
+      var row = document.createElement("div");
+      row.className = "tree-row" + (entry.selected ? " selected" : "");
+      var caret = document.createElement("span");
+      caret.className = "caret";
+      caret.textContent = entry.dir ? "▸" : "";
+      var name = document.createElement("span");
+      name.className = "dirname" + (entry.dir ? "" : " file");
+      name.textContent = entry.name;
+      row.appendChild(caret);
+      row.appendChild(name);
+      if (entry.dir) {
+        var tools = document.createElement("span");
+        tools.className = "dir-tools";
+        ["打开", "跳转终端"].forEach(function (label) {
+          var b = document.createElement("span");
+          b.textContent = label;
+          tools.appendChild(b);
+        });
+        row.appendChild(tools);
+      }
+      treeEl.appendChild(row);
+    });
+  }
+
+  function renderRows() {
+    wsList.innerHTML = "";
+    workspaces.forEach(function (ws, index) {
+      var li = document.createElement("li");
+      li.setAttribute("role", "presentation");
+      var row = document.createElement("div");
+      row.className = "ws-row" + (ws.focused ? " focused" : "") + (index === activeIndex ? " kb-active" : "");
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", ws.focused ? "true" : "false");
+      row.dataset.index = String(index);
+      row.tabIndex = index === activeIndex ? 0 : -1;
+
+      var dot = document.createElement("span");
+      dot.className = "ws-dot";
+      dot.style.background = ws.color;
+      dot.setAttribute("aria-hidden", "true");
+      row.appendChild(dot);
+
+      var title = document.createElement("span");
+      title.className = "ws-title";
+      title.textContent = ws.name;
+      title.title = ws.name;
+      row.appendChild(title);
+
+      var date = document.createElement("span");
+      date.className = "ws-date";
+      date.textContent = ws.date;
+      row.appendChild(date);
+
+      if (ws.focused) {
+        var mark = document.createElement("span");
+        mark.className = "ws-mark";
+        mark.textContent = "●";
+        mark.setAttribute("aria-label", "当前");
+        row.appendChild(mark);
+      }
+
+      var remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "ws-remove";
+      remove.textContent = "×";
+      remove.setAttribute("aria-label", "移除 " + ws.name);
+      remove.addEventListener("click", function (e) {
+        e.stopPropagation();
+        toast("移除工作区（原型示意）");
+      });
+      row.appendChild(remove);
+
+      row.addEventListener("click", function () {
+        if (!ws.focused) activateWorkspace(ws.id);
+      });
+      row.addEventListener("keydown", handleRowKeydown);
+      li.appendChild(row);
+      wsList.appendChild(li);
+    });
+  }
+
+  function focusActiveRow() {
+    var active = wsList.querySelector('.ws-row[data-index="' + activeIndex + '"]');
+    if (active) active.focus();
+    else if (dialog) dialog.focus();
+  }
+
+  function setActiveIndex(next) {
+    activeIndex = (next + workspaces.length) % workspaces.length;
+    var rows = wsList.querySelectorAll(".ws-row");
+    for (var i = 0; i < rows.length; i++) {
+      rows[i].classList.toggle("kb-active", i === activeIndex);
+      rows[i].tabIndex = i === activeIndex ? 0 : -1;
+    }
+    focusActiveRow();
+  }
+
+  function handleRowKeydown(e) {
+    if (e.key === "ArrowDown") { e.preventDefault(); setActiveIndex(activeIndex + 1); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); setActiveIndex(activeIndex - 1); }
+    else if (e.key === "Home") { e.preventDefault(); setActiveIndex(0); }
+    else if (e.key === "End") { e.preventDefault(); setActiveIndex(workspaces.length - 1); }
+    else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      var ws = workspaces[activeIndex];
+      if (ws && !ws.focused) activateWorkspace(ws.id);
+    }
+  }
+
+  function openDialog() {
+    if (dialogOpen) return;
+    dialogOpen = true;
+    for (var i = 0; i < workspaces.length; i++) if (workspaces[i].focused) activeIndex = i;
+    renderRows();
+    dialogLayer.hidden = false;
+    headerBtn.setAttribute("aria-expanded", "true");
+    legacyBtn.setAttribute("aria-expanded", "true");
+    stateDialog.textContent = "打开";
+    focusActiveRow();
+  }
+
+  function closeDialog(restoreFocus) {
+    if (!dialogOpen) return;
+    dialogOpen = false;
+    dialogLayer.hidden = true;
+    headerBtn.setAttribute("aria-expanded", "false");
+    legacyBtn.setAttribute("aria-expanded", "false");
+    stateDialog.textContent = "关闭";
+    if (restoreFocus !== false) {
+      var trigger = triggerEl();
+      if (trigger && typeof trigger.focus === "function") trigger.focus();
+    }
+  }
+
+  function activateWorkspace(id) {
+    var target = null;
+    workspaces.forEach(function (ws) {
+      ws.focused = ws.id === id;
+      if (ws.focused) target = ws;
+    });
+    if (!target) return;
+    setHeaderName(target.name);
+    closeDialog(false);
+    toast("已切换工作区");
+    var trigger = triggerEl();
+    if (trigger && typeof trigger.focus === "function") trigger.focus();
+  }
+
+  headerBtn.addEventListener("click", function () {
+    if (currentVersion() === "new") openDialog();
+  });
+  legacyBtn.addEventListener("click", function () {
+    if (currentVersion() === "old") openDialog();
+  });
+  cancelDialogBtn.addEventListener("click", function () { closeDialog(true); });
+  addWorkspaceBtn.addEventListener("click", function () { toast("打开「创建工作区」对话框（原型示意）"); });
+  dialogLayer.querySelector("[data-close-dialog]").addEventListener("mousedown", function (e) {
+    e.preventDefault();
+    closeDialog(true);
+  });
+
+  document.addEventListener("keydown", function (e) {
+    if (!dialogOpen) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeDialog(true);
+    } else if (e.key === "Tab") {
+      // Simple focus trap: cycle within the dialog.
+      var focusables = dialog.querySelectorAll('button:not([disabled])');
+      if (!focusables.length) return;
+      var list = Array.prototype.slice.call(focusables);
+      var first = list[0];
+      var last = list[list.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  });
+
+  // Version comparison (old / new).
+  var verBtns = document.querySelectorAll("[data-version-btn]");
+  verBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var version = btn.getAttribute("data-version-btn");
+      document.body.setAttribute("data-version", version);
+      verBtns.forEach(function (b) { b.classList.toggle("active", b === btn); });
+      stateVersion.textContent = version === "new" ? "新版" : "旧版";
+      closeDialog(false);
+      // 旧版下旧按钮可用、标题行静态；新版相反。
+      headerBtn.disabled = version === "old";
+      headerBtn.tabIndex = version === "old" ? -1 : 0;
+      legacyBtn.disabled = version === "new";
+      legacyBtn.tabIndex = version === "new" ? -1 : 0;
+      if (version === "old") legacyBtn.focus();
+      else headerBtn.focus();
+      toast(version === "new" ? "切换到新版：点击「工作区」行切换工作区" : "切换到旧版：独立「切换工作区」按钮");
+    });
+  });
+
+  // Theme switching (5 themes).
+  var themeBtns = document.querySelectorAll("[data-theme-btn]");
+  themeBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var theme = btn.getAttribute("data-theme-btn");
+      document.documentElement.setAttribute("data-theme", theme);
+      themeBtns.forEach(function (b) { b.classList.toggle("active", b === btn); });
+    });
+  });
+
+  // Initial state.
+  renderTree();
+  setHeaderName(focusedWorkspace().name);
+  legacyBtn.disabled = true;
+  legacyBtn.tabIndex = -1;
+  legacyBtn.setAttribute("aria-expanded", "false");
+})();
+</script>
+</body>
+</html>

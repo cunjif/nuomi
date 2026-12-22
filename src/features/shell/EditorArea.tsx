@@ -26,6 +26,7 @@ import { RunStatusBar } from "./run/RunStatusBar";
 import { RightPanelDock } from "./RightPanelDock";
 import { RightFloatToolbar } from "./right-toolbar/RightFloatToolbar";
 import { EditorSelectionHost } from "../editor-selection/EditorSelectionHost";
+import { Icon } from "../../components/ui/Icon/Icon";
 import { PanelResizer } from "../../components/ui/PanelResizer";
 import {
   useUiStore,
@@ -42,8 +43,8 @@ activateBuiltinEditorExtensions();
 /**
  * Sidebar-hosted workspace toolbar (用户截图布局): the actions that used to
  * share the top nav strip now live at the top of the explorer sidebar —
- * [切换工作区] + every toolbar action contributed by editor extensions
- * (注释 / 扩展 …), with the sandbox root shown on the row below.
+ * every toolbar action contributed by editor extensions (注释 / 扩展 …),
+ * with the workspace row below doubling as the switch-workspace trigger.
  */
 export function EditorToolbar(): ReactNode {
   const { t } = useTranslation();
@@ -59,28 +60,29 @@ export function EditorToolbar(): ReactNode {
   return (
     <div className="shrink-0 border-b border-ink-muted/30 bg-surface">
       <div className="flex items-center gap-1 p-1.5">
-        <button
-          type="button"
-          onClick={() => setSwitchOpen(true)}
-          className="sketch-btn px-2 py-0.5 text-xs text-ink-muted focus-visible:ring-2 focus-visible:ring-ink-accent"
-        >
-          {t("workspace.switchWorkspace")}
-        </button>
         {getToolbarActions().map(({ action }) => (
           <action.Component key={action.id} />
         ))}
         {isEditorExtensionEnabled("workbench.runPanel") && <RunEntryButtons />}
         <ExtensionsPanel />
       </div>
-      {/* 切换工作区 now opens the modal dialog (用户 SVG one.svg) instead of
-      the inline sidebar form. */}
-      <WorkspaceListDialog open={switchOpen} onClose={() => setSwitchOpen(false)} />
-      <div className="flex items-center gap-1 border-t border-ink-muted/30 px-2 py-1 text-xs">
+      {/* 工作区标题行整行即切换入口（打开 WorkspaceListDialog）——原独立
+      「切换工作区」按钮已并入此行（原型 prototypes/workspace-header-switch）。 */}
+      <button
+        type="button"
+        onClick={() => setSwitchOpen(true)}
+        aria-label={t("workspace.switchWorkspace")}
+        aria-haspopup="dialog"
+        aria-expanded={switchOpen}
+        className="flex w-full items-center gap-1 border-t border-ink-muted/30 px-2 py-1 text-left text-xs text-ink-muted transition-colors hover:bg-surface-overlay hover:text-ink focus-visible:ring-2 focus-visible:ring-ink-accent"
+      >
         <span className="shrink-0 font-semibold uppercase tracking-wide text-ink-muted">{t("workspace.current")}</span>
-        <span className="min-w-0 truncate font-mono text-ink-muted" title={displayName}>
+        <span className="min-w-0 flex-1 truncate font-mono" title={displayName}>
           {displayName}
         </span>
-      </div>
+        <Icon name="chevron-down" size={12} className="shrink-0 opacity-75" />
+      </button>
+      <WorkspaceListDialog open={switchOpen} onClose={() => setSwitchOpen(false)} />
     </div>
   );
 }
