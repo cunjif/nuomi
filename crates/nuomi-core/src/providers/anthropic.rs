@@ -321,12 +321,15 @@ impl LlmProvider for AnthropicCompatibleClient {
 
         let (mut tx, rx) =
             futures::channel::mpsc::channel::<Result<StreamEvent, ProviderError>>(64);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task_cancel = cancel.clone();
         tokio::spawn(async move {
             async fn run(
                 http: reqwest::Client,
                 url: String,
                 api_key: String,
                 body: Value,
+                cancel: &tokio_util::sync::CancellationToken,
                 tx: &mut futures::channel::mpsc::Sender<Result<StreamEvent, ProviderError>>,
             ) -> Result<(), ProviderError> {
                 let mut request = http
@@ -335,12 +338,22 @@ impl LlmProvider for AnthropicCompatibleClient {
                 if !api_key.is_empty() {
                     request = request.header("x-api-key", api_key);
                 }
-                let response = request.json(&body).send().await?;
+                let response = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    response = request.json(&body).send() => response?,
+                };
                 let response = ensure_status(response, url).await?;
                 let mut state = ChatResponse::default();
                 let mut emitted = 0usize;
                 let mut data = sse::data_payloads(Box::pin(response.bytes_stream()));
-                while let Some(payload) = data.next().await {
+                loop {
+                    let payload = tokio::select! {
+                        _ = cancel.cancelled() => return Ok(()),
+                        next = data.next() => match next {
+                            Some(payload) => payload,
+                            None => break,
+                        },
+                    };
                     let Ok(event) = serde_json::from_str::<Value>(&payload) else {
                         continue;
                     };
@@ -354,7 +367,9 @@ impl LlmProvider for AnthropicCompatibleClient {
                                 let new_len = state.content.len();
                                 let piece = state.content[emitted..].to_string();
                                 emitted = new_len;
-                                let _ = tx.send(Ok(StreamEvent::TextDelta(piece))).await;
+                                if tx.send(Ok(StreamEvent::TextDelta(piece))).await.is_err() {
+                                    return Ok(());
+                                }
                             }
                             if let Some(partial) = delta
                                 .and_then(|d| d.get("partial_json"))
@@ -413,7 +428,11 @@ impl LlmProvider for AnthropicCompatibleClient {
                             state.usage =
                                 parse_usage(event.get("usage")).or_else(|| state.usage.take());
                         }
+                        Some("message_stop") => break,
                         _ => {}
+                    }
+                    if state.finish_reason.is_some() {
+                        break;
                     }
                 }
                 finalize_tool_args(&mut state);
@@ -421,12 +440,14 @@ impl LlmProvider for AnthropicCompatibleClient {
                 Ok(())
             }
 
-            if let Err(e) = run(http, url, api_key, body, &mut tx).await {
-                let _ = tx.send(Err(e)).await;
+            if let Err(e) = run(http, url, api_key, body, &task_cancel, &mut tx).await {
+                if !tx.is_closed() {
+                    let _ = tx.send(Err(e)).await;
+                }
             }
         });
 
-        rx.boxed()
+        sse::CancelOnDropStream::new(rx, cancel).boxed()
     }
 }
 

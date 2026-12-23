@@ -2,6 +2,36 @@
 
 use futures::{Stream, StreamExt};
 use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio_util::sync::CancellationToken;
+
+/// Wraps the provider stream returned to callers so dropping it (timeout,
+/// cancellation, early return) cancels the detached HTTP streaming task and
+/// closes the upstream connection instead of leaving the model churning.
+pub(crate) struct CancelOnDropStream<S> {
+    inner: S,
+    cancel: CancellationToken,
+}
+
+impl<S> CancelOnDropStream<S> {
+    pub(crate) fn new(inner: S, cancel: CancellationToken) -> Self {
+        Self { inner, cancel }
+    }
+}
+
+impl<S: Stream + Unpin> Stream for CancelOnDropStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+impl<S> Drop for CancelOnDropStream<S> {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
 
 /// Converts a raw HTTP byte stream into a stream of SSE `data:` payloads.
 /// Non-data lines are ignored; the `[DONE]` sentinel is filtered out here —
@@ -84,5 +114,16 @@ mod tests {
         let body = bytes_stream(vec!["data: tail"]).await;
         let got: Vec<String> = data_payloads(body).collect().await;
         assert_eq!(got, vec!["tail".to_string()]);
+    }
+
+    #[test]
+    fn cancel_on_drop_stream_cancels_token() {
+        let (tx, rx) = mpsc::channel::<u8>(1);
+        let cancel = CancellationToken::new();
+        let stream = CancelOnDropStream::new(rx, cancel.clone());
+        assert!(!cancel.is_cancelled());
+        drop(stream);
+        assert!(cancel.is_cancelled());
+        drop(tx);
     }
 }

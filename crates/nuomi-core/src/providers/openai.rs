@@ -304,30 +304,51 @@ impl LlmProvider for OpenAiCompatibleClient {
 
         let (mut tx, rx) =
             futures::channel::mpsc::channel::<Result<StreamEvent, ProviderError>>(64);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task_cancel = cancel.clone();
         tokio::spawn(async move {
             async fn run(
                 http: reqwest::Client,
                 url: String,
                 api_key: String,
                 body: Value,
+                cancel: &tokio_util::sync::CancellationToken,
                 tx: &mut futures::channel::mpsc::Sender<Result<StreamEvent, ProviderError>>,
             ) -> Result<(), ProviderError> {
                 let mut request = http.post(url.clone());
                 if !api_key.is_empty() {
                     request = request.bearer_auth(api_key);
                 }
-                let response = request.json(&body).send().await?;
+                let response = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    response = request.json(&body).send() => response?,
+                };
                 let response = ensure_status(response, url).await?;
                 let mut state = ChatResponse::default();
                 let mut emitted = 0usize;
                 let mut data = sse::data_payloads(Box::pin(response.bytes_stream()));
-                while let Some(payload) = data.next().await {
+                loop {
+                    let payload = tokio::select! {
+                        _ = cancel.cancelled() => return Ok(()),
+                        next = data.next() => match next {
+                            Some(payload) => payload,
+                            None => break,
+                        },
+                    };
                     if let Ok(chunk) = serde_json::from_str::<Value>(&payload) {
                         apply_chunk(&mut state, &chunk);
                         if state.content.len() > emitted {
                             let delta = state.content[emitted..].to_string();
                             emitted = state.content.len();
-                            let _ = tx.send(Ok(StreamEvent::TextDelta(delta))).await;
+                            if tx.send(Ok(StreamEvent::TextDelta(delta))).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                        // finish_reason is terminal for chat-completions:
+                        // finalize immediately instead of waiting for a proxy
+                        // or local server that keeps the connection open.
+                        if state.finish_reason.is_some() {
+                            break;
                         }
                     }
                 }
@@ -336,12 +357,14 @@ impl LlmProvider for OpenAiCompatibleClient {
                 Ok(())
             }
 
-            if let Err(e) = run(http, url, api_key, body, &mut tx).await {
-                let _ = tx.send(Err(e)).await;
+            if let Err(e) = run(http, url, api_key, body, &task_cancel, &mut tx).await {
+                if !tx.is_closed() {
+                    let _ = tx.send(Err(e)).await;
+                }
             }
         });
 
-        rx.boxed()
+        sse::CancelOnDropStream::new(rx, cancel).boxed()
     }
 }
 

@@ -58,6 +58,11 @@ pub const LLM_REFINE_KEY: &str = "steward.compaction.llm_refine";
 pub const MAX_TOOL_ROUNDS_KEY: &str = "steward_max_tool_rounds";
 /// Default total loop timeout (spec 5.1 / design §2.1.3.1).
 pub const DEFAULT_LLM_TIMEOUT_MS: u64 = 60_000;
+/// Once a provider has started streaming text, a silent gap longer than this
+/// means the stream has stalled (e.g. local runners stuck after the visible
+/// answer). The turn finalizes with the already-streamed text instead of
+/// waiting for the full loop timeout and replacing it with a timeout reply.
+pub const STREAM_STALL_TIMEOUT_MS: u64 = 10_000;
 /// Default tool-round cap.
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 6;
 /// Approximate context budget (chars/4) applied by `prune_view` before every
@@ -70,6 +75,9 @@ pub const CONTEXT_BUDGET_TOKENS: usize = 32_768;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StewardLoopConfig {
     /// Total timeout for one loop run (all LLM calls + tool executions).
+    /// Also bounds the wait for a provider's first stream event; after text
+    /// starts flowing, a shorter stall window ([`STREAM_STALL_TIMEOUT_MS`])
+    /// caps inter-chunk silence.
     pub llm_timeout_ms: u64,
     /// Maximum tool-dispatch rounds before the loop circuit-breaks.
     pub max_tool_rounds: usize,
@@ -598,16 +606,24 @@ pub async fn run_with_config(
                 ));
             }
         };
-        let response = match tokio::time::timeout(remaining, collect_stream(stream, on_delta)).await
-        {
-            Err(_elapsed) => {
+        let stall_timeout =
+            Duration::from_millis(config.llm_timeout_ms.min(STREAM_STALL_TIMEOUT_MS));
+        let response = match collect_stream(stream, on_delta, deadline, stall_timeout).await {
+            Ok(StreamOutcome::TimedOut { partial }) => {
                 publish_llm_failed(&db_path, bus.as_ref(), &input.session_id, "timeout", None)
                     .await;
-                return Ok(StewardReply::Text {
-                    content: TIMEOUT_REPLY.into(),
-                });
+                // Keep what the user already saw. Replacing a streamed answer
+                // with the generic timeout copy looked like the turn hung
+                // right after the model replied; finalizing with the partial
+                // text ends the turn so the composer unlocks.
+                let content = if partial.trim().is_empty() {
+                    TIMEOUT_REPLY.into()
+                } else {
+                    partial
+                };
+                return Ok(StewardReply::Text { content });
             }
-            Ok(Err(provider_error)) => {
+            Err(provider_error) => {
                 // Surface the vendor's own error message in the bubble — the
                 // generic degrade copy alone hides root causes (expired key,
                 // wrong model, rate limit). The same detail is audited
@@ -628,7 +644,7 @@ pub async fn run_with_config(
                     ),
                 });
             }
-            Ok(Ok(response)) => response,
+            Ok(StreamOutcome::Completed(response)) => response,
         };
 
         // ADR-0043 P0-C: persist the provider's cache accounting so the
@@ -860,26 +876,62 @@ async fn publish_llm_failed(
     );
 }
 
+/// Outcome of consuming one provider stream.
+enum StreamOutcome {
+    /// Terminal `Completed` event with the assembled response.
+    Completed(ChatResponse),
+    /// Deadline or post-text stall hit; carries the text already streamed.
+    TimedOut { partial: String },
+}
+
 /// Collects a provider stream into the final response, forwarding text
 /// deltas to `on_delta` as they arrive.
+///
+/// Waits up to the loop `deadline` for the first stream event. Once text has
+/// started streaming, a silent gap longer than `stall_timeout` returns
+/// `TimedOut` with the accumulated partial text (dropping the stream so the
+/// provider client cancels its HTTP request).
 async fn collect_stream<F>(
     stream: BoxStream<'static, Result<StreamEvent, ProviderError>>,
     on_delta: F,
-) -> Result<ChatResponse, ProviderError>
+    deadline: Instant,
+    stall_timeout: Duration,
+) -> Result<StreamOutcome, ProviderError>
 where
     F: Fn(String),
 {
     let mut stream = stream;
-    while let Some(event) = stream.next().await {
-        match event? {
-            StreamEvent::TextDelta(delta) => on_delta(delta),
-            StreamEvent::Completed(response) => return Ok(response),
+    let mut partial = String::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(StreamOutcome::TimedOut { partial });
+        }
+        let wait = if partial.is_empty() {
+            remaining
+        } else {
+            stall_timeout.min(remaining)
+        };
+        let next = match tokio::time::timeout(wait, stream.next()).await {
+            Err(_elapsed) => return Ok(StreamOutcome::TimedOut { partial }),
+            Ok(next) => next,
+        };
+        match next {
+            None => {
+                return Err(ProviderError::Protocol {
+                    provider: "steward_loop",
+                    message: "stream ended without a Completed event".into(),
+                })
+            }
+            Some(event) => match event? {
+                StreamEvent::TextDelta(delta) => {
+                    partial.push_str(&delta);
+                    on_delta(delta);
+                }
+                StreamEvent::Completed(response) => return Ok(StreamOutcome::Completed(response)),
+            },
         }
     }
-    Err(ProviderError::Protocol {
-        provider: "steward_loop",
-        message: "stream ended without a Completed event".into(),
-    })
 }
 
 #[cfg(test)]
@@ -1200,6 +1252,62 @@ mod tests {
             .iter()
             .find(|e| e.kind == "steward.llm_failed")
             .expect("steward.llm_failed event must be recorded");
+        assert_eq!(
+            failed.payload.get("reason").and_then(|v| v.as_str()),
+            Some("timeout")
+        );
+    }
+
+    struct StallAfterDeltaProvider;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for StallAfterDeltaProvider {
+        fn id(&self) -> &str {
+            "stall-after-delta"
+        }
+        async fn complete(&self, _request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+            std::future::pending().await
+        }
+        fn stream(
+            &self,
+            _request: &ChatRequest,
+        ) -> BoxStream<'static, Result<StreamEvent, ProviderError>> {
+            futures::stream::iter(vec![Ok(StreamEvent::TextDelta("已经生成的回复".into()))])
+                .chain(futures::stream::pending())
+                .boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_partial_reply_is_kept_when_provider_stalls() {
+        let dbp = db_path().await;
+        let reply = run_with_config(
+            dbp.clone(),
+            Arc::new(MemorySecretStore::default()),
+            None,
+            Arc::new(StallAfterDeltaProvider),
+            "test-model",
+            None,
+            None,
+            input("s1", "你好"),
+            StewardLoopConfig {
+                llm_timeout_ms: 50,
+                max_tool_rounds: 6,
+                ..StewardLoopConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        match reply {
+            StewardReply::Text { content } => assert_eq!(content, "已经生成的回复"),
+            other => panic!("expected Text, got {other:?}"),
+        }
+        let db = Db::open(&dbp).unwrap();
+        let evts = events::list(&db.0, Some("s1"), None, 100).unwrap();
+        let failed = evts
+            .iter()
+            .find(|e| e.kind == "steward.llm_failed")
+            .expect("stall timeout must still be audited as llm_failed");
         assert_eq!(
             failed.payload.get("reason").and_then(|v| v.as_str()),
             Some("timeout")

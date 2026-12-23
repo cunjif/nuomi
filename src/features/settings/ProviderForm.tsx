@@ -17,7 +17,7 @@ import { fieldClass as field } from "../../components/ui/Field";
 import { IpcCommandError, ipc } from "../../lib/ipc/client";
 import { toast } from "../../lib/store/toastStore";
 import { ModelHyperParamsRow } from "./ModelHyperParamsRow";
-import { normalizeModelReasoningEffort, reasoningEffortsForPreset } from "./reasoningEfforts";
+import { normalizeModelReasoningEffort, reasoningEffortsForPreset, resolveStoredReasoningEfforts } from "./reasoningEfforts";
 import type { ProviderPreset } from "./reasoningEfforts";
 
 /** Persisted per-provider connectivity outcome (drives the list dot). */
@@ -94,10 +94,10 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
     provider?.baseUrl ?? "",
   );
   const storedEfforts = settings?.supportedReasoningEfforts;
-  const initialEfforts: readonly ReasoningEffortDto[] =
-    storedEfforts && storedEfforts.length > 0
-      ? storedEfforts
-      : reasoningEffortsForPreset(initialTypeKey);
+  const initialEfforts: readonly ReasoningEffortDto[] = resolveStoredReasoningEfforts(
+    initialTypeKey,
+    storedEfforts,
+  );
 
   const [name, setName] = useState(provider?.name ?? "");
   const [typeKey, setTypeKey] = useState<TypeKey>(initialTypeKey);
