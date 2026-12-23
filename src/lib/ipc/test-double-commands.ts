@@ -906,11 +906,7 @@ export function testDoubleCommands(): CommandSet {
         temperature: provider.settings.temperature ?? null,
         topP: provider.settings.topP ?? null,
         maxTokens: provider.settings.maxTokens ?? null,
-        timeoutSecs: provider.settings.timeoutSecs ?? null,
-        retry: provider.settings.retry ?? null,
-        maxConcurrency: provider.settings.maxConcurrency ?? null,
         priority: provider.settings.priority ?? null,
-        roles: [...(provider.settings.roles ?? [])],
         enabled: provider.settings.enabled ?? true,
       };
       const existing = provider.id !== null

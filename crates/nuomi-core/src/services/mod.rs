@@ -19,6 +19,7 @@ pub mod nuomi_dir;
 pub mod presets;
 pub mod product_dir;
 pub mod reference_pre_check;
+pub mod role_binding;
 pub mod role_director;
 pub mod scheduler_service;
 pub mod session_context;
@@ -66,8 +67,8 @@ pub use cross_workspace::{
     DiffResult, FileMatch, FileReference, MatchType,
 };
 pub use debug_event_publisher::{
-    emit_env_fallback, emit_materialize_warnings, emit_materialized, emit_provider_missing,
-    emit_role_applied,
+    emit_env_fallback, emit_materialize_warnings, emit_materialized, emit_param_conflict,
+    emit_provider_missing, emit_role_applied,
 };
 pub use editor_qa::{
     ask_editor_question, is_hidden_infrastructure_role, EditorQaAnswer, EditorQaError,
@@ -91,6 +92,11 @@ pub use presets::{seed_builtin_roles, SeedReport, PRESET_ROLES};
 pub use reference_pre_check::{
     check_provider_refs, check_role_refs, delete_and_nullify_provider_refs,
     delete_and_nullify_role_refs, detect_missing_provider, EntityRefs, MissingProviderHint,
+};
+pub use role_binding::{
+    candidate_provider_ids, read_agent_profile_id, read_model_id, resolve as resolve_role_binding,
+    resolve_agent_profile, BindingCatalog, BindingError, BindingSource, ProviderSkipReason,
+    ResolvedBinding,
 };
 pub use role_director::{
     generate_role, get_role_director_binding, set_role_director_binding, GeneratedRoleDraft,

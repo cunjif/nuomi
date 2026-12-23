@@ -148,14 +148,13 @@ impl EmbeddingProvider for OpenAiEmbeddingsClient {
             return Ok(Vec::new());
         }
         let url = self.endpoint();
-        let response = self
-            .http
-            .post(&url)
-            .timeout(EMBEDDING_TIMEOUT)
-            .bearer_auth(&self.api_key)
-            .json(&build_body(&self.model, texts))
-            .send()
-            .await?;
+        // Keyless endpoints (auth_mode = none, ADR-0049 D4): omit the empty
+        // bearer header instead of sending `Authorization: Bearer `.
+        let mut builder = self.http.post(&url).timeout(EMBEDDING_TIMEOUT);
+        if !self.api_key.is_empty() {
+            builder = builder.bearer_auth(&self.api_key);
+        }
+        let response = builder.json(&build_body(&self.model, texts)).send().await?;
         let response = ensure_status(response, url).await?;
         let value: Value = response.json().await?;
         parse_embeddings(&value, texts.len())

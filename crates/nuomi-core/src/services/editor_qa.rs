@@ -88,6 +88,10 @@ pub enum EditorQaError {
     Provider(String),
     #[error("editor Q&A store error: {0}")]
     Store(String),
+    /// Provider binding failure (ADR-0049 D2): keeps the stable
+    /// `role.binding_*` code through to IPC.
+    #[error("{0}")]
+    Binding(crate::services::role_binding::BindingError),
 }
 
 impl From<StoreError> for EditorQaError {
@@ -136,7 +140,10 @@ pub async fn ask_editor_question(
     let ctx =
         materialize_single_role_read_only(Arc::clone(&db_path), secrets, None, Some(&resolved))
             .await
-            .map_err(|e| EditorQaError::Store(e.to_string()))?;
+            .map_err(|e| match e {
+                crate::CoreError::Binding(err) => EditorQaError::Binding(err),
+                other => EditorQaError::Store(other.to_string()),
+            })?;
     let (provider, model, overlay) = match ctx {
         SingleRoleContext::Materialized {
             provider,
@@ -144,7 +151,7 @@ pub async fn ask_editor_question(
             overlay,
             ..
         } => (provider, model, overlay),
-        SingleRoleContext::EnvFallback => return Err(EditorQaError::Unconfigured),
+        SingleRoleContext::EnvFallback { .. } => return Err(EditorQaError::Unconfigured),
     };
 
     // DEFAULT: no memory recall. Only an explicit user mention / toggle turns it on.
@@ -157,7 +164,7 @@ pub async fn ask_editor_question(
         Vec::new()
     };
 
-    let system_prompt = build_system_prompt(overlay.as_ref());
+    let system_prompt = build_system_prompt(overlay.as_deref());
     let messages = build_messages(selection, question, history, &recalled, workspace_id);
     let mut req = ChatRequest::simple(&model, &system_prompt, "");
     req.messages = messages;
@@ -165,6 +172,8 @@ pub async fn ask_editor_question(
         if let Some(temperature) = ov.temperature {
             req.temperature = Some(temperature);
         }
+        // ADR-0049 D6: role max_tokens rides along with temperature.
+        req.max_tokens = ov.max_tokens;
     }
 
     let response = stream_with_events(

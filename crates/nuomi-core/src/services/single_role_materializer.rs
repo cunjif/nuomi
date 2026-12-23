@@ -3,12 +3,14 @@
 //! Bridges `resolve_agent` + `team_runner::materialize` into facade
 //! `run_turn` consumable parameters.
 //! SPEC: docs/specs/settings-integration/spec.md (AC1, AC3)
+//! ADR-0049: binding resolution goes through `services::role_binding`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::domain::AgentRefKind;
 use crate::providers::{LlmProvider, SecretStore};
+use crate::services::role_binding::{self, BindingError, BindingSource, ResolvedBinding};
 use crate::services::{MaterializedProviders, ResolvedAgent};
 
 use super::team_runner::materialize_with_mode;
@@ -21,6 +23,10 @@ use crate::{CoreError, CoreResult};
 pub struct RoleOverlay {
     pub system_prompt: Option<String>,
     pub temperature: Option<f64>,
+    /// Role-level output cap, applied through the same turn override as
+    /// temperature so single-role chat matches the orchestrator topologies
+    /// (ADR-0049 D6).
+    pub max_tokens: Option<i64>,
     pub tool_allowlist: Vec<String>,
     pub role_id: Option<String>,
     pub memory_config: Option<crate::domain::RoleMemoryConfig>,
@@ -31,20 +37,34 @@ pub struct RoleOverlay {
 pub enum SingleRoleContext {
     Materialized {
         provider: Arc<dyn LlmProvider>,
+        /// Catalog key actually used (ProviderConfig id or AgentProfile id).
+        /// Diagnostics only — `provider.id()` is the protocol tag (ADR-0049 D13).
+        provider_key: String,
+        /// How the binding was resolved (diagnostics; ADR-0049 D13).
+        binding_source: BindingSource,
         model: String,
-        overlay: Option<RoleOverlay>,
+        /// Role temperature suppressed the model-level reasoning level
+        /// (ADR-0049 D7/Q2 observability).
+        param_conflict: bool,
+        /// Boxed to keep the enum compact (clippy::large_enum_variant).
+        overlay: Option<Box<RoleOverlay>>,
         /// Non-fatal skip warnings collected during materialization.
         warnings: Vec<String>,
     },
-    EnvFallback,
+    /// No DB provider could be used (DB has no provider config at all, or the
+    /// role binds nothing and no default materialized). `warnings` carries
+    /// any skip reasons so the caller can surface why DB config was ignored.
+    EnvFallback { warnings: Vec<String> },
 }
 
 /// Materializes a single-role execution context from DB configuration.
 ///
 /// Calls the existing team_runner::materialize (unchanged) to get all providers,
-/// then selects the one for the resolved agent's role / CLI profile.
+/// then resolves the binding for the resolved agent through `role_binding`.
 /// Returns [`SingleRoleContext::EnvFallback`] when the DB has no provider
-/// configs at all.
+/// configs at all, or when the role binds nothing and no default exists.
+/// An unresolvable binding is a hard [`CoreError::Binding`] (ADR-0049 D2) —
+/// never a silent switch to another provider.
 pub async fn materialize_single_role(
     db_path: Arc<str>,
     secrets: Arc<dyn SecretStore>,
@@ -81,9 +101,18 @@ async fn materialize_single_role_with_mode(
     );
     let materialized = materialize_with_mode(db_path.clone(), secrets, cwd, read_only_cli).await?;
 
-    if materialized.default.is_none() && materialized.providers.is_empty() {
+    // Env fallback is only for a DB with no provider configuration at all
+    // (ADR-0011). When configs exist but were all skipped (no key / disabled),
+    // fall through to the resolver so the caller gets the precise reason
+    // instead of silently landing on the env provider (ADR-0049 D2).
+    if materialized.default.is_none()
+        && materialized.providers.is_empty()
+        && materialized.skipped.is_empty()
+    {
         tracing::warn!("materialize_single_role: EnvFallback (no providers, no default)");
-        return Ok(SingleRoleContext::EnvFallback);
+        return Ok(SingleRoleContext::EnvFallback {
+            warnings: Vec::new(),
+        });
     }
 
     let warnings = materialized.warnings.clone();
@@ -93,28 +122,51 @@ async fn materialize_single_role_with_mode(
         tracing::warn!(
             has_default = materialized.default.is_some(),
             provider_count = materialized.providers.len(),
+            skipped_count = materialized.skipped.len(),
             "materialize_single_role: EnvFallback (select_provider returned None)",
         );
-        return Ok(SingleRoleContext::EnvFallback);
+        // Surface why DB providers were ignored (e.g. all disabled / missing
+        // keys) so the silent switch to the env provider is observable.
+        let mut fallback_warnings = warnings;
+        if !materialized.skipped.is_empty() {
+            let skipped: Vec<String> = materialized
+                .skipped
+                .iter()
+                .map(|(id, reason)| format!("'{}': {:?}", id, reason))
+                .collect();
+            fallback_warnings.push(format!(
+                "env fallback: configured providers were skipped ({})",
+                skipped.join(", ")
+            ));
+        }
+        return Ok(SingleRoleContext::EnvFallback {
+            warnings: fallback_warnings,
+        });
     };
 
-    // The wire model id: the role's explicit `params.model_id` pin first,
-    // then the resolved model of the selected binding
-    // (`settings.default_model` > first configured model; CLI profiles
-    // carry their own `model_id`). Falls back to the dialect tag only when
-    // nothing is knowable (CLI bindings ignore ChatRequest.model, so the
-    // fallback is display-only there).
-    let model = selected
-        .pinned_model
-        .or_else(|| {
-            selected
-                .key
-                .as_deref()
-                .and_then(|k| materialized.models.get(k).cloned())
-        })
-        .unwrap_or_else(|| provider.id().to_string());
+    // The wire model id comes from the shared binding resolver (ADR-0049
+    // D1/D3). An unbound role uses the default endpoint's resolved model; when
+    // that is unknown too we fail loudly instead of sending the protocol tag
+    // (`openai_compatible`) to the wire.
+    let model = match selected.model {
+        Some(model) if !model.is_empty() => model,
+        _ => {
+            tracing::warn!(
+                provider_key = ?selected.key,
+                "materialize_single_role: no model configured for the binding",
+            );
+            return Err(CoreError::Binding(BindingError::NoModel(
+                selected.key.unwrap_or_else(|| "default".to_string()),
+            )));
+        }
+    };
+    // A catalog key is always present for resolver hits and for the default
+    // fallback; the static label is a defensive last resort so a protocol tag
+    // (`openai_compatible`) never leaks into diagnostics (ADR-0049 D13).
+    let provider_key = selected.key.unwrap_or_else(|| "default".to_string());
     tracing::info!(
-        provider_id = %provider.id(),
+        provider_key = %provider_key,
+        binding_source = selected.source.as_str(),
         wire_model = %model,
         has_overlay = selected.overlay.is_some(),
         warning_count = warnings.len(),
@@ -122,8 +174,11 @@ async fn materialize_single_role_with_mode(
     );
     Ok(SingleRoleContext::Materialized {
         provider,
+        provider_key,
+        binding_source: selected.source,
         model,
-        overlay: selected.overlay,
+        param_conflict: selected.param_conflict,
+        overlay: selected.overlay.map(Box::new),
         warnings,
     })
 }
@@ -132,12 +187,47 @@ async fn materialize_single_role_with_mode(
 struct Selected {
     provider: Option<Arc<dyn LlmProvider>>,
     overlay: Option<RoleOverlay>,
-    /// The binding key the provider was found under — the role's
-    /// `agent_profile_id` / `provider_id`, or `None` when the default
-    /// provider was used. Keys the `MaterializedProviders::models` lookup.
+    /// Catalog key the provider was found under; `None` for the default fallback.
     key: Option<String>,
-    /// The role's explicit `params.model_id` pin (Role bindings only).
-    pinned_model: Option<String>,
+    source: BindingSource,
+    /// Wire model id, already resolved by the shared binding resolver.
+    model: Option<String>,
+    /// Role temperature suppressed a model-level reasoning level.
+    param_conflict: bool,
+}
+
+impl Selected {
+    /// The role binds nothing (or no agent was resolved): the default
+    /// endpoint applies (ADR-0011 fallback semantics, kept by ADR-0049 D2).
+    fn default_fallback(
+        materialized: &MaterializedProviders,
+        overlay: Option<RoleOverlay>,
+    ) -> Self {
+        Self {
+            provider: materialized.default.clone(),
+            overlay,
+            key: materialized.default_key.clone(),
+            source: BindingSource::Default,
+            model: materialized.default_model.clone(),
+            param_conflict: false,
+        }
+    }
+
+    fn from_binding(
+        materialized: &MaterializedProviders,
+        binding: ResolvedBinding,
+        overlay: Option<RoleOverlay>,
+        param_conflict: bool,
+    ) -> Self {
+        Self {
+            provider: materialized.providers.get(&binding.key).cloned(),
+            key: Some(binding.key),
+            source: binding.source,
+            model: Some(binding.model),
+            param_conflict,
+            overlay,
+        }
+    }
 }
 
 async fn select_provider(
@@ -148,26 +238,13 @@ async fn select_provider(
     match resolved {
         Some(r) => match r.kind {
             AgentRefKind::Role => select_for_role(materialized, &r.id, db_path).await,
-            AgentRefKind::Cli => {
-                let provider = materialized
-                    .providers
-                    .get(&r.id)
-                    .cloned()
-                    .or_else(|| materialized.default.clone());
-                Ok(Selected {
-                    provider,
-                    overlay: None,
-                    key: Some(r.id.clone()),
-                    pinned_model: None,
-                })
-            }
+            AgentRefKind::Cli => match role_binding::resolve_agent_profile(&r.id, materialized) {
+                Ok(binding) => Ok(Selected::from_binding(materialized, binding, None, false)),
+                Err(BindingError::NotBound) => Ok(Selected::default_fallback(materialized, None)),
+                Err(error) => Err(CoreError::Binding(error)),
+            },
         },
-        None => Ok(Selected {
-            provider: materialized.default.clone(),
-            overlay: None,
-            key: None,
-            pinned_model: None,
-        }),
+        None => Ok(Selected::default_fallback(materialized, None)),
     }
 }
 
@@ -188,41 +265,8 @@ async fn select_for_role(
     };
 
     let Some(role) = role else {
-        return Ok(Selected {
-            provider: materialized.default.clone(),
-            overlay: None,
-            key: None,
-            pinned_model: None,
-        });
+        return Ok(Selected::default_fallback(materialized, None));
     };
-
-    let provider_key = role
-        .params
-        .get("agent_profile_id")
-        .and_then(serde_json::Value::as_str)
-        .map(|s| s.to_string())
-        .or(role.provider_id.clone());
-
-    let pinned_model = role
-        .params
-        .get("model_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
-
-    let provider = provider_key
-        .as_deref()
-        .and_then(|k| materialized.providers.get(k).cloned())
-        .or_else(|| materialized.default.clone());
-
-    tracing::info!(
-        role_id = %role_id,
-        provider_key = ?provider_key,
-        found = provider.is_some(),
-        has_default = materialized.default.is_some(),
-        available_keys = ?materialized.providers.keys().collect::<Vec<_>>(),
-        "select_for_role",
-    );
 
     let memory_config = role
         .params
@@ -232,17 +276,55 @@ async fn select_for_role(
     let overlay = RoleOverlay {
         system_prompt: role.system_prompt_override.clone(),
         temperature: role.temperature,
+        max_tokens: role.max_tokens,
         tool_allowlist: role.tool_allowlist.clone(),
         role_id: Some(role_id.to_string()),
         memory_config,
     };
 
-    Ok(Selected {
-        provider,
-        overlay: Some(overlay),
-        key: provider_key,
-        pinned_model,
-    })
+    match role_binding::resolve(&role, materialized) {
+        Ok(binding) => {
+            tracing::info!(
+                role_id = %role_id,
+                provider_key = %binding.key,
+                binding_source = binding.source.as_str(),
+                "select_for_role: resolved",
+            );
+            let param_conflict =
+                role_binding::sampling_suppresses_model_reasoning(&role, &binding, materialized);
+            Ok(Selected::from_binding(
+                materialized,
+                binding,
+                Some(overlay),
+                param_conflict,
+            ))
+        }
+        Err(BindingError::NotBound) => {
+            tracing::info!(
+                role_id = %role_id,
+                has_default = materialized.default.is_some(),
+                "select_for_role: role binds nothing — default provider applies",
+            );
+            let mut selected = Selected::default_fallback(materialized, Some(overlay));
+            if let (Some(key), Some(model)) = (
+                materialized.default_key.as_deref(),
+                materialized.default_model.as_deref(),
+            ) {
+                // ADR-0049 D7: the default binding can also suppress reasoning.
+                selected.param_conflict = role_binding::sampling_suppresses_default_reasoning(
+                    &role,
+                    key,
+                    model,
+                    materialized,
+                );
+            }
+            Ok(selected)
+        }
+        Err(error) => {
+            tracing::warn!(role_id = %role_id, error = %error, "select_for_role: binding unresolved");
+            Err(CoreError::Binding(error))
+        }
+    }
 }
 
 fn join_err(e: tokio::task::JoinError) -> CoreError {
@@ -268,8 +350,11 @@ mod tests {
             keyring_ref: keyring_ref.map(str::to_string),
             capabilities: vec![],
             is_master: master,
-            fallback_order: None,
-            params: json!({}),
+            params: json!({
+                "settings": { "models": [
+                    { "id": "test-model", "capabilities": ["reasoning"] }
+                ] }
+            }),
             created_at: 1,
             updated_at: 1,
         }
@@ -312,7 +397,7 @@ mod tests {
         let ctx = materialize_single_role(db_path, secrets, None, None)
             .await
             .unwrap();
-        assert!(matches!(ctx, SingleRoleContext::EnvFallback));
+        assert!(matches!(ctx, SingleRoleContext::EnvFallback { .. }));
     }
 
     #[tokio::test]
@@ -334,9 +419,17 @@ mod tests {
             .unwrap();
         match ctx {
             SingleRoleContext::Materialized {
-                provider, overlay, ..
+                provider,
+                provider_key,
+                binding_source,
+                model,
+                overlay,
+                ..
             } => {
                 assert_eq!(provider.id(), "openai_compatible");
+                assert_eq!(provider_key, "p1");
+                assert_eq!(binding_source, BindingSource::Default);
+                assert_eq!(model, "test-model");
                 assert!(overlay.is_none());
             }
             _ => panic!("expected Materialized"),
@@ -369,13 +462,16 @@ mod tests {
         match ctx {
             SingleRoleContext::Materialized {
                 provider,
+                provider_key,
+                binding_source,
                 model,
                 overlay,
                 ..
             } => {
                 assert_eq!(provider.id(), "openai_compatible");
-                // No models configured on the provider → dialect-tag fallback.
-                assert_eq!(model, "openai_compatible");
+                assert_eq!(provider_key, "p1");
+                assert_eq!(binding_source, BindingSource::RoleProviders);
+                assert_eq!(model, "test-model");
                 let ov = overlay.expect("should have overlay");
                 assert_eq!(ov.system_prompt.as_deref(), Some("You are a coder."));
                 assert_eq!(ov.temperature, Some(0.1));
@@ -477,5 +573,38 @@ mod tests {
             }
             _ => panic!("expected Materialized"),
         }
+    }
+
+    #[tokio::test]
+    async fn role_bound_to_keyless_provider_is_a_hard_binding_error() {
+        let (_dir, file) = temp_db();
+        {
+            let conn = rusqlite::Connection::open(&file).unwrap();
+            crate::store::repos::providers::insert_provider(
+                &conn,
+                &provider_cfg("p1", Some("kr/missing"), false),
+            )
+            .unwrap();
+            crate::store::repos::roles::insert(&conn, &role("r1", Some("p1"))).unwrap();
+        }
+        let secrets = Arc::new(MemorySecretStore::default());
+        let db_path = Arc::from(file.to_string_lossy().to_string());
+        let resolved = ResolvedAgent {
+            kind: AgentRefKind::Role,
+            id: "r1".into(),
+            name: "r1".into(),
+        };
+        let err = materialize_single_role(db_path, secrets, None, Some(&resolved))
+            .await
+            .err()
+            .expect("must not silently fall back");
+        assert!(
+            matches!(
+                &err,
+                CoreError::Binding(BindingError::NoCredential(key)) if key == "p1"
+            ),
+            "unexpected: {err:?}"
+        );
+        assert!(err.to_string().contains("no API key"), "{err}");
     }
 }

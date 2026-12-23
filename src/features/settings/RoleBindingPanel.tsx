@@ -19,9 +19,15 @@ export interface RoleBindingPanelProps {
   onClose: () => void;
 }
 
+/** Primary provider binding, tolerating legacy rows where `provider_id` is
+ * NULL but `provider_ids` still holds bindings (ADR-0049 K6). */
+function primaryProviderId(role: RoleDto): string | null {
+  return role.providerIds?.[0] ?? role.providerId ?? null;
+}
+
 function inferBindingMode(role: RoleDto): BindingMode {
   if (readAgentProfileId(role.params) !== null) return "cli";
-  if (role.providerId !== null) return "provider";
+  if (primaryProviderId(role) !== null) return "provider";
   return "none";
 }
 
@@ -50,7 +56,7 @@ export function RoleBindingPanel({ initialRole, presetBinding, onClose }: RoleBi
     presetBinding?.mode ?? (initialRole ? inferBindingMode(initialRole) : "none"),
   );
   const [providerId, setProviderId] = useState(
-    presetBinding?.providerId ?? initialRole?.providerId ?? "",
+    presetBinding?.providerId ?? (initialRole ? (primaryProviderId(initialRole) ?? "") : ""),
   );
   const [modelId, setModelId] = useState(
     initialRole ? (readModelId(initialRole.params) ?? "") : "",
@@ -108,20 +114,36 @@ export function RoleBindingPanel({ initialRole, presetBinding, onClose }: RoleBi
             const boundAgent = bindingMode === "cli" ? agentProfileId : null;
             if (bindingMode === "provider" && boundProvider === "") return;
             if (bindingMode === "cli" && boundAgent === "") return;
-            const params: Record<string, JsonValue> = {};
-            if (boundAgent !== null) params["agent_profile_id"] = boundAgent;
-            if (boundProvider !== null && modelId !== "") params["model_id"] = modelId;
-            if (memEnabled) {
-              params["memory"] = {
-                enabled: true,
-                tags: memTags,
-                autoRemember: memAutoRemember,
-              };
-            }
+            // ADR-0049 D10: the backend merges params (unknown keys such as
+            // `description` / `domain_tags` survive). An explicit `null` is the
+            // delete marker, so clearing a field here is an intentional edit
+            // instead of an omitted update.
+            const params: Record<string, JsonValue> = {
+              agent_profile_id: boundAgent,
+              model_id: boundProvider !== null && modelId !== "" ? modelId : null,
+              memory: memEnabled
+                ? { enabled: true, tags: memTags, autoRemember: memAutoRemember }
+                : null,
+            };
+            // ADR-0049 K6: preserve extra multi-binding candidates when the
+            // primary selection is unchanged (switching target replaces the
+            // binding list with the explicit new choice).
+            const initialProviderIds = initialRole?.providerIds ?? [];
+            const currentPrimary =
+              initialRole !== undefined ? primaryProviderId(initialRole) : null;
+            const providerIds =
+              boundProvider === null
+                ? []
+                : boundProvider === currentPrimary
+                  ? [
+                      boundProvider,
+                      ...initialProviderIds.filter((id) => id !== boundProvider),
+                    ]
+                  : [boundProvider];
             saveMut.mutate({
               name: name.trim(),
               providerId: boundProvider,
-              providerIds: boundProvider !== null ? [boundProvider] : [],
+              providerIds,
               systemPromptOverride:
                 systemPromptOverride.trim().length > 0 ? systemPromptOverride.trim() : null,
               toolAllowlist,
@@ -263,7 +285,10 @@ export function RoleBindingPanel({ initialRole, presetBinding, onClose }: RoleBi
             })}
           </div>
           <div className="mt-2 flex flex-wrap gap-2">
-            <label className="flex flex-col gap-0.5 text-xs text-ink-muted">
+            <label
+              className="flex flex-col gap-0.5 text-xs text-ink-muted"
+              title={t("settings.roles.temperatureHint")}
+            >
               {t("settings.roles.temperature")}
               <input
                 type="number"

@@ -31,9 +31,9 @@ use nuomi_core::services::parse_schedule;
 use nuomi_core::services::{
     check_provider_refs, check_role_refs, delete_and_nullify_provider_refs,
     delete_and_nullify_role_refs, detect_missing_provider, emit_env_fallback,
-    emit_materialize_warnings, emit_materialized, emit_provider_missing, emit_role_applied,
-    materialize_single_role, resolve_participants, run_team as core_run_team, MissingProviderHint,
-    ResolvedAgent, SingleRoleContext, TeamRunOutcome,
+    emit_materialize_warnings, emit_materialized, emit_param_conflict, emit_provider_missing,
+    emit_role_applied, materialize_single_role, resolve_participants, run_team as core_run_team,
+    MissingProviderHint, ResolvedAgent, SingleRoleContext, TeamRunOutcome,
 };
 use nuomi_core::services::{GitService, SeedReport};
 use nuomi_core::store::{migrations, repos, Db, StoreError};
@@ -363,7 +363,7 @@ pub async fn run_conversation_turn(
             if drains_steering {
                 nuomi_core::services::group_steering::deregister(session_id);
             }
-            let outcome = outcome.map_err(|e| IpcError::new("team.run_failed", e.to_string()))?;
+            let outcome = outcome.map_err(map_orchestrator_error)?;
             LoopRunResult {
                 final_text: outcome.final_output,
                 steps: outcome.rounds,
@@ -392,16 +392,38 @@ pub async fn run_conversation_turn(
             match ctx {
                 SingleRoleContext::Materialized {
                     provider,
+                    provider_key,
+                    binding_source,
                     model,
+                    param_conflict,
                     overlay,
                     warnings,
                 } => {
-                    let provider_id = provider.id().to_string();
                     let bus = state.kernel.context().bus();
                     let db_path = state.db_path.clone();
-                    emit_materialized(&bus, &db_path, session_id, &provider_id)
+                    emit_materialized(
+                        &bus,
+                        &db_path,
+                        session_id,
+                        &provider_key,
+                        &model,
+                        binding_source.as_str(),
+                    )
+                    .await
+                    .ok();
+                    if param_conflict {
+                        let db_path = state.db_path.clone();
+                        emit_param_conflict(
+                            &bus,
+                            &db_path,
+                            session_id,
+                            &provider_key,
+                            &model,
+                            "role temperature suppresses the model-level reasoning level",
+                        )
                         .await
                         .ok();
+                    }
                     // AC7: materialize skip+warnings → EventRecord (not hard error).
                     if !warnings.is_empty() {
                         let db_path = state.db_path.clone();
@@ -431,7 +453,7 @@ pub async fn run_conversation_turn(
                             Some(token.clone()),
                             Some(provider),
                             Some(model),
-                            overlay,
+                            overlay.map(|ov| *ov),
                             external_session_id,
                             max_history_chars,
                             quoted_event_seq,
@@ -464,9 +486,14 @@ pub async fn run_conversation_turn(
                     }
                     result
                 }
-                SingleRoleContext::EnvFallback => {
+                SingleRoleContext::EnvFallback { warnings } => {
                     let bus = state.kernel.context().bus();
                     let db_path = state.db_path.clone();
+                    if !warnings.is_empty() {
+                        emit_materialize_warnings(&bus, &db_path, session_id, &warnings)
+                            .await
+                            .ok();
+                    }
                     emit_env_fallback(&bus, &db_path, session_id).await.ok();
                     let result = state
                         .kernel
@@ -547,7 +574,12 @@ async fn run_selector_turn(
     let cwd = Some(session_cwd(state, session_id).await);
     let selector_ctx = materialize_single_role(db_path, secrets, cwd, Some(selector))
         .await
-        .map_err(|e| IpcError::new("selector.materialize_failed", e.to_string()))?;
+        .map_err(|e| match e {
+            nuomi_core::CoreError::Binding(err) => {
+                IpcError::with_details(err.code(), err.to_string(), err.details())
+            }
+            other => IpcError::new("selector.materialize_failed", other.to_string()),
+        })?;
 
     // 2. Build selector prompt with candidate list.
     let candidate_list = candidates
@@ -598,7 +630,12 @@ async fn run_selector_turn(
     let cwd = Some(session_cwd(state, session_id).await);
     let selected_ctx = materialize_single_role(db_path, secrets, cwd, selected.as_ref())
         .await
-        .map_err(|e| IpcError::new("selected.materialize_failed", e.to_string()))?;
+        .map_err(|e| match e {
+            nuomi_core::CoreError::Binding(err) => {
+                IpcError::with_details(err.code(), err.to_string(), err.details())
+            }
+            other => IpcError::new("selected.materialize_failed", other.to_string()),
+        })?;
 
     run_single_role_context(state, session_id, text, token, selected_ctx).await
 }
@@ -615,16 +652,38 @@ async fn run_single_role_context(
     match ctx {
         SingleRoleContext::Materialized {
             provider,
+            provider_key,
+            binding_source,
             model,
+            param_conflict,
             overlay,
             warnings,
         } => {
-            let provider_id = provider.id().to_string();
             let bus = state.kernel.context().bus();
             let db_path = state.db_path.clone();
-            emit_materialized(&bus, &db_path, session_id, &provider_id)
+            emit_materialized(
+                &bus,
+                &db_path,
+                session_id,
+                &provider_key,
+                &model,
+                binding_source.as_str(),
+            )
+            .await
+            .ok();
+            if param_conflict {
+                let db_path = state.db_path.clone();
+                emit_param_conflict(
+                    &bus,
+                    &db_path,
+                    session_id,
+                    &provider_key,
+                    &model,
+                    "role temperature suppresses the model-level reasoning level",
+                )
                 .await
                 .ok();
+            }
             if !warnings.is_empty() {
                 let db_path = state.db_path.clone();
                 emit_materialize_warnings(&bus, &db_path, session_id, &warnings)
@@ -639,7 +698,7 @@ async fn run_single_role_context(
                     Some(token.clone()),
                     Some(provider),
                     Some(model),
-                    overlay,
+                    overlay.map(|ov| *ov),
                     None,
                     None,
                     None,
@@ -648,9 +707,14 @@ async fn run_single_role_context(
                 .await
                 .map_err(|e| IpcError::new("agent.run_failed", e.to_string()))
         }
-        SingleRoleContext::EnvFallback => {
+        SingleRoleContext::EnvFallback { warnings } => {
             let bus = state.kernel.context().bus();
             let db_path = state.db_path.clone();
+            if !warnings.is_empty() {
+                emit_materialize_warnings(&bus, &db_path, session_id, &warnings)
+                    .await
+                    .ok();
+            }
             emit_env_fallback(&bus, &db_path, session_id).await.ok();
             state
                 .kernel
@@ -1160,6 +1224,7 @@ fn map_editor_qa_error(error: nuomi_core::services::EditorQaError) -> IpcError {
         E::Timeout => IpcError::new("editor_qa.timeout", "editor Q&A timed out"),
         E::Provider(message) => IpcError::new("editor_qa.provider", message),
         E::Store(message) => IpcError::new("editor_qa.failed", message),
+        E::Binding(err) => IpcError::with_details(err.code(), err.to_string(), err.details()),
     }
 }
 
@@ -1223,6 +1288,7 @@ fn map_side_question_error(
         E::Refused(reason) => IpcError::new("btw.refused", reason),
         E::Store(message) => IpcError::new("btw.failed", message),
         E::Provider(message) => IpcError::new("btw.provider_failed", message),
+        E::Binding(err) => IpcError::with_details(err.code(), err.to_string(), err.details()),
     }
 }
 
@@ -3016,15 +3082,7 @@ pub struct ProviderSettingsDto {
     #[serde(default)]
     pub max_tokens: Option<i64>,
     #[serde(default)]
-    pub timeout_secs: Option<i64>,
-    #[serde(default)]
-    pub retry: Option<i64>,
-    #[serde(default)]
-    pub max_concurrency: Option<i64>,
-    #[serde(default)]
     pub priority: Option<f64>,
-    #[serde(default)]
-    pub roles: Vec<String>,
     /// Per-provider local network proxy (`http://host:port`); `None` = direct.
     #[serde(default)]
     pub proxy: Option<String>,
@@ -3033,6 +3091,39 @@ pub struct ProviderSettingsDto {
     pub supported_reasoning_efforts: Vec<ReasoningEffortDto>,
     #[serde(default)]
     pub enabled: bool,
+    /// Auth mode (ADR-0049 D4): `bearer` needs a key, `none` marks a keyless
+    /// local endpoint (Ollama / vLLM / LM Studio).
+    #[serde(default)]
+    pub auth_mode: AuthModeDto,
+}
+
+/// Provider auth mode (mirrors `nuomi_core::domain::AuthMode`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize, specta::Type,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthModeDto {
+    #[default]
+    Bearer,
+    None,
+}
+
+impl From<nuomi_core::domain::AuthMode> for AuthModeDto {
+    fn from(mode: nuomi_core::domain::AuthMode) -> Self {
+        match mode {
+            nuomi_core::domain::AuthMode::Bearer => Self::Bearer,
+            nuomi_core::domain::AuthMode::None => Self::None,
+        }
+    }
+}
+
+impl From<AuthModeDto> for nuomi_core::domain::AuthMode {
+    fn from(mode: AuthModeDto) -> Self {
+        match mode {
+            AuthModeDto::Bearer => Self::Bearer,
+            AuthModeDto::None => Self::None,
+        }
+    }
 }
 
 /// One model exposed by a provider endpoint plus its capability tags
@@ -3168,11 +3259,7 @@ impl ProviderSettingsDto {
             temperature: settings.temperature,
             top_p: settings.top_p,
             max_tokens: settings.max_tokens,
-            timeout_secs: settings.timeout_secs,
-            retry: settings.retry,
-            max_concurrency: settings.max_concurrency,
             priority: settings.priority,
-            roles: settings.roles,
             proxy: settings.proxy,
             supported_reasoning_efforts: settings
                 .supported_reasoning_efforts
@@ -3180,6 +3267,7 @@ impl ProviderSettingsDto {
                 .map(ReasoningEffortDto::from)
                 .collect(),
             enabled: settings.enabled,
+            auth_mode: settings.auth_mode.into(),
         }
     }
 
@@ -3201,11 +3289,7 @@ impl ProviderSettingsDto {
             temperature: self.temperature,
             top_p: self.top_p,
             max_tokens: self.max_tokens,
-            timeout_secs: self.timeout_secs,
-            retry: self.retry,
-            max_concurrency: self.max_concurrency,
             priority: self.priority,
-            roles: self.roles,
             proxy: self.proxy,
             supported_reasoning_efforts: self
                 .supported_reasoning_efforts
@@ -3213,6 +3297,7 @@ impl ProviderSettingsDto {
                 .map(Into::into)
                 .collect(),
             enabled: self.enabled,
+            auth_mode: self.auth_mode.into(),
         }
     }
 }
@@ -3258,22 +3343,24 @@ pub async fn impl_upsert_provider(
     state: &AppState,
     provider: ProviderInput,
 ) -> Result<(), IpcError> {
-    // 1. If a new key is supplied, write it to the secret store.
-    if let Some(key) = provider.api_key.as_ref() {
-        let reference = format!("provider/{}", provider.name);
-        // Use the AppState's secret store (OS keyring in prod, injectable
-        // MemorySecretStore in tests) so key writes stay consistent with the
-        // reads in team_runner / resolve_probe_secrets. Hardcoding OsKeyring
-        // here would bypass a test-injected store and split the key path.
-        state.secrets.set(&reference, key).await?;
+    // ADR-0049 D9: a stale `default_model` (not listed in `models`) would
+    // break every unpinned role bound to this provider at write/run time —
+    // reject before any secret/DB write so the user fixes it at the source.
+    if let Some(default) = provider.settings.default_model.as_deref() {
+        if !provider.settings.models.is_empty()
+            && !provider.settings.models.iter().any(|m| m.id == default)
+        {
+            return Err(IpcError::with_details(
+                "provider.default_model_not_found",
+                format!("default model '{default}' is not in the provider's configured model list"),
+                serde_json::json!({ "modelId": default }),
+            ));
+        }
     }
-    // 2. Look up the existing row (for update) before the DB write so we can
-    //    decide keyring_ref outside the transaction — specifically to validate
-    //    a retained keyring_ref still points at a live secret. A stale ref
-    //    (evicted credential, OS keyring reset, provider created through a
-    //    non-UI path, or a prior save that wrote the ref but not the secret)
-    //    would otherwise leave has_key=true with no backing secret, so the
-    //    next test-connect fails with a confusing 401 instead of "no key".
+    // 1. Look up the existing row (for update) before any write so the
+    //    keyring reference can be keyed by the stable provider id (ADR-0049
+    //    D11 — a name-based reference used to collide on rename) and a
+    //    retained ref can be validated against the live secret store.
     let path = state.db_path.clone();
     let existing: Option<ProviderConfig> = match provider.id.as_deref() {
         Some(id) => {
@@ -3295,25 +3382,59 @@ pub async fn impl_upsert_provider(
         }
         None => None,
     };
-    // 3. Decide keyring_ref. A freshly supplied key always wins. When no key
-    //    is supplied we keep the stored ref — but only if the secret still
-    //    exists in the keyring; a stale ref is cleared so has_key reports
-    //    false and the UI prompts the user to re-enter the key instead of
-    //    showing a misleading "已存储密钥" placeholder.
-    let keyring_ref = match &provider.api_key {
-        Some(_) => Some(format!("provider/{}", provider.name)),
+    let provider_id = existing
+        .as_ref()
+        .map(|row| row.id.clone())
+        .unwrap_or_else(nuomi_core::domain::new_id);
+    let id_ref = format!("provider/{provider_id}");
+    // 2. Resolve the keyring reference. ADR-0049 D11:
+    //    - a freshly supplied key is written under `provider/{id}` (stable
+    //      across renames; no cross-provider collision);
+    //    - no new key → keep the stored ref while its secret still exists; a
+    //      legacy `provider/{name}` ref is migrated to `provider/{id}`
+    //      best-effort.
+    // A legacy name-keyed secret is deleted only AFTER the DB row points at
+    // `provider/{id}` — deleting before the DB write would break the provider
+    // if the write fails (e.g. name UNIQUE conflict).
+    let mut legacy_ref_to_delete: Option<String> = None;
+    let keyring_ref = match provider.api_key.as_ref() {
+        Some(key) => {
+            // Use the AppState's secret store (OS keyring in prod, injectable
+            // MemorySecretStore in tests) so key writes stay consistent with
+            // the reads in team_runner / resolve_probe_secrets.
+            state.secrets.set(&id_ref, key).await?;
+            if let Some(previous) = existing.as_ref().and_then(|row| row.keyring_ref.as_deref()) {
+                if previous != id_ref {
+                    legacy_ref_to_delete = Some(previous.to_string());
+                }
+            }
+            Some(id_ref.clone())
+        }
         None => match existing.as_ref().and_then(|row| row.keyring_ref.as_deref()) {
-            Some(reference) => {
-                if state.secrets.get(reference).await.is_ok() {
-                    Some(reference.to_string())
+            Some(reference) if reference == id_ref => {
+                if state.secrets.get(&id_ref).await.is_ok() {
+                    Some(id_ref.clone())
                 } else {
                     None
                 }
             }
+            Some(legacy) => match state.secrets.get(legacy).await {
+                Ok(secret) => {
+                    if state.secrets.set(&id_ref, &secret).await.is_ok() {
+                        legacy_ref_to_delete = Some(legacy.to_string());
+                        Some(id_ref.clone())
+                    } else {
+                        Some(legacy.to_string())
+                    }
+                }
+                // Stale ref: cleared so has_key reports false and the UI
+                // prompts for a new key instead of a misleading placeholder.
+                Err(_) => None,
+            },
             None => None,
         },
     };
-    // 4. Write the DB row with the resolved keyring_ref.
+    // 3. Write the DB row with the resolved keyring_ref.
     tokio::task::spawn_blocking(move || -> Result<(), IpcError> {
         let db = Db::open(&path)?;
         migrations::run(&db.0)?;
@@ -3324,17 +3445,13 @@ pub async fn impl_upsert_provider(
             .unwrap_or_else(|| serde_json::json!({}));
         let params = provider.settings.into_entity().into_params(base_params);
         let config = ProviderConfig {
-            id: existing
-                .as_ref()
-                .map(|row| row.id.clone())
-                .unwrap_or_else(nuomi_core::domain::new_id),
+            id: provider_id,
             name: provider.name,
             protocol: protocol_from_dto(provider.protocol),
             base_url: provider.base_url,
             keyring_ref,
             capabilities: provider.capabilities,
             is_master: provider.is_master,
-            fallback_order: existing.as_ref().and_then(|row| row.fallback_order),
             params,
             created_at: existing.as_ref().map(|row| row.created_at).unwrap_or(now),
             updated_at: now,
@@ -3345,7 +3462,11 @@ pub async fn impl_upsert_provider(
             Ok(repos::providers::insert_provider(&db.0, &config)?)
         }
     })
-    .await?
+    .await??;
+    if let Some(previous) = legacy_ref_to_delete.as_deref() {
+        let _ = state.secrets.delete(previous).await;
+    }
+    Ok(())
 }
 
 pub async fn impl_delete_provider(
@@ -3421,7 +3542,9 @@ pub async fn impl_list_providers(state: &AppState) -> Result<Vec<ProviderDto>, I
             name: p.name,
             protocol: protocol_to_dto(p.protocol),
             base_url: p.base_url,
-            has_key: p.keyring_ref.is_some(),
+            has_key: p.keyring_ref.is_some()
+                && nuomi_core::domain::entities::ProviderSettings::from_params(&p.params).auth_mode
+                    != nuomi_core::domain::AuthMode::None,
             capabilities: p.capabilities,
             is_master: p.is_master,
             settings: ProviderSettingsDto::from_entity(
@@ -3484,7 +3607,15 @@ async fn resolve_probe_secrets(
                 Ok(row) => {
                     let settings =
                         nuomi_core::domain::entities::ProviderSettings::from_params(&row.params);
-                    Ok((row.keyring_ref, settings.proxy))
+                    // ADR-0049 D4: a keyless endpoint (auth_mode = none) must
+                    // not try to read a stale keyring_ref — probe goes out
+                    // without an Authorization header.
+                    let keyring_ref = if settings.auth_mode == nuomi_core::domain::AuthMode::None {
+                        None
+                    } else {
+                        row.keyring_ref
+                    };
+                    Ok((keyring_ref, settings.proxy))
                 }
                 Err(StoreError::NotFound { .. }) => Err(IpcError::new(
                     "provider.not_found",
@@ -4818,48 +4949,163 @@ pub async fn impl_list_roles(state: &AppState) -> Result<Vec<RoleDto>, IpcError>
     Ok(rows.into_iter().map(RoleDto::from).collect())
 }
 
-/// Validates that every bound provider's capability union covers the role's
-/// `required_capabilities` (`role.capability_mismatch` with the missing set
-/// otherwise).
-fn validate_role_provider_capabilities(
+/// Merges `patch` onto `base` (ADR-0049 D10): unknown keys in `base` are
+/// preserved, keys present in `patch` overwrite, and a `null` patch value
+/// deletes the key (the explicit-clear marker the settings panels send).
+fn merge_role_params(base: serde_json::Value, patch: serde_json::Value) -> serde_json::Value {
+    if !base.is_object() || !patch.is_object() {
+        return patch;
+    }
+    let mut merged = base.as_object().cloned().unwrap_or_default();
+    if let Some(patch_obj) = patch.as_object() {
+        for (key, value) in patch_obj {
+            if value.is_null() {
+                merged.remove(key);
+            } else {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    serde_json::Value::Object(merged)
+}
+
+/// Write-time mirror of [`nuomi_core::services::role_binding::resolve`]:
+/// provider candidates are tried in `provider_ids` order and the FIRST one
+/// that would resolve successfully makes the binding valid — matching runtime
+/// execution, where a later candidate only runs when earlier ones fail.
+///
+/// Per candidate:
+/// - provider missing → `role.binding_target_missing`;
+/// - pinned (`params.model_id`): free-form provider (no model list) accepts the
+///   pin without a capability check; otherwise the pin must be listed
+///   (`role.binding_model_not_found`) and cover `required_capabilities`
+///   (`role.capability_mismatch`);
+/// - unpinned: the provider's resolved model (`resolve_model`) must exist
+///   (`role.binding_no_model`; covers a stale `default_model` and an empty
+///   model list) and, for providers declaring models, cover
+///   `required_capabilities`.
+///
+/// Free-form providers (no model list) carry no per-model capability metadata
+/// and are exempt from the capability check (mirrors the runtime resolver).
+/// When every candidate fails, the error aggregates all candidate reasons.
+fn validate_role_binding(
     conn: &rusqlite::Connection,
     role_name: &str,
     provider_ids: &[String],
+    params: &serde_json::Value,
     required: &[nuomi_core::domain::Capability],
 ) -> Result<(), IpcError> {
+    use nuomi_core::services::role_binding::BindingError;
+    if provider_ids.is_empty() {
+        return Ok(());
+    }
+    let pin = params
+        .get("model_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut failures: Vec<BindingError> = Vec::new();
     for pid in provider_ids {
         let provider = match repos::providers::get_provider(conn, pid) {
             Ok(p) => p,
             Err(StoreError::NotFound { .. }) => {
-                return Err(IpcError::new(
-                    "provider.not_found",
-                    format!("provider#{pid} not found"),
-                ))
+                failures.push(BindingError::TargetMissing(pid.clone()));
+                continue;
             }
             Err(e) => return Err(e.into()),
         };
-        let missing: Vec<String> = required
-            .iter()
-            .filter(|c| !provider.capability_union().contains(c))
-            .map(|c| c.as_str().to_string())
-            .collect();
-        if !missing.is_empty() {
-            return Err(IpcError::with_details(
+        let settings =
+            nuomi_core::domain::entities::ProviderSettings::from_params(&provider.params);
+        let missing_for = |model: &str| -> Vec<nuomi_core::domain::Capability> {
+            let caps = provider.model_capabilities(model).unwrap_or_default();
+            required
+                .iter()
+                .filter(|c| !caps.contains(c))
+                .copied()
+                .collect()
+        };
+        let evaluated: Result<(), BindingError> = match &pin {
+            Some(model) => {
+                if settings.models.is_empty() {
+                    Ok(())
+                } else if !settings.models.iter().any(|m| &m.id == model) {
+                    Err(BindingError::ModelNotFound {
+                        provider: pid.clone(),
+                        model: model.clone(),
+                    })
+                } else {
+                    let missing = missing_for(model);
+                    if missing.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(BindingError::CapabilityMismatch {
+                            provider: pid.clone(),
+                            model: model.clone(),
+                            missing,
+                        })
+                    }
+                }
+            }
+            None => match settings.resolve_model() {
+                None => Err(BindingError::NoModel(pid.clone())),
+                Some(_) if settings.models.is_empty() => Ok(()),
+                Some(model) => {
+                    let missing = missing_for(&model);
+                    if missing.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(BindingError::CapabilityMismatch {
+                            provider: pid.clone(),
+                            model,
+                            missing,
+                        })
+                    }
+                }
+            },
+        };
+        match evaluated {
+            Ok(()) => return Ok(()),
+            Err(error) => failures.push(error),
+        }
+    }
+    let error = if failures.len() == 1 {
+        failures
+            .into_iter()
+            .next()
+            .unwrap_or(BindingError::NotBound)
+    } else {
+        BindingError::CandidatesFailed(failures)
+    };
+    // Keep the historical write-time code for a top-level capability mismatch
+    // so existing callers/tests keep matching; runtime errors use the stable
+    // `role.binding_*` family.
+    match &error {
+        BindingError::CapabilityMismatch {
+            provider,
+            model,
+            missing,
+        } => {
+            let missing: Vec<String> = missing.iter().map(|c| c.as_str().to_string()).collect();
+            Err(IpcError::with_details(
                 "role.capability_mismatch",
                 format!(
-                    "provider '{}' does not cover the capabilities required by role '{}': {}",
-                    provider.name,
-                    role_name,
+                    "model '{model}' on provider '{provider}' does not cover the capabilities required by role '{role_name}': {}",
                     missing.join(", ")
                 ),
                 serde_json::json!({
-                    "providerId": pid,
+                    "providerId": provider,
+                    "modelId": model,
                     "missingCapabilities": missing,
                 }),
-            ));
+            ))
         }
+        _ => Err(IpcError::with_details(
+            error.code(),
+            error.to_string(),
+            error.details(),
+        )),
     }
-    Ok(())
 }
 
 /// `name` is the idempotency key: an existing role with the same name is
@@ -4880,12 +5126,84 @@ pub async fn impl_upsert_role(state: &AppState, role: RoleInput) -> Result<RoleD
             }
         }
         let required = caps_from_dto(&role.required_capabilities);
-        validate_role_provider_capabilities(&db.0, role.name.trim(), &provider_ids, &required)?;
+        // ADR-0049 D8/D9: mirror the runtime resolver — first candidate that
+        // resolves wins; capability coverage is per resolved model.
+        validate_role_binding(
+            &db.0,
+            role.name.trim(),
+            &provider_ids,
+            &role.params,
+            &required,
+        )?;
+        // A CLI agent profile bound through params must exist and be enabled
+        // (same K13 rule as the steward binding). Only validated when supplied
+        // in this input so editing unrelated fields of a legacy row is not
+        // blocked here (the runtime resolver still reports its exact error).
+        if let Some(profile_id) = role
+            .params
+            .get("agent_profile_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match repos::agent_profiles::get(&db.0, profile_id) {
+                Ok(profile) if !profile.enabled => {
+                    return Err(IpcError::with_details(
+                        "role.binding_disabled",
+                        format!("agent profile '{}' is disabled in Settings", profile.name),
+                        serde_json::json!({ "providerId": profile_id }),
+                    ));
+                }
+                Ok(_) => {}
+                Err(StoreError::NotFound { .. }) => {
+                    return Err(IpcError::with_details(
+                        "role.binding_target_missing",
+                        format!("agent profile '{profile_id}' not found"),
+                        serde_json::json!({ "providerId": profile_id }),
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         let existing = repos::roles::list(&db.0)?
             .into_iter()
             .find(|r| r.name == role.name);
         match existing {
             Some(mut prev) => {
+                // ADR-0049 D10 (Q3=A): a same-name "create" (no binding info
+                // and no explicit binding-clear marker) must not silently
+                // unbind an existing bound role. An explicit edit through the
+                // binding panel sends `agent_profile_id: null` (clear marker)
+                // or a concrete binding, so intentional unbind still works.
+                let existing_bound = prev.provider_id.is_some()
+                    || !prev.provider_ids.is_empty()
+                    || prev
+                        .params
+                        .get("agent_profile_id")
+                        .and_then(|v| v.as_str())
+                        .is_some();
+                let input_has_binding = !provider_ids.is_empty()
+                    || role
+                        .params
+                        .get("agent_profile_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                let input_has_clear_marker = role
+                    .params
+                    .get("agent_profile_id")
+                    .is_some_and(|v| {
+                        v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
+                    });
+                if existing_bound && !input_has_binding && !input_has_clear_marker {
+                    return Err(IpcError::new(
+                        "role.name_conflict",
+                        format!(
+                            "role '{}' already exists with a provider binding; edit it instead of creating a role with the same name",
+                            role.name.trim()
+                        ),
+                    ));
+                }
                 prev.provider_id = provider_ids.first().cloned();
                 prev.provider_ids = provider_ids;
                 prev.system_prompt_override = role.system_prompt_override;
@@ -4893,7 +5211,7 @@ pub async fn impl_upsert_role(state: &AppState, role: RoleInput) -> Result<RoleD
                 prev.required_capabilities = required;
                 prev.temperature = role.temperature;
                 prev.max_tokens = role.max_tokens;
-                prev.params = role.params;
+                prev.params = merge_role_params(prev.params.clone(), role.params);
                 prev.updated_at = now;
                 repos::roles::update(&db.0, &prev)?;
                 Ok(prev)
@@ -4909,7 +5227,9 @@ pub async fn impl_upsert_role(state: &AppState, role: RoleInput) -> Result<RoleD
                     required_capabilities: required,
                     temperature: role.temperature,
                     max_tokens: role.max_tokens,
-                    params: role.params,
+                    // Strip null clear-markers on creation (an explicit null
+                    // is a merge-time delete marker, not persisted data).
+                    params: merge_role_params(serde_json::json!({}), role.params),
                     builtin: false,
                     generated: false,
                     ephemeral: false,
@@ -5373,6 +5693,9 @@ fn map_form_error(e: OrchestratorError) -> IpcError {
                 IpcError::new("team.invalid_config", msg)
             }
         }
+        OrchestratorError::Binding(err) => {
+            IpcError::with_details(err.code(), err.to_string(), err.details())
+        }
         other => IpcError::new("team.form_failed", other.to_string()),
     }
 }
@@ -5739,6 +6062,12 @@ fn map_orchestrator_error(e: OrchestratorError) -> IpcError {
             IpcError::new("team.member_missing", e.to_string())
         }
         OrchestratorError::InvalidTeam(_) => IpcError::new("team.invalid_config", e.to_string()),
+        // ADR-0049 D2: a member binding failure keeps its stable
+        // `role.binding_*` code + details so the UI can show the actionable
+        // i18n message instead of the generic team failure.
+        OrchestratorError::Binding(err) => {
+            IpcError::with_details(err.code(), err.to_string(), err.details())
+        }
         other => IpcError::new("team.run_failed", other.to_string()),
     }
 }
@@ -10538,6 +10867,43 @@ pub async fn impl_steward_update_binding(
     model_id: Option<String>,
     agent_profile_id: Option<String>,
 ) -> Result<(), IpcError> {
+    // ADR-0049 K13: verify the stored credential is actually readable before
+    // saving a Provider binding (a stale keyring_ref passes the syntactic
+    // check in core but fails with NoCredential at run time).
+    if let BindingModeDto::Provider = &mode {
+        if let Some(pid) = provider_id.as_deref() {
+            let path = state.db_path.clone();
+            let pid = pid.to_string();
+            let provider =
+                tokio::task::spawn_blocking(move || -> Result<Option<ProviderConfig>, IpcError> {
+                    let db = Db::open(&path)?;
+                    migrations::run(&db.0)?;
+                    match repos::providers::get_provider(&db.0, &pid) {
+                        Ok(row) => Ok(Some(row)),
+                        Err(StoreError::NotFound { .. }) => Ok(None),
+                        Err(e) => Err(e.into()),
+                    }
+                })
+                .await??;
+            if let Some(row) = provider {
+                let settings =
+                    nuomi_core::domain::entities::ProviderSettings::from_params(&row.params);
+                if settings.auth_mode != nuomi_core::domain::AuthMode::None {
+                    if let Some(reference) = row.keyring_ref.as_deref() {
+                        if state.secrets.get(reference).await.is_err() {
+                            return Err(IpcError::new(
+                                "steward.binding_unusable",
+                                format!(
+                                    "provider#{} API key is not readable from the keyring",
+                                    row.id
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let core_mode = match mode {
         BindingModeDto::None => nuomi_core::steward::settings::BindingMode::None,
         BindingModeDto::Provider => nuomi_core::steward::settings::BindingMode::Provider,
@@ -10555,6 +10921,9 @@ pub async fn impl_steward_update_binding(
     .map_err(|e| match e {
         nuomi_core::steward::settings::SettingsError::BindingTargetNotFound(msg) => {
             IpcError::new("steward.binding_target_not_found", msg)
+        }
+        nuomi_core::steward::settings::SettingsError::BindingUnusable(msg) => {
+            IpcError::new("steward.binding_unusable", msg)
         }
         nuomi_core::steward::settings::SettingsError::SessionNotFound(id) => {
             IpcError::new("steward.session_not_found", id)
@@ -10877,6 +11246,9 @@ pub async fn impl_steward_optimize_prompt(
         nuomi_core::steward::prompt_optimizer::OptimizeError::StewardUnbound => {
             IpcError::new("steward.optimize_unbound", e.to_string())
         }
+        nuomi_core::steward::prompt_optimizer::OptimizeError::Binding(err) => {
+            IpcError::with_details(err.code(), err.to_string(), err.details())
+        }
     })?;
     Ok(StewardPromptOptimizeResultDto { optimized })
 }
@@ -10994,6 +11366,9 @@ pub async fn impl_optimize_prompt(
         // the "bind the steward agent first" guidance.
         nuomi_core::steward::prompt_optimizer::OptimizeError::StewardUnbound => {
             IpcError::new("prompt.steward_unbound", e.to_string())
+        }
+        nuomi_core::steward::prompt_optimizer::OptimizeError::Binding(err) => {
+            IpcError::with_details(err.code(), err.to_string(), err.details())
         }
     })?;
     Ok(PromptOptimizeResultDto { optimized })

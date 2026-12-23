@@ -50,8 +50,13 @@ fn provider_cfg(id: &str, master: bool) -> ProviderConfig {
         keyring_ref: Some(format!("provider/{id}")),
         capabilities: vec![],
         is_master: master,
-        fallback_order: None,
-        params: json!({}),
+        // ADR-0049 D2/D3: a provider without a configured model is a hard
+        // `NoModel` binding error, so the fixture declares one model.
+        params: json!({
+            "settings": {
+                "models": [{ "id": "gpt-4o-mini", "capabilities": ["reasoning"] }]
+            }
+        }),
         created_at: 1,
         updated_at: 1,
     }

@@ -51,14 +51,13 @@ impl From<CoreError> for IpcError {
             CoreError::Store(other) => Self::new("store.failed", other.to_string()),
             CoreError::Domain(err) => Self::new("domain.invalid", err.to_string()),
             CoreError::Harness(err) => Self::new("harness.failed", err.to_string()),
-            CoreError::Provider(ProviderError::NoMatchingCapability(caps)) => {
-                Self::new("provider.no_match", format!("no provider matches: {caps}"))
-            }
-            CoreError::Provider(ProviderError::AllFallbacksFailed(msg)) => {
-                Self::new("provider.all_failed", msg)
-            }
             CoreError::Provider(err) => Self::new("provider.failed", err.to_string()),
-            CoreError::Orchestrator(err) => Self::new("orchestrator.failed", err.to_string()),
+            CoreError::Orchestrator(err) => match err {
+                nuomi_core::orchestrator::OrchestratorError::Binding(err) => {
+                    Self::with_details(err.code(), err.to_string(), err.details())
+                }
+                other => Self::new("orchestrator.failed", other.to_string()),
+            },
             CoreError::Evolution(err) => Self::new("evolution.failed", err.to_string()),
             CoreError::Workspace(err) => map_workspace(&err),
             CoreError::WorkspaceRegistry(err) => map_registry_error(&err),
@@ -66,6 +65,9 @@ impl From<CoreError> for IpcError {
             CoreError::Git(err) => map_git(&err),
             CoreError::Scheduler(err) => Self::new("scheduler.failed", err.to_string()),
             CoreError::Lsp(err) => Self::new("lsp.failed", err.to_string()),
+            CoreError::Binding(err) => {
+                Self::with_details(err.code(), err.to_string(), err.details())
+            }
         }
     }
 }
@@ -232,6 +234,7 @@ impl From<nuomi_core::steward::StewardError> for IpcError {
                 "steward.attachment_invalid",
                 format!("附件 {name}不可用：{reason}，请移除后重试"),
             ),
+            E::Binding(err) => Self::with_details(err.code(), err.to_string(), err.details()),
         }
     }
 }

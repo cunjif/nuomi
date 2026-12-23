@@ -118,6 +118,9 @@ pub enum SettingsError {
     #[error("binding target not found: {0}")]
     BindingTargetNotFound(String),
 
+    #[error("binding target unusable: {0}")]
+    BindingUnusable(String),
+
     #[error("session not found: {0}")]
     SessionNotFound(String),
 
@@ -152,7 +155,7 @@ impl From<SettingsError> for StewardError {
 pub fn infer_binding_mode(role: &crate::domain::Role) -> BindingMode {
     if read_agent_profile_id(&role.params).is_some() {
         BindingMode::Cli
-    } else if role.provider_id.is_some() {
+    } else if role.provider_id.is_some() || !role.provider_ids.is_empty() {
         BindingMode::Provider
     } else {
         BindingMode::None
@@ -160,29 +163,29 @@ pub fn infer_binding_mode(role: &crate::domain::Role) -> BindingMode {
 }
 
 /// Reads `agent_profile_id` from a Role's params JSON.
+///
+/// Delegates to [`crate::services::role_binding::read_agent_profile_id`] so
+/// the convention key is parsed in exactly one place (ADR-0049 D1).
 pub fn read_agent_profile_id(params: &serde_json::Value) -> Option<String> {
-    params
-        .get("agent_profile_id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+    crate::services::role_binding::read_agent_profile_id_value(params)
 }
 
 /// Reads the explicit `model_id` pin from a Role's params JSON (the
 /// provider-binding model picked in the settings panel).
+///
+/// Delegates to [`crate::services::role_binding::read_model_id`] (ADR-0049 D1).
 pub fn read_model_id(params: &serde_json::Value) -> Option<String> {
-    params
-        .get("model_id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+    crate::services::role_binding::read_model_id_value(params)
 }
 
 /// Extracts binding config from a Role.
 fn binding_from_role(role: &crate::domain::Role) -> BindingConfig {
     BindingConfig {
         mode: infer_binding_mode(role),
-        provider_id: role.provider_id.clone(),
+        provider_id: role
+            .provider_id
+            .clone()
+            .or_else(|| role.provider_ids.first().cloned()),
         model_id: read_model_id(&role.params),
         agent_profile_id: read_agent_profile_id(&role.params),
     }
@@ -501,6 +504,11 @@ pub async fn update_binding(
         steward::get_steward_session(&tx, &session_id)
             .map_err(|_| SettingsError::SessionNotFound(session_id.clone()))?;
 
+        // The capability check needs the role's `required_capabilities`, so
+        // it is deferred until after target validation + role load (keeps the
+        // original error precedence when the steward role row is missing).
+        let mut capability_target: Option<(String, String)> = None;
+
         // Validate target existence
         match &mode {
             BindingMode::Provider => {
@@ -513,17 +521,58 @@ pub async fn update_binding(
                         "provider#{pid}"
                     )));
                 };
+                // ADR-0049 D5/K13: saving a binding that the runtime will
+                // refuse (disabled provider) is rejected up front instead of
+                // "saved successfully, then 管家尚未绑定" at message time.
+                let settings =
+                    crate::domain::entities::ProviderSettings::from_params(&config.params);
+                if !settings.enabled {
+                    return Err(SettingsError::BindingUnusable(format!(
+                        "provider#{pid} is disabled in Settings"
+                    )));
+                }
+                // ADR-0049 K13: a bearer provider with no credential can never
+                // materialize — reject at save time so "bound" means "usable".
+                // An empty env value counts as missing (resolve_api_key skips
+                // empty keys).
+                let env_has_key = std::env::var(crate::providers::secrets::env_key_name(&config.id))
+                    .map(|value| !value.trim().is_empty())
+                    .unwrap_or(false);
+                let has_credential = settings.auth_mode == crate::domain::AuthMode::None
+                    || config.keyring_ref.is_some()
+                    || env_has_key;
+                if !has_credential {
+                    return Err(SettingsError::BindingUnusable(format!(
+                        "provider#{pid} has no API key configured"
+                    )));
+                }
                 // A pinned model must be one the provider actually exposes —
                 // but only when the provider has any models configured at
                 // all (otherwise free-form ids pass through untouched).
                 if let Some(mid) = &model_id {
-                    let settings =
-                        crate::domain::entities::ProviderSettings::from_params(&config.params);
                     let known = settings.model_ids();
                     if !known.is_empty() && !known.contains(mid) {
                         return Err(SettingsError::BindingTargetNotFound(format!(
                             "provider#{pid} has no model '{mid}'"
                         )));
+                    }
+                }
+                // ADR-0049 D8/D9 + K13: the model the steward will resolve
+                // must exist (stale default_model → unusable). Capability
+                // coverage is checked after the role is loaded; providers
+                // without a model list are exempt (no per-model metadata).
+                let effective_model = model_id.clone().or_else(|| settings.resolve_model());
+                if effective_model.is_none() {
+                    // Covers both a stale default_model and a provider with no
+                    // model list that the binding does not pin — the runtime
+                    // resolver would fail `NoModel` (K13).
+                    return Err(SettingsError::BindingUnusable(format!(
+                        "provider#{pid} has no resolvable model (no model list / stale default_model, and no model pinned)"
+                    )));
+                }
+                if !settings.models.is_empty() {
+                    if let Some(model) = effective_model {
+                        capability_target = Some((pid.clone(), model));
                     }
                 }
             }
@@ -532,9 +581,15 @@ pub async fn update_binding(
                     SettingsError::BindingTargetNotFound("agent_profile_id is null".into())
                 })?;
                 let profiles = agent_profiles::list(&tx)?;
-                if !profiles.iter().any(|p| p.id == *aid) {
+                let Some(profile) = profiles.iter().find(|p| p.id == *aid) else {
                     return Err(SettingsError::BindingTargetNotFound(format!(
                         "agent_profile#{aid}"
+                    )));
+                };
+                // K13: a disabled CLI profile cannot materialize at runtime.
+                if !profile.enabled {
+                    return Err(SettingsError::BindingUnusable(format!(
+                        "agent_profile#{aid} is disabled in Settings"
                     )));
                 }
             }
@@ -545,27 +600,65 @@ pub async fn update_binding(
         let mut role = roles::get(&tx, STEWARD_MAIN_ROLE_ID)?;
         let old_binding = binding_from_role(&role);
 
+        // ADR-0049 D8/K13: the model the steward resolves must cover the
+        // role's required capabilities (providers declaring models only).
+        if let Some((pid, model)) = capability_target.as_ref() {
+            if !role.required_capabilities.is_empty() {
+                let providers = providers::list_providers(&tx)?;
+                if let Some(config) = providers.iter().find(|p| p.id == *pid) {
+                    let caps = config.model_capabilities(model).unwrap_or_default();
+                    let missing: Vec<String> = role
+                        .required_capabilities
+                        .iter()
+                        .filter(|c| !caps.contains(c))
+                        .map(|c| c.as_str().to_string())
+                        .collect();
+                    if !missing.is_empty() {
+                        return Err(SettingsError::BindingUnusable(format!(
+                            "model '{model}' on provider#{pid} lacks required capabilities: {}",
+                            missing.join(", ")
+                        )));
+                    }
+                }
+            }
+        }
+
+        // ADR-0049 D10/K13: touch only the binding keys — other params
+        // (memory, capabilities, description, …) stay untouched.
         match &mode {
             BindingMode::Provider => {
                 role.provider_id = provider_id.clone();
                 role.provider_ids = provider_id.iter().cloned().collect();
-                let mut params = serde_json::Map::new();
-                if let Some(mid) = &model_id {
-                    params.insert("model_id".into(), serde_json::json!(mid));
+                let mut params = role.params.as_object().cloned().unwrap_or_default();
+                params.remove("agent_profile_id");
+                match &model_id {
+                    Some(mid) => {
+                        params.insert("model_id".into(), serde_json::json!(mid));
+                    }
+                    None => {
+                        params.remove("model_id");
+                    }
                 }
                 role.params = serde_json::Value::Object(params);
             }
             BindingMode::Cli => {
                 role.provider_id = None;
                 role.provider_ids = vec![];
-                role.params = serde_json::json!({
-                    "agent_profile_id": agent_profile_id,
-                });
+                let mut params = role.params.as_object().cloned().unwrap_or_default();
+                params.remove("model_id");
+                params.insert(
+                    "agent_profile_id".into(),
+                    serde_json::json!(agent_profile_id),
+                );
+                role.params = serde_json::Value::Object(params);
             }
             BindingMode::None => {
                 role.provider_id = None;
                 role.provider_ids = vec![];
-                role.params = serde_json::json!({});
+                let mut params = role.params.as_object().cloned().unwrap_or_default();
+                params.remove("agent_profile_id");
+                params.remove("model_id");
+                role.params = serde_json::Value::Object(params);
             }
         }
         role.updated_at = now_ms();
@@ -1252,5 +1345,94 @@ mod tests {
         let db = Db::open(&dbp).unwrap();
         let role = roles::get(&db.0, STEWARD_MAIN_ROLE_ID).unwrap();
         assert!(role.params.get("model_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn update_binding_requires_credential_unless_keyless() {
+        let (_dir, dbp) = seed_binding_db(r#"{"settings":{"models":[{"id":"m1"}]}}"#).await;
+        {
+            let db = Db::open(&dbp).unwrap();
+            db.0.execute(
+                "UPDATE provider_configs SET keyring_ref = NULL WHERE id = 'p1'",
+                [],
+            )
+            .unwrap();
+        }
+        let result = update_binding(
+            dbp.clone(),
+            "sess1",
+            BindingMode::Provider,
+            Some("p1"),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(SettingsError::BindingUnusable(ref msg)) if msg.contains("no API key")),
+            "bearer provider without credential must be rejected: {result:?}"
+        );
+
+        // A keyless local endpoint (auth_mode = none) is accepted.
+        {
+            let db = Db::open(&dbp).unwrap();
+            db.0.execute(
+                "UPDATE provider_configs SET params_json = ?1 WHERE id = 'p1'",
+                [r#"{"settings":{"auth_mode":"none","models":[{"id":"m1"}]}}"#],
+            )
+            .unwrap();
+        }
+        update_binding(dbp, "sess1", BindingMode::Provider, Some("p1"), None, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_binding_rejects_unpinned_modelless_provider_and_disabled_cli() {
+        let (_dir, dbp) = seed_binding_db("{}").await;
+        let result = update_binding(
+            dbp.clone(),
+            "sess1",
+            BindingMode::Provider,
+            Some("p1"),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(SettingsError::BindingUnusable(ref msg)) if msg.contains("no resolvable model")),
+            "unpinned provider without a model list must be rejected: {result:?}"
+        );
+
+        {
+            let db = Db::open(&dbp).unwrap();
+            crate::store::repos::agent_profiles::insert(
+                &db.0,
+                &crate::domain::AgentProfile {
+                    id: "cli-off".into(),
+                    name: "agent".into(),
+                    adapter: "cli".into(),
+                    flavor: crate::domain::CliFlavor::Plain,
+                    command: "cmd".into(),
+                    args: serde_json::json!([]),
+                    env: serde_json::json!({}),
+                    working_dir: None,
+                    enabled: false,
+                    model_id: None,
+                    resume_args: None,
+                    resume_prefix_args: None,
+                    btw_args: None,
+                    btw_env: None,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+            )
+            .unwrap();
+        }
+        let result =
+            update_binding(dbp, "sess1", BindingMode::Cli, None, None, Some("cli-off")).await;
+        assert!(
+            matches!(result, Err(SettingsError::BindingUnusable(ref msg)) if msg.contains("disabled")),
+            "disabled CLI profile must be rejected: {result:?}"
+        );
     }
 }

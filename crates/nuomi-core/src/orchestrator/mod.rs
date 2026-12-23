@@ -52,4 +52,7 @@ pub enum OrchestratorError {
 
     #[error("invalid team config: {0}")]
     InvalidTeam(String),
+
+    #[error("role binding failure: {0}")]
+    Binding(#[from] crate::services::role_binding::BindingError),
 }

@@ -125,14 +125,14 @@ impl RouterExecutor {
             }
         };
 
-        let provider = providers.resolve(&role);
+        let provider = providers.resolve(&role)?;
 
         let system = role
             .system_prompt_override
             .clone()
             .unwrap_or_else(|| format!("You are {}.", role.name));
         let request = ChatRequest {
-            model: input.model_for(&role),
+            model: providers.model_for(&input.model, &role)?,
             system_prompt: Some(system),
             messages: vec![ChatMessage::user(input.task.clone())],
             tools: Vec::new(),
@@ -231,7 +231,6 @@ mod tests {
                 updated_at: 0,
             },
             model: "m".into(),
-            models: HashMap::new(),
             workspace_id: None,
             cli_handles: HashMap::new(),
         }

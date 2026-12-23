@@ -192,6 +192,11 @@ impl MemoryService {
             .with_db(move |c| repos::providers::get_provider(c, &provider_id))
             .await
             .ok()?;
+        // ADR-0049 D5: a disabled provider must not be used by memory
+        // embedding traffic either (same semantics as materialization).
+        if !crate::domain::entities::ProviderSettings::from_params(&config.params).enabled {
+            return None;
+        }
         let secrets = self
             .secrets
             .read()

@@ -1148,9 +1148,15 @@ impl NuomiKernel {
                 let engine = engine
                     .with_system_prompt_override(ov.system_prompt.clone())
                     .with_tool_allowlist(ov.tool_allowlist.clone());
-                if let Some(temp) = ov.temperature {
+                // ADR-0049 D6: carry BOTH role temperature and max_tokens
+                // through the turn override (max_tokens used to be dropped here
+                // while the orchestrator topologies honored it).
+                if ov.temperature.is_some() || ov.max_tokens.is_some() {
+                    let temperature = ov.temperature;
+                    let max_tokens = ov.max_tokens;
                     engine.with_turn_hook(Arc::new(move |_| TurnOverride {
-                        temperature: Some(temp),
+                        temperature,
+                        max_tokens,
                         ..Default::default()
                     }) as TurnHook)
                 } else {

@@ -194,6 +194,10 @@ pub enum SideQuestionError {
     Store(String),
     #[error("provider error: {0}")]
     Provider(String),
+    /// The steward's provider binding is unusable (ADR-0049 D2) — keeps the
+    /// stable `role.binding_*` code through to IPC.
+    #[error("{0}")]
+    Binding(crate::services::role_binding::BindingError),
 }
 
 /// CLI role identity used to persist the side question's own CLI session
@@ -212,9 +216,14 @@ pub struct SideQuestionRequest {
     pub question: String,
     pub surface: SideSurface,
     pub provider: Arc<dyn LlmProvider>,
+    /// Real catalog key (ProviderConfig id / AgentProfile id) for audit events
+    /// (ADR-0049 D13) — `provider.id()` is only the protocol tag.
+    pub provider_key: Option<String>,
     pub model: String,
     pub system_prompt: Option<String>,
     pub temperature: Option<f64>,
+    /// Role-level output cap (ADR-0049 D6).
+    pub max_tokens: Option<i64>,
     pub cache_scope: Option<String>,
     pub snapshot: Vec<ChatMessage>,
     /// Read-only registry (see [`read_only_fork`]).
@@ -341,7 +350,7 @@ pub async fn ask(
                 tools: tool_defs.clone(),
                 temperature: req.temperature,
                 top_p: None,
-                max_tokens: None,
+                max_tokens: req.max_tokens,
                 reasoning_effort: None,
                 skip_model_defaults: false,
                 cache_retention: req.provider.cache_capability().retention(),
@@ -411,7 +420,10 @@ pub async fn ask(
             SideSurface::Steward => "steward",
         },
         "member_role_id": req.member_role_id,
-        "provider_id": req.provider.id(),
+        "provider_id": req
+            .provider_key
+            .as_deref()
+            .unwrap_or_else(|| req.provider.id()),
         "model": req.model,
         "in_flight": req.in_flight,
         "cli_fork": req.cli_fork,
@@ -516,17 +528,21 @@ pub async fn ask_for_session(
         Some(&target),
     )
     .await
-    .map_err(|e| SideQuestionError::Store(e.to_string()))?;
+    .map_err(|e| match e {
+        crate::CoreError::Binding(err) => SideQuestionError::Binding(err),
+        other => SideQuestionError::Store(other.to_string()),
+    })?;
 
-    let (mut provider, model, overlay) = match materialized {
+    let (mut provider, mut provider_key, model, overlay) = match materialized {
         crate::services::SingleRoleContext::Materialized {
             provider,
+            provider_key,
             model,
             overlay,
             ..
-        } => (provider, model, overlay),
-        crate::services::SingleRoleContext::EnvFallback => {
-            (fallback_provider, fallback_model, None)
+        } => (provider, Some(provider_key), model, overlay),
+        crate::services::SingleRoleContext::EnvFallback { .. } => {
+            (fallback_provider, None, fallback_model, None)
         }
     };
 
@@ -547,6 +563,7 @@ pub async fn ask_for_session(
             match crate::adapters::cli::CliAgentClient::new(profile.clone(), allowlist) {
                 Ok(client) => {
                     provider = Arc::new(client.with_btw(true));
+                    provider_key = Some(profile.id.clone());
                     cli_fork = true;
                     external_session_id = main_cli_handle(db_path, session_id, role_id).await;
                     cli_role = Some(CliRoleRef {
@@ -568,9 +585,11 @@ pub async fn ask_for_session(
             question: question.to_string(),
             surface: SideSurface::Conversation,
             provider,
+            provider_key,
             model,
             system_prompt: overlay.as_ref().and_then(|o| o.system_prompt.clone()),
             temperature: overlay.as_ref().and_then(|o| o.temperature),
+            max_tokens: overlay.as_ref().and_then(|o| o.max_tokens),
             cache_scope,
             snapshot,
             tools: fork,
@@ -720,10 +739,19 @@ pub async fn ask_steward(
     if !settings.enabled {
         return Err(SideQuestionError::Disabled);
     }
-    let binding = crate::steward::kernel::resolve_steward_binding(db_path, Arc::clone(&secrets))
-        .await
-        .map_err(|e| SideQuestionError::Store(e.to_string()))?
-        .ok_or(SideQuestionError::StewardUnbound)?;
+    let binding = match crate::steward::kernel::resolve_steward_binding(
+        db_path,
+        Arc::clone(&secrets),
+    )
+    .await
+    {
+        Ok(Some(binding)) => binding,
+        Ok(None) => return Err(SideQuestionError::StewardUnbound),
+        Err(crate::steward::StewardError::Binding(err)) => {
+            return Err(SideQuestionError::Binding(err))
+        }
+        Err(other) => return Err(SideQuestionError::Store(other.to_string())),
+    };
 
     if let Some(seq) = context_seq {
         if !is_steward_message_event(db_path, session_id, seq).await {
@@ -758,9 +786,11 @@ pub async fn ask_steward(
             question: question.to_string(),
             surface: SideSurface::Steward,
             provider: binding.provider,
+            provider_key: Some(binding.provider_key),
             model: binding.model,
             system_prompt: Some(system_prompt),
             temperature: binding.temperature,
+            max_tokens: binding.max_tokens,
             cache_scope,
             snapshot,
             tools,
@@ -1324,9 +1354,11 @@ mod exec_tests {
             question: "what is happening?".into(),
             surface: SideSurface::Conversation,
             provider,
+            provider_key: None,
             model: "m".into(),
             system_prompt: Some("you are helpful".into()),
             temperature: None,
+            max_tokens: None,
             cache_scope: None,
             snapshot: vec![ChatMessage::user("main task")],
             tools,

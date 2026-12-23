@@ -8,7 +8,6 @@ pub mod compact;
 pub mod context;
 pub mod embedding;
 pub mod fake;
-pub mod master;
 pub mod model_defaults;
 pub mod openai;
 pub mod pool;
@@ -22,7 +21,6 @@ pub use catalog::list_model_ids;
 pub use client::LlmProvider;
 pub use embedding::{EmbeddingProvider, OpenAiEmbeddingsClient};
 pub use fake::FakeLlm;
-pub use master::{MasterSlaveRouter, SlaveAsTool};
 pub use model_defaults::{wrap_with_model_defaults, ModelDefaultsProvider};
 pub use openai::OpenAiCompatibleClient;
 pub use pool::{client_for_endpoint, shared_client, warm, warm_from_store, WarmResult};
@@ -39,12 +37,6 @@ use thiserror::Error;
 pub enum ProviderError {
     #[error("provider '{0}' not configured")]
     NotConfigured(String),
-
-    #[error("no provider matches required capabilities: {0}")]
-    NoMatchingCapability(String),
-
-    #[error("all providers in fallback chain failed: {0}")]
-    AllFallbacksFailed(String),
 
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),

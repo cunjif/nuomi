@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::role_binding::{BindingError, ProviderSkipReason};
 use crate::adapters::CliAgentClient;
 use crate::domain::{AgentProfile, ProviderConfig, ProviderProtocol, Role, Team, TeamTopology};
 use crate::harness::EventBus;
@@ -49,8 +50,19 @@ pub struct MaterializedProviders {
     /// The resolved model id for [`MaterializedProviders::default`], when the
     /// default is an HTTP provider with at least one configured model.
     pub default_model: Option<String>,
+    /// Catalog key of [`MaterializedProviders::default`] (ProviderConfig id or
+    /// AgentProfile id); `None` when no default exists. Diagnostics only
+    /// (ADR-0049 D13) — `LlmProvider::id()` returns the protocol tag.
+    pub default_key: Option<String>,
     /// Non-fatal skip reasons collected while materializing.
     pub warnings: Vec<String>,
+    /// Configured providers / agent profiles that were not materialized and
+    /// why (ADR-0049 D2/D5): keys are ProviderConfig ids or AgentProfile ids.
+    pub skipped: HashMap<String, ProviderSkipReason>,
+    /// Per-provider declared model entries (cloned from `settings.models`) so
+    /// the binding resolver can validate pins and per-model capabilities
+    /// without touching the DB (ADR-0049 D8/D9). CLI profiles are absent.
+    pub model_entries: HashMap<String, Vec<crate::domain::ModelEntry>>,
 }
 
 /// End state of one team run.
@@ -102,11 +114,22 @@ pub async fn materialize_with_mode(
     let mut providers: HashMap<String, Arc<dyn LlmProvider>> = HashMap::new();
     let mut models: HashMap<String, String> = HashMap::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut skipped: HashMap<String, ProviderSkipReason> = HashMap::new();
+    let mut model_entries: HashMap<String, Vec<crate::domain::ModelEntry>> = HashMap::new();
     let mut default: Option<Arc<dyn LlmProvider>> = None;
     let mut default_model: Option<String> = None;
+    let mut default_key: Option<String> = None;
 
     for config in &configs {
+        let settings = crate::domain::entities::ProviderSettings::from_params(&config.params);
+        // ADR-0049 D5: a disabled provider is not materialized — the same
+        // semantics as pool::warm and capability_router::pick_provider.
+        if !settings.enabled {
+            skipped.insert(config.id.clone(), ProviderSkipReason::Disabled);
+            continue;
+        }
         let Some(api_key) = resolve_api_key(&secrets, config).await else {
+            skipped.insert(config.id.clone(), ProviderSkipReason::NoCredential);
             warnings.push(format!(
                 "provider '{}' skipped: no api key via keyring_ref {:?} or env {}",
                 config.name,
@@ -118,15 +141,17 @@ pub async fn materialize_with_mode(
         // Per-provider proxy (settings.proxy): a dedicated pool routed through
         // it. An unparseable proxy skips the provider — silently falling back
         // to a direct connection would leak traffic the user wanted proxied.
-        let proxy = crate::domain::entities::ProviderSettings::from_params(&config.params).proxy;
-        let http = match crate::providers::pool::client_for_endpoint(proxy.as_deref()) {
+        let http = match crate::providers::pool::client_for_endpoint(settings.proxy.as_deref()) {
             Ok(http) => http,
             Err(e) => {
+                skipped.insert(
+                    config.id.clone(),
+                    ProviderSkipReason::BadProxy(e.to_string()),
+                );
                 warnings.push(format!("provider '{}' skipped: {e}", config.name));
                 continue;
             }
         };
-        let settings = crate::domain::entities::ProviderSettings::from_params(&config.params);
         // The wire model id for this endpoint: default_model > models[0].
         // A provider without any configured model stays usable for
         // capability routing but carries no model id — callers fall back
@@ -162,6 +187,36 @@ pub async fn materialize_with_mode(
         if config.is_master || default.is_none() {
             default = Some(client.clone());
             default_model = resolved_model.clone();
+            default_key = Some(config.id.clone());
+        }
+        if !settings.models.is_empty() {
+            // ADR-0049 D8 + back-compat: provider-level capability tags still
+            // apply to every model of the endpoint (they were the only
+            // capability source before per-model entries).
+            let legacy_caps: Vec<crate::domain::Capability> = config
+                .capabilities
+                .iter()
+                .filter_map(|tag| crate::domain::Capability::parse(tag))
+                .collect();
+            let entries: Vec<_> = settings
+                .models
+                .iter()
+                .cloned()
+                .map(|mut entry| {
+                    // Legacy plain-string entries carry no per-model tags; give
+                    // them the provider-level tags. Explicit entries stay
+                    // strictly per-model (ADR-0049 D8).
+                    if crate::domain::entities::is_legacy_model_id(&config.params, &entry.id) {
+                        for cap in &legacy_caps {
+                            if !entry.capabilities.contains(cap) {
+                                entry.capabilities.push(*cap);
+                            }
+                        }
+                    }
+                    entry
+                })
+                .collect();
+            model_entries.insert(config.id.clone(), entries);
         }
         if let Some(model) = resolved_model {
             models.insert(config.id.clone(), model);
@@ -169,11 +224,19 @@ pub async fn materialize_with_mode(
         providers.insert(config.id.clone(), client);
     }
 
-    for profile in profiles.into_iter().filter(|p| p.enabled) {
+    for profile in profiles {
+        if !profile.enabled {
+            skipped.insert(profile.id.clone(), ProviderSkipReason::Disabled);
+            continue;
+        }
         let allowlist = vec![command_base_name(&profile.command)];
         let mut client = match CliAgentClient::new(profile.clone(), allowlist) {
             Ok(client) => client,
             Err(error) => {
+                skipped.insert(
+                    profile.id.clone(),
+                    ProviderSkipReason::Unavailable(error.to_string()),
+                );
                 warnings.push(format!("agent profile '{}' skipped: {error}", profile.name));
                 continue;
             }
@@ -198,7 +261,10 @@ pub async fn materialize_with_mode(
         models,
         default,
         default_model,
+        default_key,
         warnings,
+        skipped,
+        model_entries,
     })
 }
 
@@ -227,36 +293,28 @@ pub async fn run_team(
     // and failure. A failed run is exactly what leaves ephemeral temp roles
     // behind, so setup failures must sweep too.
     let result: Result<TeamRunOutcome, OrchestratorError> = async {
-        let (team, mut roles) = load_team(db_path.clone(), team_id).await?;
+        let (team, roles) = load_team(db_path.clone(), team_id).await?;
         let materialized = materialize(db_path.clone(), secrets, cwd)
             .await
             .map_err(|error| OrchestratorError::Store(error.to_string()))?;
 
-        // SPEC team-shell-m1 D2b: a Role binds to an agent profile through the
-        // `params_json.agent_profile_id` convention key, which takes priority
-        // over `provider_id`. The schema is untouched — the override happens on
-        // the in-memory copies; CLI clients are registered under their
-        // profile id, so plain resolver lookup does the rest.
-        for role in &mut roles {
-            if let Some(profile_id) = role.params.get("agent_profile_id").and_then(Value::as_str) {
-                role.provider_id = Some(profile_id.to_string());
+        // ADR-0049 D2: fail fast on unresolvable bindings BEFORE any LLM call
+        // or whiteboard write. `NotBound` is the only benign case (the role
+        // binds nothing → default / env fallback keeps working).
+        for role in &roles {
+            if let Err(error) = super::role_binding::resolve(role, &materialized) {
+                if !matches!(error, BindingError::NotBound) {
+                    return Err(OrchestratorError::Binding(error));
+                }
             }
         }
 
         let has_default = materialized.default.is_some();
         let (default_provider, model) = match materialized.default.clone() {
-            Some(provider) => {
-                // The default endpoint's resolved model id
-                // (settings.default_model > first configured model). A
-                // default without any configured model keeps the dialect-tag
-                // fallback so the run still proceeds (the caller surfaces
-                // the materialization warning).
-                let model = materialized
-                    .default_model
-                    .clone()
-                    .unwrap_or_else(|| provider.id().to_string());
-                (provider, model)
-            }
+            Some(provider) => (
+                provider,
+                materialized.default_model.clone().unwrap_or_default(),
+            ),
             None => {
                 // No single default endpoint: fall back to any materialized
                 // client so roles that pin their own provider still resolve.
@@ -271,13 +329,71 @@ pub async fn run_team(
                                 "no provider config or enabled agent profile".to_string(),
                             )
                         })?;
-                (fallback, "mixed".to_string())
+                (fallback, String::new())
             }
         };
 
         let mut resolver = ProviderResolver::new(default_provider.clone());
         for (id, provider) in &materialized.providers {
             resolver = resolver.with(id.clone(), provider.clone());
+        }
+        resolver = resolver
+            .with_skipped(materialized.skipped.clone())
+            .with_models(materialized.models.clone())
+            .with_model_entries(materialized.model_entries.clone())
+            .with_default_model(materialized.default_model.clone());
+
+        // ADR-0049 D7: surface the "role temperature suppresses model
+        // reasoning" conflict before the first call.
+        if let Some(ref bus) = bus {
+            for role in &roles {
+                // ADR-0049 D7: check both the resolved role binding and the
+                // default binding an unbound (`NotBound`) role runs on.
+                let (key, model, conflict) = match super::role_binding::resolve(role, &materialized)
+                {
+                    Ok(binding) => {
+                        let conflict = super::role_binding::sampling_suppresses_model_reasoning(
+                            role,
+                            &binding,
+                            &materialized,
+                        );
+                        (binding.key, binding.model, conflict)
+                    }
+                    Err(super::role_binding::BindingError::NotBound) => {
+                        match (
+                            materialized.default_key.as_deref(),
+                            materialized.default_model.as_deref(),
+                        ) {
+                            (Some(key), Some(model)) => {
+                                let conflict =
+                                    super::role_binding::sampling_suppresses_default_reasoning(
+                                        role,
+                                        key,
+                                        model,
+                                        &materialized,
+                                    );
+                                (key.to_string(), model.to_string(), conflict)
+                            }
+                            _ => continue,
+                        }
+                    }
+                    Err(_) => continue,
+                };
+                if conflict {
+                    // Persist + publish like the single-role and steward paths
+                    // so the team Run timeline shows it.
+                    crate::services::debug_event_publisher::emit_param_conflict(
+                        bus,
+                        &db_path,
+                        session_id,
+                        &key,
+                        &model,
+                        "role temperature suppresses the model-level reasoning level",
+                    )
+                    .await
+                    .ok();
+                }
+            }
         }
 
         let mut wb = WhiteBoardService::new(db_path.clone());
@@ -299,7 +415,6 @@ pub async fn run_team(
             roles,
             team: team.clone(),
             model,
-            models: materialized.models,
             workspace_id,
             cli_handles,
         };
@@ -347,12 +462,14 @@ pub async fn run_team(
                 })
             }
             TeamTopology::GroupChat => {
-                let selector: Arc<dyn SpeakerSelector> =
-                    if !has_default || wants_round_robin(team.config.get("selector")) {
-                        Arc::new(RoundRobinSelector)
-                    } else {
-                        Arc::new(LlmSelector::new(default_provider, input.model.clone()))
-                    };
+                let selector: Arc<dyn SpeakerSelector> = if !has_default
+                    || input.model.is_empty()
+                    || wants_round_robin(team.config.get("selector"))
+                {
+                    Arc::new(RoundRobinSelector)
+                } else {
+                    Arc::new(LlmSelector::new(default_provider, input.model.clone()))
+                };
                 // Live-stream bridge (SPEC 5.8.1-4): publish every speaker delta
                 // as a `session.delta` event carrying the speaking agent's
                 // identity so group-chat views can render per-agent streaming.
@@ -643,7 +760,6 @@ mod tests {
             keyring_ref: keyring_ref.map(str::to_string),
             capabilities: vec![],
             is_master: master,
-            fallback_order: None,
             params: json!({}),
             created_at: at,
             updated_at: at,

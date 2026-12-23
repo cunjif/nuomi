@@ -281,13 +281,13 @@ impl LlmProvider for OpenAiCompatibleClient {
     }
 
     async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
-        let response = self
-            .http
-            .post(self.endpoint())
-            .bearer_auth(&self.api_key)
-            .json(&build_body(request, false))
-            .send()
-            .await?;
+        // Keyless endpoints (auth_mode = none, ADR-0049 D4) must not send an
+        // empty `Authorization: Bearer ` header.
+        let mut builder = self.http.post(self.endpoint());
+        if !self.api_key.is_empty() {
+            builder = builder.bearer_auth(&self.api_key);
+        }
+        let response = builder.json(&build_body(request, false)).send().await?;
         let response = ensure_status(response, self.endpoint()).await?;
         let body: Value = response.json().await?;
         parse_response(&body)
@@ -312,12 +312,11 @@ impl LlmProvider for OpenAiCompatibleClient {
                 body: Value,
                 tx: &mut futures::channel::mpsc::Sender<Result<StreamEvent, ProviderError>>,
             ) -> Result<(), ProviderError> {
-                let response = http
-                    .post(url.clone())
-                    .bearer_auth(api_key)
-                    .json(&body)
-                    .send()
-                    .await?;
+                let mut request = http.post(url.clone());
+                if !api_key.is_empty() {
+                    request = request.bearer_auth(api_key);
+                }
+                let response = request.json(&body).send().await?;
                 let response = ensure_status(response, url).await?;
                 let mut state = ChatResponse::default();
                 let mut emitted = 0usize;

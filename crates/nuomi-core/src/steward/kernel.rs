@@ -110,10 +110,17 @@ pub(crate) const HISTORY_LIMIT: u32 = 100;
 /// The steward's bound model service, resolved from the steward main role.
 pub struct StewardBinding {
     pub(crate) provider: Arc<dyn LlmProvider>,
+    /// Catalog key (ProviderConfig id / AgentProfile id) for diagnostics.
+    pub(crate) provider_key: String,
     pub(crate) model: String,
+    /// Steward role temperature suppresses a model-level reasoning level
+    /// (ADR-0049 D7).
+    pub(crate) param_conflict: bool,
     /// SOUL persona — injected as the first paragraph of the system prompt.
     pub(crate) soul: Option<String>,
     pub(crate) temperature: Option<f64>,
+    /// Role-level output cap (ADR-0049 D6).
+    pub(crate) max_tokens: Option<i64>,
     /// Whether the bound provider carries the `image` capability tag
     /// (drives the multimodal-vs-placeholder split, design §2.1.3.2).
     pub(crate) supports_vision: bool,
@@ -151,75 +158,68 @@ pub async fn resolve_steward_binding(
         crate::services::team_runner::materialize(Arc::clone(db_path), secrets, None)
             .await
             .map_err(|e| StewardError::Store(e.to_string()))?;
-    let bound_provider_id = role.provider_id.clone();
-    let key = super::settings::read_agent_profile_id(&role.params).or(role.provider_id);
-    let provider = key
-        .as_deref()
-        .and_then(|k| materialized.providers.get(k).cloned());
-    let Some(provider) = provider else {
-        // Bound target missing (deleted provider / disabled profile) — treat
-        // as unbound and guide the user back to settings.
-        return Ok(None);
+    // ADR-0049 D1/D2: one resolver for every surface. `NotBound` keeps the
+    // guidance path; any other failure is a hard error that names its exact
+    // reason (deleted provider, disabled provider, missing key, no model…).
+    let binding = match crate::services::role_binding::resolve(&role, &materialized) {
+        Ok(binding) => binding,
+        Err(crate::services::role_binding::BindingError::NotBound) => return Ok(None),
+        Err(error) => return Err(StewardError::Binding(error)),
     };
-    // The wire model id (the loop's ChatRequest.model):
-    // 1. the steward role's explicit `params.model_id` pin,
-    // 2. the bound binding's resolved model (provider `settings.default_model`
-    //    > first configured model; CLI profiles carry their own `model_id`).
-    // A Provider binding that resolves no model at all is treated as
-    // unbound — sending a placeholder model id to the wire would only
-    // produce a guaranteed-rejected request. CLI bindings never need a
-    // model id (the CLI client ignores ChatRequest.model), so they fall
-    // back to the client tag for display purposes.
-    let model = match (
-        &bound_provider_id,
-        super::settings::read_model_id(&role.params),
-    ) {
-        (Some(_), pinned) => pinned.or_else(|| {
-            bound_provider_id
-                .as_deref()
-                .and_then(|pid| materialized.models.get(pid).cloned())
-        }),
-        (None, _) => Some(
-            key.as_deref()
-                .and_then(|k| materialized.models.get(k).cloned())
-                .unwrap_or_else(|| provider.id().to_string()),
-        ),
-    };
-    let Some(model) = model else {
-        // Provider bound but no model knowable (settings.default_model and
-        // settings.models both empty) — same guidance path as unbound.
+    let Some(provider) = materialized.providers.get(&binding.key).cloned() else {
+        // The resolver only reports Ok for a materialized client, so this is
+        // unreachable unless the catalog mutated between the two lookups.
         return Ok(None);
     };
     // Vision capability: only a directly bound ProviderConfig can carry the
     // `image` tag (CLI-agent bindings expose no capability metadata — treat
     // as non-vision so images degrade to descriptive placeholders).
-    let supports_vision = if let Some(pid) = bound_provider_id.as_deref() {
+    let supports_vision = if provider.is_cli_agent() {
+        false
+    } else {
         let path = Arc::clone(db_path);
-        let pid = pid.to_string();
+        let key = binding.key.clone();
+        let model = binding.model.clone();
         spawn_blocking(move || -> bool {
             let Ok(db) = Db::open(&path) else {
                 return false;
             };
-            crate::store::repos::providers::get_provider(&db.0, &pid)
+            // ADR-0049 D8: vision is a property of the resolved model, not the
+            // provider-wide union (a pinned text model must degrade to
+            // placeholders instead of receiving image parts).
+            crate::store::repos::providers::get_provider(&db.0, &key)
                 .map(|cfg| {
-                    cfg.capability_union()
-                        .iter()
-                        .any(|c| matches!(c, crate::domain::Capability::Image))
+                    cfg.model_capabilities(&model)
+                        .is_some_and(|caps| caps.contains(&crate::domain::Capability::Image))
                 })
                 .unwrap_or(false)
         })
         .await
         .unwrap_or(false)
-    } else {
-        false
     };
+    let param_conflict = crate::services::role_binding::sampling_suppresses_model_reasoning(
+        &role,
+        &binding,
+        &materialized,
+    );
     Ok(Some(StewardBinding {
-        model,
+        model: binding.model,
+        provider_key: binding.key,
         provider,
         soul: role.system_prompt_override,
         temperature: role.temperature,
+        max_tokens: role.max_tokens,
+        param_conflict,
         supports_vision,
     }))
+}
+
+/// Reply shown when a steward binding exists but cannot be resolved
+/// (ADR-0049 D2): names the exact reason instead of "尚未绑定".
+fn binding_error_reply(error: &crate::services::role_binding::BindingError) -> String {
+    format!(
+        "管家的 Provider 绑定暂时不可用：{error}。\n\n请前往「管家设置 → Provider 绑定」检查：该 Provider 是否被禁用、是否缺少 API 密钥、是否已配置模型，或重新选择绑定目标。"
+    )
 }
 
 /// Tailors the binding guidance with a rule-recognized intent hint (the
@@ -461,11 +461,26 @@ pub async fn handle_message(
     // depends on the bound provider's capability tags.
     enum Turn {
         Guidance,
+        BindingError(String),
         Loop(StewardBinding, super::context_builder::AssembledAttachments),
     }
-    let turn = match resolve_steward_binding(&db_path, Arc::clone(&secrets)).await? {
-        None => Turn::Guidance,
-        Some(binding) => {
+    let turn = match resolve_steward_binding(&db_path, Arc::clone(&secrets)).await {
+        Ok(None) => Turn::Guidance,
+        Ok(Some(binding)) => {
+            if binding.param_conflict {
+                if let Some(ref bus) = bus {
+                    crate::services::debug_event_publisher::emit_param_conflict(
+                        bus,
+                        &db_path,
+                        session_id,
+                        &binding.provider_key,
+                        &binding.model,
+                        "steward role temperature suppresses the model-level reasoning level",
+                    )
+                    .await
+                    .ok();
+                }
+            }
             // Attachment context (design §2.1.3.2): validate + assemble
             // before the message is recorded — an unusable attachment aborts
             // the send naming the file, leaving no trace events behind.
@@ -483,6 +498,10 @@ pub async fn handle_message(
             })?;
             Turn::Loop(binding, attachments)
         }
+        // ADR-0049 D2: a bound-but-unresolvable target gets its own precise
+        // reply instead of the misleading "管家尚未绑定" guidance.
+        Err(StewardError::Binding(error)) => Turn::BindingError(binding_error_reply(&error)),
+        Err(other) => return Err(other),
     };
 
     // steward.message_received event
@@ -496,6 +515,7 @@ pub async fn handle_message(
 
     let reply = match turn {
         Turn::Guidance => binding_guidance_reply(db_path.clone(), user_message, workspace_id).await,
+        Turn::BindingError(text) => StewardReply::Text { content: text },
         Turn::Loop(binding, attachments) => {
             let history = steward_history(db_path.clone(), session_id).await?;
             // ADR-0043: the session's cache-lineage root scopes provider
@@ -520,6 +540,7 @@ pub async fn handle_message(
                 attachments: attachments.text_blocks,
                 image_parts: attachments.image_parts,
                 cache_scope,
+                max_tokens: binding.max_tokens,
             };
             llm_loop::run(
                 db_path.clone(),
@@ -1566,16 +1587,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_binding_without_any_model_is_unbound() {
+    async fn resolve_binding_without_any_model_is_a_hard_no_model_error() {
         let dbp = db_path().await;
         // Provider bound and reachable, but no default_model and no models
-        // list — no knowable wire model id, so the binding is treated as
-        // incomplete (guidance) instead of sending a placeholder model.
+        // list. ADR-0049 D2/D3: a precise hard error (NoModel) — never a
+        // placeholder protocol-tag model, and no longer silently "unbound".
         insert_bound_provider(&dbp, r#"{"settings":{}}"#);
-        let binding = resolve_steward_binding(&dbp, bound_secrets().await)
+        let err = resolve_steward_binding(&dbp, bound_secrets().await)
             .await
-            .unwrap();
-        assert!(binding.is_none(), "no model configured must be unbound");
+            .err()
+            .expect("must be a hard binding error");
+        match err {
+            StewardError::Binding(crate::services::role_binding::BindingError::NoModel(key)) => {
+                assert_eq!(key, "p1");
+            }
+            other => panic!("expected NoModel, got {other:?}"),
+        }
     }
 
     // ---- ADR-0043 P2: cross-turn tool replay --------------------------

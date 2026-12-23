@@ -96,12 +96,22 @@ export function RoleQuickBinding(): ReactNode {
           maxTokens: null,
           params: {},
         };
+        // ADR-0049 D10: the backend merges params (unknown keys survive), so
+        // re-binding must send explicit `null` delete markers for the keys it
+        // replaces — otherwise the old agent_profile_id / model_id pin keeps
+        // winning the resolver (agent_profile_id takes precedence).
         if (decoded.kind === "provider" && decoded.providerId) {
           base.providerId = decoded.providerId;
           base.providerIds = [decoded.providerId];
-          if (decoded.modelId) base.params = { model_id: decoded.modelId };
+          base.params = {
+            agent_profile_id: null,
+            model_id: decoded.modelId ?? null,
+          };
         } else if (decoded.kind === "cli" && decoded.agentProfileId) {
-          base.params = { agent_profile_id: decoded.agentProfileId };
+          base.params = {
+            agent_profile_id: decoded.agentProfileId,
+            model_id: null,
+          };
         }
         saveMut.mutate(base);
       }}

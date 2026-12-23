@@ -205,8 +205,10 @@ impl GroupChatExecutor {
 
             // ---- one utterance --------------------------------------------
             let role = input.require_role(&state.members[speaker].role_id)?;
-            let provider = providers.resolve(role);
-            let request = Self::build_request(input, role, &state, wb, &self.memory).await?;
+            let provider = providers.resolve(role)?;
+            let model = providers.model_for(&input.model, role)?;
+            let request =
+                Self::build_request(input, role, &state, wb, &self.memory, &model).await?;
             let response = Self::stream_turn(&provider, &request, role, self.delta_bridge.as_ref())
                 .await
                 .map_err(|e| OrchestratorError::Provider(e.to_string()))?;
@@ -374,6 +376,7 @@ impl GroupChatExecutor {
         state: &GroupState,
         wb: &WhiteBoardService,
         memory: &Option<MemoryService>,
+        model: &str,
     ) -> Result<ChatRequest, OrchestratorError> {
         let board_digest = wb
             .to_context_digest(&input.session_id)
@@ -442,7 +445,7 @@ impl GroupChatExecutor {
         }
 
         Ok(ChatRequest {
-            model: input.model_for(role),
+            model: model.to_string(),
             system_prompt: Some(system),
             messages: vec![ChatMessage::user(convo)],
             tools: vec![handoff_tool_def()],

@@ -41,9 +41,19 @@ export function readMemoryConfig(params: JsonValue): {
   return null;
 }
 
-/** A role is "ready" (usable as a Role Agent) when it binds a provider or a CLI agent profile. */
-export function isRoleReady(role: { providerId: string | null; params: JsonValue }): boolean {
-  return role.providerId !== null || readAgentProfileId(role.params) !== null;
+/**
+ * A role is "ready" (usable as a Role Agent) when it binds at least one
+ * provider (`providerIds` — authoritative — or the legacy `providerId` pin)
+ * or a CLI agent profile. Mirrors the Rust `is_role_ready` helper (ADR-0049 K6).
+ */
+export function isRoleReady(role: {
+  providerId: string | null;
+  providerIds?: string[] | null;
+  params: JsonValue;
+}): boolean {
+  const hasProviders =
+    role.providerId !== null || (role.providerIds?.length ?? 0) > 0;
+  return hasProviders || readAgentProfileId(role.params) !== null;
 }
 
 /**
@@ -82,6 +92,7 @@ export function isHiddenInfrastructureRole(role: { id: string }): boolean {
 export function isSelectableRoleAgent(role: {
   id: string;
   providerId: string | null;
+  providerIds?: string[] | null;
   params: JsonValue;
 }): boolean {
   return isRoleReady(role) && !isHiddenInfrastructureRole(role);

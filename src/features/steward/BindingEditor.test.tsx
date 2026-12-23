@@ -127,11 +127,7 @@ describe("BindingEditor — provider/CLI binding", () => {
         temperature: null,
         topP: null,
         maxTokens: null,
-        timeoutSecs: null,
-        retry: null,
-        maxConcurrency: null,
         priority: null,
-        roles: [],
         proxy: null,
         enabled: true,
       },
@@ -185,7 +181,7 @@ describe("BindingEditor — provider/CLI binding", () => {
       settings: {
         models: [{ id: "m-one", capabilities: ["reasoning"], temperature: null, topP: null, maxTokens: null }],
         defaultModel: null, temperature: null, topP: null, maxTokens: null,
-        timeoutSecs: null, retry: null, maxConcurrency: null, priority: null, roles: [], proxy: null, enabled: true,
+        priority: null, proxy: null, enabled: true,
       },
     });
     seedProvider({
@@ -194,7 +190,7 @@ describe("BindingEditor — provider/CLI binding", () => {
       settings: {
         models: [{ id: "m-two", capabilities: ["reasoning"], temperature: null, topP: null, maxTokens: null }],
         defaultModel: null, temperature: null, topP: null, maxTokens: null,
-        timeoutSecs: null, retry: null, maxConcurrency: null, priority: null, roles: [], proxy: null, enabled: true,
+        priority: null, proxy: null, enabled: true,
       },
     });
     const base = testDoubleCommands();

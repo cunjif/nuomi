@@ -2365,6 +2365,10 @@ export type AppStateSnapshotDto = { providers: ProviderSummaryDto[]; roles: Role
 export type ApprovalDto = { id: string; runId: string; toolName: string; argumentsJson: string; workspaceId: string; workspaceLabel: string | null }
 export type AsrModelDto = { id: string; name: string; provider: string; builtin: boolean }
 export type AttachmentDto = { id: string; sessionId: string; seq: number | null; kind: string; name: string; mime: string; relPath: string; sizeBytes: number; sha256: string; createdAt: number }
+/**
+ * Provider auth mode (mirrors `nuomi_core::domain::AuthMode`).
+ */
+export type AuthModeDto = "bearer" | "none"
 export type B1ConfigDto = { idleDebounceSecs: number; cooldownSecs: number; dailyTokenBudget: number; adaptiveEnabled: boolean; minConfidence: number }
 export type BindingConfigDto = { mode: BindingModeDto; providerId: string | null; 
 /**
@@ -2827,7 +2831,7 @@ export type ProviderSettingsDto = {
  * Per-model entries with capability tags. Legacy string model ids are
  * normalized to `{ id, capabilities: ["reasoning"] }` by the entity.
  */
-models?: ModelEntryDto[]; defaultModel?: string | null; temperature?: number | null; topP?: number | null; maxTokens?: number | null; timeoutSecs?: number | null; retry?: number | null; maxConcurrency?: number | null; priority?: number | null; roles?: string[]; 
+models?: ModelEntryDto[]; defaultModel?: string | null; temperature?: number | null; topP?: number | null; maxTokens?: number | null; priority?: number | null; 
 /**
  * Per-provider local network proxy (`http://host:port`); `None` = direct.
  */
@@ -2835,7 +2839,12 @@ proxy?: string | null;
 /**
  * Per-provider reasoning levels (empty = protocol default).
  */
-supportedReasoningEfforts?: ReasoningEffortDto[]; enabled?: boolean }
+supportedReasoningEfforts?: ReasoningEffortDto[]; enabled?: boolean; 
+/**
+ * Auth mode (ADR-0049 D4): `bearer` needs a key, `none` marks a keyless
+ * local endpoint (Ollama / vLLM / LM Studio).
+ */
+authMode?: AuthModeDto }
 export type ProviderSummaryDto = { id: string; name: string; protocol: string }
 export type PruneRecordDto = { occurredAt: number; budgetTokens: number; approxTokens: number; duplicatesCollapsed: number; resultsSummarized: number; foldedMessages: number }
 /**

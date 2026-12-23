@@ -75,6 +75,9 @@ pub enum StewardError {
 
     #[error("intent recognition failed: {0}")]
     Intent(String),
+
+    #[error("provider binding error: {0}")]
+    Binding(#[from] crate::services::role_binding::BindingError),
 }
 
 impl From<crate::store::StoreError> for StewardError {

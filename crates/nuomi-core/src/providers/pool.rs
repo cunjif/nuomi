@@ -9,7 +9,8 @@
 //! provider base URL by issuing one cheap request; failures are soft and only
 //! logged, so warming never blocks or breaks startup.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
@@ -27,6 +28,11 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const WARM_TIMEOUT: Duration = Duration::from_secs(5);
 
 static SHARED_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// One client per distinct proxy URL (ADR-0049 D14): reusing the client keeps
+/// its keep-alive connection pool across turns instead of rebuilding a fresh
+/// pool on every materialization.
+static PROXY_CLIENTS: OnceLock<Mutex<HashMap<String, reqwest::Client>>> = OnceLock::new();
 
 /// Returns the process-wide shared HTTP client (cheap `Arc` clone; all
 /// handles share one connection pool).
@@ -62,12 +68,21 @@ pub fn client_for_endpoint(proxy: Option<&str>) -> Result<reqwest::Client, Provi
     let Some(proxy) = proxy.map(str::trim).filter(|p| !p.is_empty()) else {
         return Ok(shared_client());
     };
-    Ok(reqwest::Client::builder()
+    let cache = PROXY_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = guard.get(proxy) {
+            return Ok(client.clone());
+        }
+    }
+    let client = reqwest::Client::builder()
         .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .tcp_nodelay(true)
         .proxy(reqwest::Proxy::all(proxy)?)
-        .build()?)
+        .build()?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(guard.entry(proxy.to_string()).or_insert(client).clone())
 }
 
 /// Outcome of one warm probe against a provider base URL.
@@ -321,7 +336,6 @@ mod tests {
                 keyring_ref: None,
                 capabilities: vec![],
                 is_master: true,
-                fallback_order: None,
                 params: serde_json::json!({ "settings": { "enabled": true } }),
                 created_at: 1,
                 updated_at: 1,

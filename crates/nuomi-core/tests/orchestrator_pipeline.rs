@@ -82,7 +82,6 @@ async fn pipeline_runs_three_roles_end_to_end_with_whiteboard_and_events() {
         roles,
         team,
         model: "test-model".into(),
-        models: std::collections::HashMap::new(),
         workspace_id: None,
         cli_handles: std::collections::HashMap::new(),
     };
@@ -92,7 +91,10 @@ async fn pipeline_runs_three_roles_end_to_end_with_whiteboard_and_events() {
     resolver = resolver
         .with("p1", llm1.clone() as Arc<dyn LlmProvider>)
         .with("p2", llm2.clone() as Arc<dyn LlmProvider>)
-        .with("p3", llm3.clone() as Arc<dyn LlmProvider>);
+        .with("p3", llm3.clone() as Arc<dyn LlmProvider>)
+        .with_model("p1", "m1")
+        .with_model("p2", "m2")
+        .with_model("p3", "m3");
 
     let wb = WhiteBoardService::new(db_path.clone());
     let outcome = PipelineExecutor::run(&input, &resolver, &wb)
@@ -212,13 +214,14 @@ async fn pipeline_passes_cli_resume_handle_and_collects_reported_session() {
         roles: vec![cli_member.clone()],
         team,
         model: "m".into(),
-        models: std::collections::HashMap::new(),
         workspace_id: None,
         cli_handles: handles,
     };
 
-    let resolver =
-        ProviderResolver::new(llm.clone() as Arc<dyn LlmProvider>).with("p1", llm.clone());
+    // ADR-0049 D1: `agent_profile_id` is authoritative — CLI profiles are
+    // registered in the catalog under their own profile id (not `provider_id`).
+    let resolver = ProviderResolver::new(llm.clone() as Arc<dyn LlmProvider>)
+        .with("prof-1", llm.clone() as Arc<dyn LlmProvider>);
 
     let outcome = PipelineExecutor::run(&input, &resolver, &wb)
         .await

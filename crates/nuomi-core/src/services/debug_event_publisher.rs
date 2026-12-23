@@ -21,10 +21,19 @@ pub async fn emit_materialized(
     bus: &EventBus,
     db_path: &Arc<str>,
     session_id: &str,
-    provider_id: &str,
+    provider_key: &str,
+    model: &str,
+    binding_source: &str,
 ) -> CoreResult<()> {
+    // ADR-0049 D13: carry the real catalog key (ProviderConfig id or
+    // AgentProfile id), the wire model, and where the binding came from.
+    // `providerId` used to be the protocol tag (`openai_compatible`) because
+    // it was taken from `LlmProvider::id()`.
     let payload = json!({
-        "providerId": provider_id,
+        "providerId": provider_key,
+        "providerConfigId": provider_key,
+        "model": model,
+        "bindingSource": binding_source,
         "source": "db",
     });
     emit(bus, db_path, session_id, "provider.materialized", payload).await
@@ -45,6 +54,25 @@ pub async fn emit_role_applied(
         "toolAllowlist": overlay.tool_allowlist,
     });
     emit(bus, db_path, session_id, "role.applied", payload).await
+}
+
+/// Emits `provider.param_conflict` — an explicit sampling override (Role
+/// temperature) suppressed the configured per-model reasoning level
+/// (ADR-0049 D7/Q2: the priority stays, the suppression becomes visible).
+pub async fn emit_param_conflict(
+    bus: &EventBus,
+    db_path: &Arc<str>,
+    session_id: &str,
+    provider_key: &str,
+    model: &str,
+    detail: &str,
+) -> CoreResult<()> {
+    let payload = json!({
+        "providerConfigId": provider_key,
+        "model": model,
+        "reason": detail,
+    });
+    emit(bus, db_path, session_id, "provider.param_conflict", payload).await
 }
 
 /// Emits `provider.env_fallback` — no DB Provider config; falling back to

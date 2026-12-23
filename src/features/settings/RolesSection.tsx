@@ -43,9 +43,10 @@ function BindingBadge({
     label = modelId !== null
       ? t("settings.roles.badgeCliAgentModel", { name: agentName, model: modelId })
       : t("settings.roles.badgeCliAgent", { name: agentName });
-  } else if (role.providerId !== null) {
-    const providerName = providerNames.get(role.providerId) ?? role.providerId;
-    const modelIds = providerModelIds.get(role.providerId) ?? [];
+  } else if ((role.providerIds?.[0] ?? role.providerId) !== null) {
+    const providerId = role.providerIds?.[0] ?? role.providerId ?? "";
+    const providerName = providerNames.get(providerId) ?? providerId;
+    const modelIds = providerModelIds.get(providerId) ?? [];
     // The role's own model pin (params.model_id) is authoritative — it is
     // the value shown in the "Edit Binding" panel. Fall back to the
     // provider's first model only when the role hasn't overridden it, so

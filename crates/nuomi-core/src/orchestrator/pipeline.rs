@@ -41,14 +41,14 @@ impl PipelineExecutor {
 
         for role_id in &input.team.member_role_ids {
             let role = input.require_role(role_id)?;
-            let provider = providers.resolve(role);
+            let provider = providers.resolve(role)?;
 
             let system = role
                 .system_prompt_override
                 .clone()
                 .unwrap_or_else(|| format!("You are {}.", role.name));
             let request = ChatRequest {
-                model: input.model_for(role),
+                model: providers.model_for(&input.model, role)?,
                 system_prompt: Some(system),
                 messages: vec![ChatMessage::user(current.clone())],
                 tools: Vec::new(),
@@ -149,7 +149,6 @@ mod tests {
             roles: vec![role("a")],
             team,
             model: "m".into(),
-            models: std::collections::HashMap::new(),
             workspace_id: None,
             cli_handles: std::collections::HashMap::new(),
         };

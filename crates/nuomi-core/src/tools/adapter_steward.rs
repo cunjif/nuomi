@@ -194,7 +194,7 @@ pub fn steward_error_to_tool_error(error: &StewardError) -> ToolError {
         StewardError::AttachmentInvalid { .. }
         | StewardError::Conflict { .. }
         | StewardError::DevTeamNotReady(_) => ToolError::invalid_arguments(error.to_string()),
-        StewardError::Provider(_) | StewardError::Store(_) => {
+        StewardError::Provider(_) | StewardError::Store(_) | StewardError::Binding(_) => {
             ToolError::new(ToolErrorCode::Unavailable, error.to_string())
         }
         StewardError::Intent(_) => ToolError::internal(error.to_string()),

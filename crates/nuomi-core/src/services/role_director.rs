@@ -143,13 +143,15 @@ pub async fn generate_role(
         .cloned()
         .ok_or(RoleDirectorError::NoBinding)?;
     // The bound binding's resolved model id (provider default_model /
-    // first model, or the CLI profile's pinned model_id); the dialect tag
-    // only when nothing is knowable (CLI bindings ignore the field).
-    let model = materialized
-        .models
-        .get(target_id)
-        .cloned()
-        .unwrap_or_else(|| provider.id().to_string());
+    // first model, or the CLI profile's pinned model_id). ADR-0049 D3: an
+    // HTTP provider with no configured model is a missing binding — never
+    // send the protocol tag as a model id; CLI agents ignore the field, so
+    // their profile id is display-only.
+    let model = match materialized.models.get(target_id).cloned() {
+        Some(model) => model,
+        None if provider.is_cli_agent() => target_id.to_string(),
+        None => return Err(RoleDirectorError::NoBinding),
+    };
 
     let request = ChatRequest::simple(
         &model,

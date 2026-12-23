@@ -33,6 +33,9 @@ pub enum OptimizeError {
     /// Distinct from `Failed` so the generic failure toast never masks the
     /// actionable setup guidance.
     StewardUnbound,
+    /// The steward's provider binding is unusable (ADR-0049 D2) — keeps the
+    /// stable `role.binding_*` code through to IPC.
+    Binding(crate::services::role_binding::BindingError),
 }
 
 impl std::fmt::Display for OptimizeError {
@@ -41,6 +44,7 @@ impl std::fmt::Display for OptimizeError {
             Self::Timeout => write!(f, "提示词优化超时，请重试"),
             Self::Failed(msg) => write!(f, "提示词优化失败：{msg}"),
             Self::StewardUnbound => write!(f, "管家未绑定模型服务，请先在设置中绑定"),
+            Self::Binding(err) => write!(f, "管家 Provider 绑定不可用：{err}"),
         }
     }
 }
@@ -79,7 +83,10 @@ pub async fn optimize_prompt(
 
     let binding = resolve_steward_binding(&db_path, secrets)
         .await
-        .map_err(|e| OptimizeError::Failed(e.to_string()))?
+        .map_err(|e| match e {
+            crate::steward::StewardError::Binding(err) => OptimizeError::Binding(err),
+            other => OptimizeError::Failed(other.to_string()),
+        })?
         .ok_or_else(|| OptimizeError::Failed("管家未绑定模型服务，请先在设置中绑定".into()))?;
 
     optimize_with_provider(binding.provider, &binding.model, draft, OPTIMIZE_TIMEOUT).await

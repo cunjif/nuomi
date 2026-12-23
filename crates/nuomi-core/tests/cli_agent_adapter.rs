@@ -130,7 +130,6 @@ async fn cli_agent_joins_pipeline_team_end_to_end() {
         roles,
         team,
         model: "test-model".into(),
-        models: std::collections::HashMap::new(),
         workspace_id: None,
         cli_handles: std::collections::HashMap::new(),
     };
@@ -151,7 +150,8 @@ async fn cli_agent_joins_pipeline_team_end_to_end() {
                 vec![FakeLlm::response("spec ready")],
             )) as Arc<dyn LlmProvider>,
         )
-        .with("cli-stage", Arc::new(client) as Arc<dyn LlmProvider>);
+        .with("cli-stage", Arc::new(client) as Arc<dyn LlmProvider>)
+        .with_model("p-fake", "test-model");
 
     let wb = WhiteBoardService::new(db_path.clone());
     let outcome = timeout(

@@ -40,6 +40,9 @@ pub enum CoreError {
 
     #[error("lsp error: {0}")]
     Lsp(#[from] crate::lsp::LspError),
+
+    #[error("role binding error: {0}")]
+    Binding(#[from] crate::services::role_binding::BindingError),
 }
 
 /// Convenience result alias used across the crate.

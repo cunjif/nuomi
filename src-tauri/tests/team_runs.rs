@@ -99,7 +99,7 @@ async fn roles_and_teams_crud_roundtrip_with_member_validation() {
         RoleInput {
             system_prompt_override: None,
             temperature: None,
-            ..role_input("coder", json!({ "agent_profile_id": "later" }))
+            ..role_input("coder", json!({ "note": "later" }))
         },
     )
     .await
@@ -107,7 +107,7 @@ async fn roles_and_teams_crud_roundtrip_with_member_validation() {
     assert_eq!(r1b.id, r1.id);
     assert_eq!(r1b.created_at, r1.created_at);
     assert_eq!(r1b.system_prompt_override, None);
-    assert_eq!(r1b.params["agent_profile_id"], "later");
+    assert_eq!(r1b.params["note"], "later");
 
     let listed = commands::impl_list_roles(&state).await.unwrap();
     assert!(listed.iter().any(|r| r.id == r1.id));
@@ -594,8 +594,13 @@ fn env_keyed_provider(id: &str, name: &str, base_url: &str, master: bool) -> Pro
         keyring_ref: None,
         capabilities: vec![],
         is_master: master,
-        fallback_order: None,
-        params: json!({}),
+        // ADR-0049 D2/D3: a provider without a configured model is a hard
+        // `NoModel` binding error, so the fixture declares one model.
+        params: json!({
+            "settings": {
+                "models": [{ "id": "gpt-4o-mini", "capabilities": ["reasoning"] }]
+            }
+        }),
         created_at: 1,
         updated_at: 1,
     }

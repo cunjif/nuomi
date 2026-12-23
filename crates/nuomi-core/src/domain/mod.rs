@@ -13,7 +13,7 @@ pub use boot_health::{
     BootAttempt, HealthReport, CRASH_THRESHOLD,
 };
 pub use entities::{
-    AgentProfile, AgentRefKind, Approval, ApprovalDecision, Attachment, AttachmentKind,
+    AgentProfile, AgentRefKind, Approval, ApprovalDecision, Attachment, AttachmentKind, AuthMode,
     AutoRemember, B1Config, Capability, CliFlavor, ConversationKind, ConversationParticipant,
     EventRecord, EventRollback, EvolutionSettings, GrantKind, GrantStatus, Integration,
     IntegrationKind, MemoryAudience, MemoryEntry, MemoryGrant, MemoryPolicy, MemoryReader,

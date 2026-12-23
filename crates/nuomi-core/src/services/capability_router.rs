@@ -166,17 +166,73 @@ fn binding_score(
     rules: &RoutingRules,
     providers: &[ProviderConfig],
 ) -> Option<f64> {
-    let mut ids = role.provider_ids.clone();
-    if let Some(legacy) = role.provider_id.as_ref() {
-        if !ids.contains(legacy) {
-            ids.push(legacy.clone());
+    // ADR-0049 D1/D5/D8: mirror the runtime resolution order — the FIRST
+    // available candidate in `provider_ids` order wins (not the max-priority
+    // bound provider), disabled providers never score, and capability
+    // coverage is judged on the model that candidate resolves to (not the
+    // provider union). The runtime enforces the role's full
+    // `required_capabilities`, so check the union of request + role caps.
+    if crate::services::role_binding::read_agent_profile_id(role).is_some() {
+        // CLI-agent bindings carry no provider capability metadata and skip
+        // the runtime capability check; treat as available with a neutral
+        // score so provider-backed roles with a priority win ties.
+        return Some(0.0);
+    }
+    let mut check_required: Vec<Capability> = role.required_capabilities.clone();
+    for cap in required {
+        if !check_required.contains(cap) {
+            check_required.push(*cap);
         }
     }
-    ids.into_iter()
-        .filter_map(|pid| providers.iter().find(|p| p.id == pid))
-        .filter(|p| p.covers(required))
-        .map(|p| provider_score(p, required, rules))
-        .max_by(|a, b| a.total_cmp(b))
+    let pinned = crate::services::role_binding::read_model_id(role);
+    for pid in crate::services::role_binding::candidate_provider_ids(role) {
+        let Some(provider) = providers.iter().find(|p| p.id == pid) else {
+            continue;
+        };
+        if provider.enabled_setting()
+            && binding_covers(provider, pinned.as_deref(), &check_required)
+        {
+            return Some(provider_score(provider, &check_required, rules));
+        }
+    }
+    None
+}
+
+/// True when the binding as it will execute covers `required` (ADR-0049 D8):
+/// for a provider with a declared model list, the pinned (or resolved
+/// default) model's own capabilities; providers without a model list
+/// (free-form / legacy) keep the provider-wide union as a ranking proxy.
+fn binding_covers(
+    provider: &ProviderConfig,
+    pinned_model: Option<&str>,
+    required: &[Capability],
+) -> bool {
+    let settings = crate::domain::entities::ProviderSettings::from_params(&provider.params);
+    if settings.models.is_empty() {
+        return provider.covers(required);
+    }
+    let model = match pinned_model {
+        Some(pin) => pin.to_string(),
+        None => match settings.resolve_model() {
+            Some(model) => model,
+            None => return false,
+        },
+    };
+    provider.model_covers(&model, required)
+}
+
+/// True when the provider can serve `required` with some model it declares
+/// (used for temp-role creation, which pins that model). Free-form providers
+/// (no model list) keep the provider-wide union as a proxy.
+fn provider_has_covering_model(provider: &ProviderConfig, required: &[Capability]) -> bool {
+    let settings = crate::domain::entities::ProviderSettings::from_params(&provider.params);
+    if settings.models.is_empty() {
+        return provider.covers(required);
+    }
+    settings
+        .models
+        .iter()
+        .any(|m| provider.model_covers(&m.id, required))
 }
 
 /// Ranking score of one provider for `required`.
@@ -204,9 +260,12 @@ fn pick_provider<'a>(
     rules: &RoutingRules,
     providers: &'a [ProviderConfig],
 ) -> Option<&'a ProviderConfig> {
+    // Temp-role creation may pin a covering model (see temp_role_params), so
+    // a provider qualifies when *any* of its declared models covers the
+    // request; free-form providers (no model list) keep the union proxy.
     let covering: Vec<&ProviderConfig> = providers
         .iter()
-        .filter(|p| p.enabled_setting() && p.covers(required))
+        .filter(|p| p.enabled_setting() && provider_has_covering_model(p, required))
         .collect();
     if covering.is_empty() {
         return None;
@@ -244,9 +303,16 @@ fn create_temp_role(
 ) -> Result<Role, RoutingError> {
     let id = new_id();
     let caps_label: Vec<&str> = required.iter().map(|c| c.as_str()).collect();
+    // Suffix from the *tail* of the id: the leading characters of a
+    // time-ordered id collide for two temp roles created within the same
+    // millisecond (UNIQUE roles.name).
+    let suffix: String = id
+        .chars()
+        .skip(id.chars().count().saturating_sub(8))
+        .collect();
     let role = Role {
         id: id.clone(),
-        name: format!("temp-{}-{}", caps_label.join("-"), &id[..8.min(id.len())]),
+        name: format!("temp-{}-{}", caps_label.join("-"), suffix),
         provider_id: Some(provider.id.clone()),
         provider_ids: vec![provider.id.clone()],
         system_prompt_override: Some(format!(
@@ -258,7 +324,7 @@ given task directly and concisely.",
         required_capabilities: required.to_vec(),
         temperature: None,
         max_tokens: None,
-        params: serde_json::json!({ "description": "capability-router temp role" }),
+        params: temp_role_params(provider, required),
         builtin: false,
         generated: false,
         ephemeral: true,
@@ -268,6 +334,26 @@ given task directly and concisely.",
     };
     repos::roles::insert(conn, &role)?;
     Ok(role)
+}
+
+/// Params for an ephemeral temp role: ADR-0049 D8 requires the resolved model
+/// to cover `required`, so when the provider declares a model list pin the
+/// first covering model (without a pin the runtime would resolve the default
+/// model and may fail `CapabilityMismatch`). Free-form providers keep no pin.
+fn temp_role_params(provider: &ProviderConfig, required: &[Capability]) -> serde_json::Value {
+    let mut params = serde_json::json!({ "description": "capability-router temp role" });
+    let settings = crate::domain::entities::ProviderSettings::from_params(&provider.params);
+    let pin = settings
+        .models
+        .iter()
+        .map(|m| m.id.clone())
+        .find(|id| provider.model_covers(id, required));
+    if let Some(model) = pin {
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("model_id".into(), serde_json::json!(model));
+        }
+    }
+    params
 }
 
 /// Removes one temp role by id — but only when it really is ephemeral.
@@ -390,7 +476,6 @@ mod tests {
             keyring_ref: None,
             capabilities: vec![],
             is_master: false,
-            fallback_order: None,
             params: settings.into_params(serde_json::json!({})),
             created_at: 1,
             updated_at: 1,
@@ -642,6 +727,92 @@ mod tests {
         let (_dir, conn) = db();
         let err =
             route_catalog(&conn, &request(&[]), &RoutingRules::default(), &[], &[]).unwrap_err();
+        assert!(matches!(err, RoutingError::NoCapability(_)));
+    }
+
+    #[test]
+    fn model_level_capability_routing_and_temp_role_pin() {
+        let (_dir, conn) = db();
+        let settings = ProviderSettings {
+            models: vec![
+                crate::domain::ModelEntry::with_caps("text", &[Capability::Reasoning]),
+                crate::domain::ModelEntry::with_caps(
+                    "vision",
+                    &[Capability::Reasoning, Capability::Image],
+                ),
+            ],
+            priority: Some(5.0),
+            ..ProviderSettings::default()
+        };
+        let mixed = ProviderConfig {
+            id: "mixed".into(),
+            name: "mixed".into(),
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: "http://x".into(),
+            keyring_ref: None,
+            capabilities: vec![],
+            is_master: false,
+            params: settings.into_params(serde_json::json!({})),
+            created_at: 1,
+            updated_at: 1,
+        };
+        let providers = vec![mixed];
+        persist(&conn, &providers);
+
+        // Unpinned role resolves the text default → cannot cover image.
+        let text_role = role(
+            "text-role",
+            "text-role",
+            &[Capability::Reasoning, Capability::Image],
+            vec!["mixed".into()],
+        );
+        // §1 skips it and routing falls through to a covering temp role.
+        let outcome = route_catalog(
+            &conn,
+            &request(&[Capability::Image]),
+            &RoutingRules::default(),
+            &providers,
+            &[text_role],
+        )
+        .unwrap();
+        assert!(outcome.created_temp);
+        assert_eq!(outcome.role.params["model_id"], "vision");
+
+        // Pinning the vision model lets the same role cover image.
+        let mut pinned = role(
+            "vision-role",
+            "vision-role",
+            &[Capability::Reasoning, Capability::Image],
+            vec!["mixed".into()],
+        );
+        pinned.params = serde_json::json!({ "model_id": "vision" });
+        let outcome = route_catalog(
+            &conn,
+            &request(&[Capability::Image]),
+            &RoutingRules::default(),
+            &providers,
+            &[pinned],
+        )
+        .unwrap();
+        assert_eq!(outcome.role.id, "vision-role");
+        assert!(!outcome.created_temp);
+
+        // A provider with no covering model at all remains unroutable.
+        let text_only = provider(
+            "text-only",
+            "text-only",
+            &[Capability::Reasoning],
+            5.0,
+            "http://x",
+        );
+        let err = route_catalog(
+            &conn,
+            &request(&[Capability::Image]),
+            &RoutingRules::default(),
+            &[text_only],
+            &[],
+        )
+        .unwrap_err();
         assert!(matches!(err, RoutingError::NoCapability(_)));
     }
 }

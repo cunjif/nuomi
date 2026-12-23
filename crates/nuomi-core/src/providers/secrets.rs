@@ -84,12 +84,20 @@ impl SecretStore for MemorySecretStore {
 /// `NUOMI_PROVIDER_<ID>_API_KEY` environment fallback. A provider whose key
 /// cannot be found is unusable and the caller skips it with a warning.
 ///
+/// Keyless endpoints (`settings.auth_mode = none`, ADR-0049 D4) resolve to an
+/// empty key so local Ollama / vLLM / LM Studio endpoints still materialize.
+///
 /// Shared by provider materialization (team runs, steward) and memory
 /// embedding resolution (ADR-0044) so the naming convention lives once.
 pub(crate) async fn resolve_api_key(
     secrets: &std::sync::Arc<dyn SecretStore>,
     config: &crate::domain::ProviderConfig,
 ) -> Option<String> {
+    if crate::domain::entities::ProviderSettings::from_params(&config.params).auth_mode
+        == crate::domain::entities::AuthMode::None
+    {
+        return Some(String::new());
+    }
     if let Some(reference) = config.keyring_ref.as_deref() {
         if let Ok(key) = secrets.get(reference).await {
             return Some(key);

@@ -26,11 +26,7 @@ function provider(overrides: Partial<ProviderDto>): ProviderDto {
       temperature: 0.7,
       topP: 1,
       maxTokens: null,
-      timeoutSecs: null,
-      retry: null,
-      maxConcurrency: null,
       priority: 5,
-      roles: ["code"],
       enabled: true,
     },
     ...overrides,
@@ -98,7 +94,7 @@ describe("ProvidersSection", () => {
       name: "alpha renamed",
       protocol: "open_ai_compatible",
       baseUrl: "https://api.alpha.test/v1",
-      settings: expect.objectContaining({ defaultModel: "model-a", roles: ["code"] }),
+      settings: expect.objectContaining({ defaultModel: "model-a", enabled: true, authMode: "bearer" }),
     });
   });
 

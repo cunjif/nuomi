@@ -1215,3 +1215,306 @@ async fn get_conversation_exposes_bound_work_directory_id() {
         .unwrap();
     assert_eq!(dto2.work_directory_id, None);
 }
+
+#[tokio::test]
+async fn role_upsert_merges_params_and_rejects_silent_unbind_and_bad_pin() {
+    let (state, _dir) = boot(vec![]).await;
+    commands::impl_upsert_provider(
+        &state,
+        provider_input(None, vec![commands::CapabilityDto::Reasoning]),
+    )
+    .await
+    .unwrap();
+    let pid = commands::impl_list_providers(&state).await.unwrap()[0]
+        .id
+        .clone();
+
+    // Bound role with an unknown params key (must survive every edit merge).
+    let role = commands::impl_upsert_role(
+        &state,
+        commands::RoleInput {
+            name: "keeper".into(),
+            provider_id: Some(pid.clone()),
+            provider_ids: vec![pid.clone()],
+            system_prompt_override: Some("You are keeper.".into()),
+            tool_allowlist: vec![],
+            required_capabilities: vec![commands::CapabilityDto::Reasoning],
+            temperature: None,
+            max_tokens: None,
+            params: serde_json::json!({ "description": "keep me" }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(role.provider_ids, vec![pid.clone()]);
+
+    // ADR-0049 D10: a same-name "create" (no binding info, no clear marker)
+    // must not silently unbind the existing bound role.
+    let err = commands::impl_upsert_role(
+        &state,
+        commands::RoleInput {
+            name: "keeper".into(),
+            provider_id: None,
+            provider_ids: vec![],
+            system_prompt_override: Some("You are keeper.".into()),
+            tool_allowlist: vec![],
+            required_capabilities: vec![commands::CapabilityDto::Reasoning],
+            temperature: None,
+            max_tokens: None,
+            params: serde_json::json!({}),
+        },
+    )
+    .await
+    .expect_err("must refuse silent unbind");
+    assert_eq!(ipc_code(&err), "role.name_conflict");
+
+    // ADR-0049 D9: a pin to a model the provider does not expose is rejected
+    // at write time instead of failing on the wire.
+    let err = commands::impl_upsert_role(
+        &state,
+        commands::RoleInput {
+            name: "pinner".into(),
+            provider_id: Some(pid.clone()),
+            provider_ids: vec![pid.clone()],
+            system_prompt_override: None,
+            tool_allowlist: vec![],
+            required_capabilities: vec![],
+            temperature: None,
+            max_tokens: None,
+            params: serde_json::json!({ "model_id": "ghost-model" }),
+        },
+    )
+    .await
+    .expect_err("must reject unlisted model pin");
+    assert_eq!(ipc_code(&err), "role.binding_model_not_found");
+
+    // An explicit unbind (clear marker) still works, and unknown params keys
+    // survive the merge (ADR-0049 D10).
+    let updated = commands::impl_upsert_role(
+        &state,
+        commands::RoleInput {
+            name: "keeper".into(),
+            provider_id: None,
+            provider_ids: vec![],
+            system_prompt_override: Some("You are keeper.".into()),
+            tool_allowlist: vec![],
+            required_capabilities: vec![],
+            temperature: None,
+            max_tokens: None,
+            params: serde_json::json!({ "agent_profile_id": null, "model_id": null }),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(updated.provider_id.is_none());
+    assert!(updated.provider_ids.is_empty());
+    assert_eq!(updated.params["description"], "keep me");
+    assert!(updated.params.get("agent_profile_id").is_none());
+}
+
+#[tokio::test]
+async fn role_write_validation_checks_the_resolved_model_not_the_union() {
+    let (state, _dir) = boot(vec![]).await;
+    // Provider declares a text model first and a vision model second; an
+    // unpinned role resolves the first model, not the provider union.
+    let mut input = provider_input(None, vec![]);
+    input.settings.models = vec![
+        commands::ModelEntryDto {
+            id: "text".into(),
+            capabilities: vec![commands::CapabilityDto::Reasoning],
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            reasoning_effort: None,
+        },
+        commands::ModelEntryDto {
+            id: "vision".into(),
+            capabilities: vec![
+                commands::CapabilityDto::Reasoning,
+                commands::CapabilityDto::Image,
+            ],
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            reasoning_effort: None,
+        },
+    ];
+    commands::impl_upsert_provider(&state, input).await.unwrap();
+    let pid = commands::impl_list_providers(&state).await.unwrap()[0]
+        .id
+        .clone();
+
+    let role = |params: serde_json::Value| commands::RoleInput {
+        name: "viewer".into(),
+        provider_id: Some(pid.clone()),
+        provider_ids: vec![pid.clone()],
+        system_prompt_override: None,
+        tool_allowlist: vec![],
+        required_capabilities: vec![commands::CapabilityDto::Image],
+        temperature: None,
+        max_tokens: None,
+        params,
+    };
+
+    // ADR-0049 D8: unpinned → resolved text model lacks image (union has it).
+    let err = commands::impl_upsert_role(&state, role(serde_json::json!({})))
+        .await
+        .expect_err("text model lacks image");
+    assert_eq!(ipc_code(&err), "role.capability_mismatch");
+
+    // Pinning the vision model passes.
+    let ok = commands::impl_upsert_role(&state, role(serde_json::json!({ "model_id": "vision" })))
+        .await
+        .unwrap();
+    assert_eq!(ok.params["model_id"], "vision");
+
+    // ADR-0049 D9: saving a provider whose default_model is not in its model
+    // list is rejected up front (before any secret/DB write).
+    let mut stale = provider_input(Some(pid.clone()), vec![commands::CapabilityDto::Reasoning]);
+    stale.settings.default_model = Some("gone".into());
+    let err = commands::impl_upsert_provider(&state, stale)
+        .await
+        .expect_err("stale default model must be rejected at save");
+    assert_eq!(ipc_code(&err), "provider.default_model_not_found");
+
+    // A legacy row that already carries a stale default_model still fails
+    // every unpinned role binding with role.binding_no_model (never silently
+    // switched to another model).
+    {
+        let db = nuomi_core::store::Db::open(&state.db_path).unwrap();
+        db.0.execute(
+            "UPDATE provider_configs SET params_json = ?1 WHERE id = ?2",
+            rusqlite::params![
+                r#"{"settings":{"default_model":"gone","models":[{"id":"text","capabilities":["reasoning"]}]}}"#,
+                &pid
+            ],
+        )
+        .unwrap();
+    }
+    let mut unpinned = role(serde_json::json!({}));
+    unpinned.required_capabilities = vec![commands::CapabilityDto::Reasoning];
+    let err = commands::impl_upsert_role(&state, unpinned)
+        .await
+        .expect_err("stale default model");
+    assert_eq!(ipc_code(&err), "role.binding_no_model");
+}
+
+#[tokio::test]
+async fn role_binding_write_validation_mirrors_first_available_resolver() {
+    let (state, _dir) = boot(vec![]).await;
+    // `ok`: one reasoning-capable default model.
+    let mut ok = provider_input(None, vec![commands::CapabilityDto::Reasoning]);
+    ok.name = "ok".into();
+    commands::impl_upsert_provider(&state, ok).await.unwrap();
+    // `empty`: no model list and no default model (unpinned resolution fails).
+    let mut empty = provider_input(None, vec![]);
+    empty.name = "empty".into();
+    empty.settings.models = vec![];
+    commands::impl_upsert_provider(&state, empty).await.unwrap();
+    let providers = commands::impl_list_providers(&state).await.unwrap();
+    let p_ok = providers
+        .iter()
+        .find(|p| p.name == "ok")
+        .unwrap()
+        .id
+        .clone();
+    let p_empty = providers
+        .iter()
+        .find(|p| p.name == "empty")
+        .unwrap()
+        .id
+        .clone();
+
+    let input = |ids: Vec<String>| commands::RoleInput {
+        name: "multi".into(),
+        provider_id: ids.first().cloned(),
+        provider_ids: ids,
+        system_prompt_override: None,
+        tool_allowlist: vec![],
+        required_capabilities: vec![commands::CapabilityDto::Reasoning],
+        temperature: None,
+        max_tokens: None,
+        params: serde_json::json!({}),
+    };
+
+    // [ok, empty]: the first candidate resolves → accepted even though the
+    // second candidate has no usable model.
+    let saved = commands::impl_upsert_role(&state, input(vec![p_ok.clone(), p_empty.clone()]))
+        .await
+        .unwrap();
+    assert_eq!(saved.provider_ids, vec![p_ok.clone(), p_empty.clone()]);
+
+    // [empty, ok]: the first fails NoModel, the second resolves → still
+    // accepted (matches the runtime resolver's candidate fallback).
+    commands::impl_upsert_role(&state, input(vec![p_empty.clone(), p_ok.clone()]))
+        .await
+        .unwrap();
+
+    // [empty, deleted]: every candidate fails → report the first failure.
+    let err = commands::impl_upsert_role(
+        &state,
+        input(vec![p_empty.clone(), "ghost-provider".into()]),
+    )
+    .await
+    .expect_err("all candidates fail");
+    assert_eq!(ipc_code(&err), "role.binding_no_model");
+}
+
+#[tokio::test]
+async fn provider_keyring_migration_moves_legacy_ref_after_db_write() {
+    use nuomi_core::providers::SecretStore;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    let secrets = std::sync::Arc::new(nuomi_core::providers::MemorySecretStore::default());
+    let state = AppState::boot_with_secrets(
+        db,
+        ProviderSource::Fake(vec![]),
+        secrets.clone(),
+        dir.path().join("ws"),
+    )
+    .await
+    .unwrap();
+    commands::impl_upsert_provider(
+        &state,
+        provider_input(None, vec![commands::CapabilityDto::Reasoning]),
+    )
+    .await
+    .unwrap();
+    let pid = commands::impl_list_providers(&state).await.unwrap()[0]
+        .id
+        .clone();
+
+    // Simulate a legacy row: keyring_ref = provider/{name}, secret under it.
+    {
+        let dbc = nuomi_core::store::Db::open(&state.db_path).unwrap();
+        dbc.0
+            .execute(
+                "UPDATE provider_configs SET keyring_ref = ?1 WHERE id = ?2",
+                rusqlite::params!["provider/vision-main", &pid],
+            )
+            .unwrap();
+    }
+    secrets
+        .set("provider/vision-main", "sk-legacy")
+        .await
+        .unwrap();
+    let _ = secrets.delete(&format!("provider/{pid}")).await;
+
+    // Saving without a new key migrates the ref to provider/{id} and deletes
+    // the legacy secret only after the DB row points at the new ref.
+    let mut input = provider_input(Some(pid.clone()), vec![commands::CapabilityDto::Reasoning]);
+    input.api_key = None;
+    commands::impl_upsert_provider(&state, input).await.unwrap();
+
+    let dbc = nuomi_core::store::Db::open(&state.db_path).unwrap();
+    let row = nuomi_core::store::repos::providers::get_provider(&dbc.0, &pid).unwrap();
+    assert_eq!(row.keyring_ref, Some(format!("provider/{pid}")));
+    assert_eq!(
+        secrets.get(&format!("provider/{pid}")).await.unwrap(),
+        "sk-legacy"
+    );
+    assert!(
+        secrets.get("provider/vision-main").await.is_err(),
+        "legacy secret must be deleted after the DB write"
+    );
+}

@@ -171,12 +171,19 @@ async fn plan_formation(
 
     let catalog = read_catalog(db_path.clone()).await?;
     // The planner model: the default endpoint's resolved model id
-    // (settings.default_model > first configured model); the dialect tag
-    // only when the provider has no models configured.
-    let planner_model = materialized
-        .default_model
-        .clone()
-        .unwrap_or_else(|| planner.id().to_string());
+    // (settings.default_model > first configured model). ADR-0049 D3: an HTTP
+    // provider with no resolvable model is a missing binding — never send the
+    // protocol tag (`openai_compatible`) as a model id.
+    let Some(planner_model) = materialized.default_model.clone() else {
+        return Err(OrchestratorError::Binding(
+            crate::services::role_binding::BindingError::NoModel(
+                materialized
+                    .default_key
+                    .clone()
+                    .unwrap_or_else(|| "default".into()),
+            ),
+        ));
+    };
     let request = ChatRequest::simple(
         &planner_model,
         PLANNER_SYSTEM_PROMPT,
@@ -858,7 +865,6 @@ mod tests {
             keyring_ref: Some(format!("kr/{id}")),
             capabilities: vec!["code".into()],
             is_master: false,
-            fallback_order: None,
             params: json!({}),
             created_at: 1,
             updated_at: 1,

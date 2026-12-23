@@ -295,14 +295,16 @@ impl LlmProvider for AnthropicCompatibleClient {
     }
 
     async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
-        let response = self
+        // Keyless endpoints (auth_mode = none, ADR-0049 D4) must not send an
+        // empty `x-api-key` header.
+        let mut builder = self
             .http
             .post(self.endpoint())
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&build_body(request, false))
-            .send()
-            .await?;
+            .header("anthropic-version", "2023-06-01");
+        if !self.api_key.is_empty() {
+            builder = builder.header("x-api-key", &self.api_key);
+        }
+        let response = builder.json(&build_body(request, false)).send().await?;
         let response = ensure_status(response, self.endpoint()).await?;
         let body: Value = response.json().await?;
         parse_response(&body)
@@ -327,13 +329,13 @@ impl LlmProvider for AnthropicCompatibleClient {
                 body: Value,
                 tx: &mut futures::channel::mpsc::Sender<Result<StreamEvent, ProviderError>>,
             ) -> Result<(), ProviderError> {
-                let response = http
+                let mut request = http
                     .post(url.clone())
-                    .header("x-api-key", api_key)
-                    .header("anthropic-version", "2023-06-01")
-                    .json(&body)
-                    .send()
-                    .await?;
+                    .header("anthropic-version", "2023-06-01");
+                if !api_key.is_empty() {
+                    request = request.header("x-api-key", api_key);
+                }
+                let response = request.json(&body).send().await?;
                 let response = ensure_status(response, url).await?;
                 let mut state = ChatResponse::default();
                 let mut emitted = 0usize;

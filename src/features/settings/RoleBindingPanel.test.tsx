@@ -103,7 +103,8 @@ describe("RoleBindingPanel", () => {
         requiredCapabilities: [],
         temperature: 0.3,
         maxTokens: 4096,
-        params: {},
+        // ADR-0049 D10: explicit nulls are the backend's delete markers.
+        params: { agent_profile_id: null, model_id: null, memory: null },
       }),
     );
     expect(onClose).toHaveBeenCalled();
@@ -157,7 +158,44 @@ describe("RoleBindingPanel", () => {
           name: "scribe",
           providerId: null,
           providerIds: [],
-          params: { agent_profile_id: "agent-1" },
+          params: { agent_profile_id: "agent-1", model_id: null, memory: null },
+        }),
+      ),
+    );
+  });
+
+
+  it("edits a legacy providerIds-only role without unbinding and preserves extra candidates", async () => {
+    const existing = role({
+      id: "r4",
+      name: "legacy",
+      providerId: null,
+      providerIds: ["prov-1", "prov-2"],
+    });
+    const upsertRole = vi.fn().mockResolvedValue(ok(existing));
+    injectIpcCommands({
+      listProviders: vi.fn().mockResolvedValue(
+        ok([
+          provider(),
+          provider({ id: "prov-2", name: "gpt-backup" }),
+        ]),
+      ),
+      listAgentProfiles: vi.fn().mockResolvedValue(ok([profile()])),
+      upsertRole,
+    } as never);
+    renderWithProviders(<RoleBindingPanel initialRole={existing} onClose={vi.fn()} />);
+
+    // Provider mode is inferred from providerIds even though providerId is null.
+    await screen.findByLabelText(/^name$/i);
+    fireEvent.change(screen.getByLabelText(/temperature/i), { target: { value: "0.2" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    await waitFor(() =>
+      expect(upsertRole).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "legacy",
+          providerId: "prov-1",
+          providerIds: ["prov-1", "prov-2"],
         }),
       ),
     );

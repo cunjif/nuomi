@@ -202,7 +202,7 @@ pub async fn generate(
             overlay,
             ..
         } => (provider, model, overlay),
-        SingleRoleContext::EnvFallback => {
+        SingleRoleContext::EnvFallback { .. } => {
             tracing::warn!(
                 agent = %agent_display_name,
                 "ai_commit: EnvFallback — no provider available"
@@ -216,13 +216,15 @@ pub async fn generate(
     let is_cli = provider.is_cli_agent();
     let (diff_content, truncated) = apply_cli_argv_budget(diff_content, truncated, is_cli);
 
-    let system_prompt = build_system_prompt(overlay.as_ref());
+    let system_prompt = build_system_prompt(overlay.as_deref());
     let user_prompt = build_user_prompt(&diff_content, &history_samples);
     let mut req = ChatRequest::simple(&model, &system_prompt, &user_prompt);
     if let Some(ref ov) = overlay {
         if let Some(t) = ov.temperature {
             req.temperature = Some(t);
         }
+        // ADR-0049 D6: role max_tokens rides along with temperature.
+        req.max_tokens = ov.max_tokens;
     }
 
     let timeout_ms = timeout_budget(is_cli, context.timeout_override_ms);
@@ -663,6 +665,7 @@ mod tests {
         let overlay = RoleOverlay {
             system_prompt: Some("You are a senior Rust engineer.".into()),
             temperature: None,
+            max_tokens: None,
             tool_allowlist: Vec::new(),
             role_id: None,
             memory_config: None,

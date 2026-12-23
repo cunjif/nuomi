@@ -11,8 +11,8 @@ use crate::store::StoreError;
 pub fn insert_provider(conn: &Connection, p: &ProviderConfig) -> Result<(), StoreError> {
     conn.execute(
         "INSERT INTO provider_configs
-         (id, name, protocol, base_url, keyring_ref, capabilities, is_master, fallback_order, params_json, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         (id, name, protocol, base_url, keyring_ref, capabilities, is_master, params_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             p.id,
             p.name,
@@ -21,7 +21,6 @@ pub fn insert_provider(conn: &Connection, p: &ProviderConfig) -> Result<(), Stor
             p.keyring_ref,
             serde_json::to_string(&p.capabilities)?,
             p.is_master as i64,
-            p.fallback_order,
             serde_json::to_string(&p.params)?,
             p.created_at,
             p.updated_at
@@ -32,7 +31,7 @@ pub fn insert_provider(conn: &Connection, p: &ProviderConfig) -> Result<(), Stor
 
 pub fn list_providers(conn: &Connection) -> Result<Vec<ProviderConfig>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, protocol, base_url, keyring_ref, capabilities, is_master, fallback_order, params_json, created_at, updated_at
+        "SELECT id, name, protocol, base_url, keyring_ref, capabilities, is_master, params_json, created_at, updated_at
          FROM provider_configs ORDER BY created_at ASC",
     )?;
     let rows = stmt.query_map([], row_provider)?;
@@ -46,7 +45,7 @@ pub fn update_provider(conn: &Connection, p: &ProviderConfig) -> Result<(), Stor
     let changed = conn.execute(
         "UPDATE provider_configs
          SET name = ?2, protocol = ?3, base_url = ?4, keyring_ref = ?5, capabilities = ?6,
-             is_master = ?7, fallback_order = ?8, params_json = ?9, updated_at = ?10
+             is_master = ?7, params_json = ?8, updated_at = ?9
          WHERE id = ?1",
         params![
             p.id,
@@ -56,7 +55,6 @@ pub fn update_provider(conn: &Connection, p: &ProviderConfig) -> Result<(), Stor
             p.keyring_ref,
             serde_json::to_string(&p.capabilities)?,
             p.is_master as i64,
-            p.fallback_order,
             serde_json::to_string(&p.params)?,
             p.updated_at
         ],
@@ -80,7 +78,7 @@ pub fn delete_provider(conn: &Connection, id: &str) -> Result<bool, StoreError> 
 
 pub fn get_provider(conn: &Connection, id: &str) -> Result<ProviderConfig, StoreError> {
     conn.query_row(
-        "SELECT id, name, protocol, base_url, keyring_ref, capabilities, is_master, fallback_order, params_json, created_at, updated_at
+        "SELECT id, name, protocol, base_url, keyring_ref, capabilities, is_master, params_json, created_at, updated_at
          FROM provider_configs WHERE id = ?1",
         params![id],
         row_provider,
@@ -109,7 +107,7 @@ fn protocol_from_str(s: &str) -> Option<ProviderProtocol> {
 fn row_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderConfig> {
     let protocol: String = row.get(2)?;
     let capabilities: String = row.get(5)?;
-    let params_json: String = row.get(8)?;
+    let params_json: String = row.get(7)?;
     Ok(ProviderConfig {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -124,10 +122,9 @@ fn row_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderConfig> {
         keyring_ref: row.get(4)?,
         capabilities: crate::store::json_col(0, &capabilities)?,
         is_master: row.get::<_, i64>(6)? != 0,
-        fallback_order: row.get(7)?,
         params: crate::store::json_col(0, &params_json)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 
@@ -151,7 +148,6 @@ mod tests {
             keyring_ref: Some("kr".into()),
             capabilities: vec!["code".into()],
             is_master: true,
-            fallback_order: None,
             params: serde_json::json!({}),
             created_at: 1,
             updated_at: 1,

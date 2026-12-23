@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type {
+  AuthModeDto,
   ModelEntryDto,
   ProviderDto,
   ProviderInput,
@@ -74,13 +75,6 @@ function typeKeyOf(protocol: ProviderProtocolDto, baseUrl = ""): TypeKey {
   return "openai";
 }
 
-function numberOrNull(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return null;
-  const parsed = Number(trimmed);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
 
 interface ProviderFormProps {
   /** `null` creates a new provider; otherwise edits the row in place. */
@@ -111,6 +105,7 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
     useState<readonly ReasoningEffortDto[]>(initialEfforts);
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? "");
   const [proxy, setProxy] = useState(settings?.proxy ?? "");
+  const [authMode, setAuthMode] = useState<AuthModeDto>(settings?.authMode ?? "bearer");
   const [apiKey, setApiKey] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [models, setModels] = useState<ModelEntryDto[]>(() =>
@@ -118,14 +113,8 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
   );
   const [modelInput, setModelInput] = useState("");
   const [defaultModel, setDefaultModel] = useState<string>(settings?.defaultModel ?? "");
-  const [timeoutSecs, setTimeoutSecs] = useState<string>(settings?.timeoutSecs?.toString() ?? "");
-  const [retry, setRetry] = useState<string>(settings?.retry?.toString() ?? "");
-  const [maxConcurrency, setMaxConcurrency] = useState<string>(
-    settings?.maxConcurrency?.toString() ?? "",
-  );
   const [priority, setPriority] = useState<number>(settings?.priority ?? 5);
   const [enabled, setEnabled] = useState<boolean>(settings?.enabled ?? true);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
   // null = closed; "confirm" = ask before deleting; "referenced" = the
   // provider is still bound and deleting will unbind those Roles.
   const [deleteStage, setDeleteStage] = useState<"confirm" | "referenced" | null>(null);
@@ -213,6 +202,13 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
     setTypeKey(next);
     const preset = PRESET_URLS[next];
     if (preset !== undefined && baseUrl.trim().length === 0) setBaseUrl(preset);
+    // Ollama is the canonical keyless local endpoint — default a brand-new
+    // provider to "no key" so it is not silently skipped at materialization
+    // (ADR-0049 D4). Switching a new provider's type back to a hosted protocol
+    // resets the preset so it is not saved keyless by accident.
+    if (provider === null) {
+      setAuthMode(next === "ollama" ? "none" : "bearer");
+    }
     const nextEfforts = reasoningEffortsForPreset(next);
     setSupportedEfforts(nextEfforts);
     setModels((prev) => normalizeModelReasoningEffort(prev, nextEfforts));
@@ -237,11 +233,15 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
 
   function clearCatalog(): void {
     const ids = new Set(catalog ?? []);
+    if (defaultModel.length > 0 && ids.has(defaultModel)) setDefaultModel("");
     setModels((prev) => prev.filter((m) => !ids.has(m.id)));
   }
 
   /** Add/remove a catalog id (picking seeds `reasoning`, like manual adds). */
   function toggleCatalogModel(id: string): void {
+    // ADR-0049 D9: keep defaultModel ∈ models — clearing the default when its
+    // model is removed avoids a stale default that the backend now rejects.
+    if (models.some((m) => m.id === id) && defaultModel === id) setDefaultModel("");
     setModels((prev) =>
       prev.some((m) => m.id === id)
         ? prev.filter((m) => m.id !== id)
@@ -273,17 +273,11 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
             temperature: null,
             topP: null,
             maxTokens: null,
-            timeoutSecs: numberOrNull(timeoutSecs),
-            retry: numberOrNull(retry),
-            maxConcurrency: numberOrNull(maxConcurrency),
             priority,
-            // Role routing moved to the Roles tab (RoleForm bindings); the
-            // stored value is preserved untouched so backend routing and
-            // existing configs survive this edit round-trip.
-            roles: provider?.settings?.roles ?? [],
             proxy: proxyInput,
             supportedReasoningEfforts: [...supportedEfforts],
             enabled,
+            authMode,
           },
         });
       }}
@@ -307,7 +301,10 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
             </span>
           </div>
         </div>
-        <label className="flex items-center gap-1.5 text-ink-muted">
+        <label
+          className="flex items-center gap-1.5 text-ink-muted"
+          title={enabled ? t("provider.enabledOffHint") : undefined}
+        >
           <input
             type="checkbox"
             checked={enabled}
@@ -366,7 +363,20 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
             />
             <span className="text-[10px]">{t("provider.proxyHint")}</span>
           </label>
+          <label className="col-span-2 flex flex-col gap-0.5 text-ink-muted">
+            {t("provider.authMode")}
+            <select
+              value={authMode}
+              onChange={(e) => setAuthMode(e.target.value === "none" ? "none" : "bearer")}
+              className={`${field} w-full bg-surface-overlay text-xs`}
+            >
+              <option value="bearer">{t("provider.authModeBearer")}</option>
+              <option value="none">{t("provider.authModeNone")}</option>
+            </select>
+            <span className="text-[10px]">{t("provider.authModeHint")}</span>
+          </label>
           <div className="col-span-2 flex items-end gap-2">
+            {authMode === "bearer" && (
             <label className="flex flex-1 flex-col gap-0.5 text-ink-muted">
               {t("provider.apiKey")}
               <span className="flex items-center gap-1">
@@ -388,6 +398,7 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
               </span>
               <span className="text-[10px]">{t("provider.apiKeyHint")}</span>
             </label>
+            )}
             <button
               type="button"
               disabled={testMut.isPending || baseUrl.trim().length === 0}
@@ -493,7 +504,11 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
                 model={model}
                 efforts={supportedEfforts}
                 onChange={(next) => setModels(models.map((m, i) => i === idx ? next : m))}
-                onRemove={() => setModels(models.filter((_, i) => i !== idx))}
+                onRemove={() => {
+                  const removed = models[idx];
+                  setModels(models.filter((_, i) => i !== idx));
+                  if (removed !== undefined && removed.id === defaultModel) setDefaultModel("");
+                }}
               />
             </li>
           ))}
@@ -528,52 +543,6 @@ export function ProviderForm({ provider, onDone, onTested, onDeleted }: Provider
           </select>
         </label>
       </fieldset>
-
-      {/* Advanced (collapsible) */}
-      <div className="sketch-card p-2">
-        <button
-          type="button"
-          aria-expanded={advancedOpen}
-          onClick={() => setAdvancedOpen((o) => !o)}
-          className="font-medium text-ink-muted hover:text-ink focus-visible:ring-2 focus-visible:ring-ink-accent"
-        >
-          {advancedOpen ? "▾" : "▸"} {t("provider.advanced")}
-        </button>
-        {advancedOpen && (
-          <div className="grid grid-cols-2 gap-x-3 gap-y-2 pt-2">
-            <label className="flex flex-col gap-0.5 text-ink-muted">
-              {t("provider.timeoutSecs")}
-              <input
-                type="number"
-                min={1}
-                value={timeoutSecs}
-                onChange={(e) => setTimeoutSecs(e.target.value)}
-                className={`${field} w-full bg-surface-overlay text-xs`}
-              />
-            </label>
-            <label className="flex flex-col gap-0.5 text-ink-muted">
-              {t("provider.retry")}
-              <input
-                type="number"
-                min={0}
-                value={retry}
-                onChange={(e) => setRetry(e.target.value)}
-                className={`${field} w-full bg-surface-overlay text-xs`}
-              />
-            </label>
-            <label className="flex flex-col gap-0.5 text-ink-muted">
-              {t("provider.maxConcurrency")}
-              <input
-                type="number"
-                min={1}
-                value={maxConcurrency}
-                onChange={(e) => setMaxConcurrency(e.target.value)}
-                className={`${field} w-full bg-surface-overlay text-xs`}
-              />
-            </label>
-          </div>
-        )}
-      </div>
 
       {/* Routing & priority (role routing lives in the Roles tab) */}
       <fieldset className="sketch-card p-2">

@@ -145,6 +145,8 @@ pub struct StewardLoopInput {
     /// Cache-lineage scope (session lineage root) forwarded to providers
     /// that route their prompt cache by key (ADR-0043).
     pub cache_scope: Option<String>,
+    /// Role-level output cap from the steward role (ADR-0049 D6).
+    pub max_tokens: Option<i64>,
 }
 
 /// The steward's base system prompt (below the SOUL persona, which always
@@ -567,7 +569,7 @@ pub async fn run_with_config(
             tools: tool_defs.clone(),
             temperature,
             top_p: None,
-            max_tokens: None,
+            max_tokens: input.max_tokens,
             reasoning_effort: None,
             skip_model_defaults: false,
             // Ask the endpoint, not the protocol: Anthropic emits explicit
@@ -939,6 +941,7 @@ mod tests {
             attachments: Vec::new(),
             image_parts: Vec::new(),
             cache_scope: None,
+            max_tokens: None,
         }
     }
 

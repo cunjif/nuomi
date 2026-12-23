@@ -167,7 +167,10 @@ pub async fn optimize_session_prompt(
             // failure toast.
             let binding = crate::steward::kernel::resolve_steward_binding(&db_path, secrets)
                 .await
-                .map_err(|e| OptimizeError::Failed(e.to_string()))?
+                .map_err(|e| match e {
+                    crate::steward::StewardError::Binding(err) => OptimizeError::Binding(err),
+                    other => OptimizeError::Failed(other.to_string()),
+                })?
                 .ok_or(OptimizeError::StewardUnbound)?;
             prompt_optimizer::optimize_draft_with_provider(binding.provider, &binding.model, draft)
                 .await

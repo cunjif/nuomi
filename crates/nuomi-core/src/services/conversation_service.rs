@@ -133,10 +133,13 @@ pub fn resolve_default_agent(conn: &Connection) -> Result<Option<ResolvedAgent>,
     Ok(None)
 }
 
-/// A role is "ready" (usable as a Role Agent) when it binds a provider or a
-/// CLI agent profile. Mirrors the frontend `isRoleReady` helper.
+/// A role is "ready" (usable as a Role Agent) when it binds at least one
+/// provider (`provider_ids` — the authoritative list — or the legacy
+/// `provider_id` pin) or a CLI agent profile. Mirrors the frontend
+/// `isRoleReady` helper (ADR-0049 K6).
 pub fn is_role_ready(role: &Role) -> bool {
-    role.provider_id.is_some()
+    !role.provider_ids.is_empty()
+        || role.provider_id.is_some()
         || role
             .params
             .get("agent_profile_id")

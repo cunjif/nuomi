@@ -114,7 +114,9 @@ impl SpeakerSelector for StubSelector {
 fn resolver(per_role: Vec<(String, Arc<FakeLlm>)>, default: Arc<FakeLlm>) -> ProviderResolver {
     let mut r = ProviderResolver::new(default as Arc<dyn LlmProvider>);
     for (id, llm) in per_role {
-        r = r.with(id, llm as Arc<dyn LlmProvider>);
+        r = r
+            .with_model(id.clone(), "m")
+            .with(id, llm as Arc<dyn LlmProvider>);
     }
     r
 }
@@ -149,7 +151,6 @@ async fn handoff_transfers_control_and_syncs_context() {
         roles: vec![alice.clone(), bob.clone(), carol.clone()],
         team: team(&[&alice, &bob, &carol], json!({})),
         model: "m".into(),
-        models: std::collections::HashMap::new(),
         workspace_id: None,
         cli_handles: std::collections::HashMap::new(),
     };
@@ -254,7 +255,6 @@ async fn handoff_to_unknown_target_is_a_clear_error() {
         roles: vec![alice.clone(), bob.clone()],
         team: team(&[&alice, &bob], json!({})),
         model: "m".into(),
-        models: std::collections::HashMap::new(),
         workspace_id: None,
         cli_handles: std::collections::HashMap::new(),
     };
@@ -297,7 +297,6 @@ async fn handoff_loop_beyond_max_hops_is_detected() {
         roles: vec![alice.clone(), bob.clone()],
         team: team(&[&alice, &bob], json!({ "max_hops": 1 })),
         model: "m".into(),
-        models: std::collections::HashMap::new(),
         workspace_id: None,
         cli_handles: std::collections::HashMap::new(),
     };
@@ -343,7 +342,6 @@ async fn same_agent_consecutive_speech_is_capped() {
         roles: vec![a.clone(), b.clone()],
         team: team(&[&a, &b], json!({ "max_consecutive": 1, "max_rounds": 4 })),
         model: "m".into(),
-        models: std::collections::HashMap::new(),
         workspace_id: None,
         cli_handles: std::collections::HashMap::new(),
     };
@@ -380,7 +378,6 @@ async fn max_rounds_exhaustion_terminates() {
         roles: vec![a.clone()],
         team: team(&[&a], json!({ "max_rounds": 3, "max_consecutive": 10 })),
         model: "m".into(),
-        models: std::collections::HashMap::new(),
         workspace_id: None,
         cli_handles: std::collections::HashMap::new(),
     };
@@ -425,7 +422,6 @@ async fn round_robin_baseline_contrast() {
         roles: vec![a.clone(), b.clone(), c.clone()],
         team: team(&[&a, &b, &c], json!({ "max_rounds": 3 })),
         model: "m".into(),
-        models: std::collections::HashMap::new(),
         workspace_id: None,
         cli_handles: std::collections::HashMap::new(),
     };
@@ -472,7 +468,6 @@ async fn delta_bridge_receives_per_agent_deltas() {
         roles: vec![a.clone(), b.clone()],
         team: team(&[&a, &b], json!({ "max_rounds": 2 })),
         model: "m".into(),
-        models: std::collections::HashMap::new(),
         workspace_id: None,
         cli_handles: std::collections::HashMap::new(),
     };

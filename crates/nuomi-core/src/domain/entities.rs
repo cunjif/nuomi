@@ -245,6 +245,20 @@ impl ProviderProtocol {
     }
 }
 
+/// How requests authenticate against the endpoint (ADR-0049 D4).
+///
+/// `Bearer` (default) requires an API key (OS keyring or env fallback) — a
+/// missing key skips the provider at materialization. `None` marks a local /
+/// keyless endpoint (Ollama, vLLM, LM Studio): it materializes with an empty
+/// key instead of being skipped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMode {
+    #[default]
+    Bearer,
+    None,
+}
+
 /// Provider-level model/routing settings, persisted under the `"settings"`
 /// key inside `ProviderConfig::params` (JSON params extension — no schema
 /// change; unknown params keys are preserved).
@@ -263,18 +277,9 @@ pub struct ProviderSettings {
     pub top_p: Option<f64>,
     #[serde(default)]
     pub max_tokens: Option<i64>,
-    #[serde(default)]
-    pub timeout_secs: Option<i64>,
-    #[serde(default)]
-    pub retry: Option<i64>,
-    #[serde(default)]
-    pub max_concurrency: Option<i64>,
     /// Routing weight (0-10); higher wins when the router picks a master.
     #[serde(default)]
     pub priority: Option<f64>,
-    /// Role tags this provider is suited for, e.g. `["code","review"]`.
-    #[serde(default)]
-    pub roles: Vec<String>,
     /// Per-provider local network proxy for ALL endpoint traffic, e.g.
     /// `http://127.0.0.1:7890` (http/https; socks needs the reqwest `socks`
     /// feature). `None`/empty = direct connection via the shared pool.
@@ -286,6 +291,9 @@ pub struct ProviderSettings {
     pub supported_reasoning_efforts: Vec<ReasoningEffort>,
     #[serde(default = "crate::domain::entities::provider_enabled_default")]
     pub enabled: bool,
+    /// Keyless endpoint support (ADR-0049 D4). Missing field → `Bearer`.
+    #[serde(default)]
+    pub auth_mode: AuthMode,
 }
 
 fn provider_enabled_default() -> bool {
@@ -424,6 +432,16 @@ impl ModelEntry {
     }
 }
 
+/// True when `model_id` is still persisted in the legacy plain-string form
+/// inside `params.settings.models` (pre-model-entries rows).
+pub(crate) fn is_legacy_model_id(params: &serde_json::Value, model_id: &str) -> bool {
+    params
+        .get("settings")
+        .and_then(|s| s.get("models"))
+        .and_then(|m| m.as_array())
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(model_id)))
+}
+
 /// Back-compat wire form: old persisted settings stored models as plain id
 /// strings. New shape is the [`ModelEntry`] object; unknown string ids map to
 /// `ModelEntry { capabilities: [reasoning] }` (documented normalization).
@@ -463,14 +481,11 @@ impl Default for ProviderSettings {
             temperature: None,
             top_p: None,
             max_tokens: None,
-            timeout_secs: None,
-            retry: None,
-            max_concurrency: None,
             priority: None,
-            roles: Vec::new(),
             proxy: None,
             supported_reasoning_efforts: Vec::new(),
             enabled: true,
+            auth_mode: AuthMode::Bearer,
         }
     }
 }
@@ -501,10 +516,24 @@ impl ProviderSettings {
     /// `None` means the provider has no usable model id — callers treat
     /// that as "binding incomplete" (guide back to settings) rather than
     /// sending a placeholder model to the wire.
+    /// ADR-0049 D9: a `default_model` that is not listed in `models` is
+    /// treated as unconfigured (`None` → `NoModel` at binding time) — a stale
+    /// id is never silently swapped for another model nor sent on the wire.
     pub fn resolve_model(&self) -> Option<String> {
-        self.default_model
-            .clone()
-            .or_else(|| self.models.first().map(|m| m.id.clone()))
+        // ADR-0049 D9: an empty / whitespace-only default_model is unset, and a
+        // non-empty default not listed in `models` is stale (→ None).
+        if let Some(default) = self
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if self.models.is_empty() || self.models.iter().any(|m| m.id == default) {
+                return Some(default.to_string());
+            }
+            return None;
+        }
+        self.models.first().map(|m| m.id.clone())
     }
 
     /// Extracts the `"settings"` key from a provider `params` object;
@@ -572,8 +601,6 @@ pub struct ProviderConfig {
     /// Capability tags used by master-slave routing, e.g. `["code","fast"]`.
     pub capabilities: Vec<String>,
     pub is_master: bool,
-    /// Position in the slave fallback chain (lower first); `None` = not chained.
-    pub fallback_order: Option<i64>,
     /// Protocol-level params (temperature defaults etc.).
     pub params: serde_json::Value,
     pub created_at: i64,
@@ -609,6 +636,44 @@ impl ProviderConfig {
     pub fn covers(&self, required: &[Capability]) -> bool {
         let caps = self.capability_union();
         required.iter().all(|c| caps.contains(c))
+    }
+
+    /// Capabilities of one configured model entry (`None` when this provider
+    /// does not list that model / declares no models).
+    ///
+    /// ADR-0049 D8: binding checks must inspect the **resolved model**, not
+    /// the provider-wide union — a provider with one vision model must not
+    /// make a text-only pinned model look capable.
+    pub fn model_capabilities(&self, model_id: &str) -> Option<Vec<Capability>> {
+        let mut caps = ProviderSettings::from_params(&self.params)
+            .models
+            .into_iter()
+            .find(|m| m.id == model_id)?
+            .capabilities;
+        // Back-compat, scoped to legacy rows only: a model still stored as a
+        // plain id string (pre-model-entries) carries no per-model tags, so
+        // the provider-level capability tags apply (union semantics). Models
+        // with explicit entries keep their own tags strictly (ADR-0049 D8).
+        if is_legacy_model_id(&self.params, model_id) {
+            for tag in &self.capabilities {
+                if let Some(cap) = Capability::parse(tag) {
+                    if !caps.contains(&cap) {
+                        caps.push(cap);
+                    }
+                }
+            }
+        }
+        Some(caps)
+    }
+
+    /// True when `model_id` is listed on this provider and its per-model
+    /// capabilities cover `required`. An unlisted model / empty model list
+    /// covers nothing here.
+    pub fn model_covers(&self, model_id: &str, required: &[Capability]) -> bool {
+        match self.model_capabilities(model_id) {
+            Some(caps) => required.iter().all(|c| caps.contains(c)),
+            None => false,
+        }
     }
 
     /// The `enabled` toggle from the persisted settings block.
@@ -1928,5 +1993,65 @@ mod tests {
         assert_eq!(entry.top_p, Some(0.9));
         let encoded = serde_json::to_value(&settings).unwrap();
         assert_eq!(encoded["models"][0]["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn stale_default_model_resolves_to_none_instead_of_switching() {
+        let stale = serde_json::json!({
+            "settings": { "default_model": "gone", "models": [{ "id": "a" }, { "id": "b" }] }
+        });
+        assert_eq!(ProviderSettings::from_params(&stale).resolve_model(), None);
+        let ok = serde_json::json!({
+            "settings": { "default_model": "b", "models": [{ "id": "a" }, { "id": "b" }] }
+        });
+        assert_eq!(
+            ProviderSettings::from_params(&ok)
+                .resolve_model()
+                .as_deref(),
+            Some("b")
+        );
+        // Empty / whitespace-only default_model counts as unset.
+        let blank = serde_json::json!({
+            "settings": { "default_model": "  ", "models": [] }
+        });
+        assert_eq!(ProviderSettings::from_params(&blank).resolve_model(), None);
+    }
+
+    #[test]
+    fn model_capabilities_merge_legacy_provider_level_tags() {
+        let config = ProviderConfig {
+            id: "p1".into(),
+            name: "p1".into(),
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: "http://localhost:9/v1".into(),
+            keyring_ref: None,
+            capabilities: vec!["image".into()],
+            is_master: false,
+            params: serde_json::json!({
+                "settings": { "models": ["legacy-model"] }
+            }),
+            created_at: 1,
+            updated_at: 1,
+        };
+        let caps = config
+            .model_capabilities("legacy-model")
+            .expect("listed model");
+        assert!(caps.contains(&Capability::Reasoning));
+        assert!(caps.contains(&Capability::Image));
+        assert!(config.model_capabilities("ghost").is_none());
+
+        // Explicit per-model entries stay strict: provider-level tags no
+        // longer inflate a modern model's capabilities (ADR-0049 D8).
+        let modern = ProviderConfig {
+            capabilities: vec!["image".into()],
+            params: serde_json::json!({
+                "settings": { "models": [{ "id": "text", "capabilities": ["reasoning"] }] }
+            }),
+            ..config
+        };
+        assert_eq!(
+            modern.model_capabilities("text"),
+            Some(vec![Capability::Reasoning])
+        );
     }
 }
