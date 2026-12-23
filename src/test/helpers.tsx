@@ -10,6 +10,7 @@ import { injectIpcCommands, resetIpcCommands } from "../lib/ipc/client";
 import { resetTestBus } from "../lib/events/transport";
 import { tdReset, testDoubleCommands } from "../lib/ipc/test-double";
 import { useToastStore } from "../lib/store/toastStore";
+import { useStewardStore } from "../lib/store/stewardStore";
 import "../i18n";
 
 export function renderWithProviders(ui: ReactElement): ReturnType<typeof render> {
@@ -28,6 +29,7 @@ beforeEach(() => {
   tdReset();
   resetTestBus();
   useToastStore.setState({ toasts: [] });
+  useStewardStore.getState().reset();
 });
 
 afterEach(() => {

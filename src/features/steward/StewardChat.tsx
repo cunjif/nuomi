@@ -11,175 +11,42 @@ import type { StewardReplyDto } from "../../lib/ipc/bindings.gen";
 import { StewardSettingsPanel } from "./StewardSettingsPanel";
 import { StewardComposer } from "./StewardComposer";
 import { BtwPanel } from "../btw/BtwPanel";
-import { useStewardStream } from "./useStewardStream";
-import type { StewardLiveTurn } from "./useStewardStream";
-
-interface ChatMessage {
-  role: "user" | "steward";
-  /** Persisted event seq (BTW anchor); absent on optimistic/live rows. */
-  seq?: number;
-  text: string;
-  reply?: StewardReplyDto;
-  /** Degrade (steward.llm_failed) or IPC error — offers one-click resend. */
-  failed?: boolean;
-  /** Original user text for the resend affordance. */
-  resendText?: string;
-}
+import { StandaloneStewardBridge } from "./StewardRuntime";
+import {
+  useStewardStore,
+  type StewardLiveTurn,
+  type StewardChatMessage,
+} from "../../lib/store/stewardStore";
 
 export function StewardChat(): ReactNode {
   const { t } = useTranslation();
-  const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [ensureError, setEnsureError] = useState(false);
+  const currentSessionId = useStewardStore((s) => s.sessionId);
+  const messages = useStewardStore((s) => s.messages);
+  const ensureError = useStewardStore((s) => s.ensureError);
+  const live = useStewardStore((s) => s.live);
+  const sending = useStewardStore((s) => s.sending);
+  const contextUsageVersion = useStewardStore((s) => s.contextUsageVersion);
+  const sendText = useStewardStore((s) => s.sendMessage);
+  const reloadMessages = useStewardStore((s) => s.reloadMessages);
   const [panelOpen, setPanelOpen] = useState(false);
   // ADR-0047: BTW side question panel (read-only, never persisted as a turn).
   // An anchor pins the question to one bubble; empty object = global ask.
   const [btw, setBtw] = useState<{ contextSeq?: number; contextText?: string } | null>(null);
   const qc = useQueryClient();
-  const { live, beginTurn, endTurn } = useStewardStream(currentSessionId);
   const { scrollRef, scrollToBottomIfStuck } = useStickToBottom();
 
-  /** Reloads persisted messages (gives fresh turns their event seqs). */
-  const reloadMessages = useCallback(async (sessionId: string): Promise<void> => {
-    const rows = await ipc.stewardListSessionMessages(sessionId, 200);
-    setMessages(
-      rows.map((row) => ({
-        role: row.role,
-        seq: row.seq,
-        text: row.text,
-        reply: row.reply ?? undefined,
-      })),
-    );
-  }, []);
-
+  // Bootstrap the singleton session once; the store (and Shell-level bridge)
+  // keeps messages/live turn alive across view switches.
   useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const session = await ipc.stewardEnsureSingletonSession();
-        if (cancelled) return;
-        setCurrentSessionId(session.id);
-        setEnsureError(false);
-        const history = await ipc.stewardListSessionMessages(session.id, 200);
-        if (cancelled) return;
-        setMessages(
-          history.map((msg) => ({
-            role: msg.role,
-            seq: msg.seq,
-            text: msg.text,
-            reply: msg.reply ?? undefined,
-          })),
-        );
-      } catch {
-        if (!cancelled) setEnsureError(true);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    void useStewardStore.getState().init();
   }, []);
 
-  const sendMut = useMutation({
-    mutationFn: ({
-      sessionId,
-      text,
-      attachmentIds,
-    }: {
-      sessionId: string;
-      text: string;
-      attachmentIds: string[];
-    }) =>
-      ipc.stewardSendMessage(
-        sessionId,
-        text,
-        attachmentIds.length > 0 ? attachmentIds : undefined,
-      ),
-    onSuccess: (reply, vars) => {
-      // The IPC return is the authoritative conclusion (design §2.2.2-A1).
-      // Yield one frame before committing: the bus events published before
-      // the return (`steward.llm_failed` et al.) may still sit in the rAF
-      // batch pipeline — flush them first so the commit sees the degrade
-      // flag.
-      requestAnimationFrame(() => {
-        const turn = endTurn();
-        setMessages((prev) => [
-          ...prev,
-          { role: "user", text: vars.text },
-          {
-            role: "steward",
-            text: replyText(reply),
-            reply,
-            failed: turn?.failed ?? false,
-            resendText: (turn?.failed ?? false) ? vars.text : undefined,
-          },
-        ]);
-        // Reload persisted messages so the fresh turn gets its event seqs —
-        // without them the new bubble has no BTW anchor until the next visit.
-        if (!(turn?.failed ?? false)) {
-          void ipc.stewardListSessionMessages(vars.sessionId, 200).then((rows) => {
-            if (rows.length > 0) {
-              setMessages(
-                rows.map((row) => ({
-                  role: row.role,
-                  seq: row.seq,
-                  text: row.text,
-                  reply: row.reply ?? undefined,
-                })),
-              );
-            }
-          });
-        }
-        // Refresh the context usage indicator after the turn.
-        void qc.invalidateQueries({ queryKey: ["contextUsage"] });
-      });
-    },
-    onError: (e, vars) => {
-      requestAnimationFrame(() => {
-        endTurn();
-        setMessages((prev) => [
-          ...prev,
-          { role: "user", text: vars.text },
-          {
-            role: "steward",
-            text: `发送失败: ${e}`,
-            failed: true,
-            resendText: vars.text,
-          },
-        ]);
-        // Draft and attachments live in the composer and are kept on
-        // failure (spec 5.1.3 / 5.3.3-1c) — the user can remove the named
-        // attachment and retry.
-      });
-    },
-  });
-
-  const sendText = useCallback(
-    async (text: string, attachmentIds: string[]): Promise<boolean> => {
-      if (!text.trim() || sendMut.isPending) return false;
-      let sessionId = currentSessionId;
-      if (!sessionId) {
-        try {
-          const session = await ipc.stewardEnsureSingletonSession();
-          sessionId = session.id;
-          setCurrentSessionId(session.id);
-          setEnsureError(false);
-        } catch {
-          setEnsureError(true);
-          return false;
-        }
-      }
-      beginTurn(text);
-      try {
-        await sendMut.mutateAsync({ sessionId, text, attachmentIds });
-      } catch {
-        // onError already rendered the failure bubble; the composer keeps
-        // the draft and attachments for a retry.
-        return false;
-      }
-      return true;
-    },
-    [currentSessionId, sendMut, beginTurn],
-  );
+  // Refresh the context usage indicator after any completed turn — including
+  // turns that finished while the steward view was unmounted.
+  useEffect(() => {
+    if (contextUsageVersion === 0) return;
+    void qc.invalidateQueries({ queryKey: ["contextUsage"] });
+  }, [contextUsageVersion, qc]);
 
   const handleResend = useCallback(
     (text: string) => {
@@ -193,11 +60,11 @@ export function StewardChat(): ReactNode {
   // singleton session is ready, then run the normal streaming send path.
   useEffect(() => {
     // Wait for the current turn to finish before consuming: consuming while
-    // sendMut is busy would drop the message (sendText returns false).
-    if (pendingStewardSend === null || currentSessionId === null || sendMut.isPending) return;
+    // a send is in flight would drop the message (sendMessage returns false).
+    if (pendingStewardSend === null || currentSessionId === null || sending) return;
     const text = useUiStore.getState().consumePendingStewardSend();
     if (text !== null) void sendText(text, []);
-  }, [pendingStewardSend, currentSessionId, sendMut.isPending, sendText]);
+  }, [pendingStewardSend, currentSessionId, sending, sendText]);
 
   // Snap to the latest content whenever the list grows or the live turn
   // updates (stream deltas, tool state) — but only while the user is
@@ -207,9 +74,11 @@ export function StewardChat(): ReactNode {
   const liveTool = live?.activeTool ?? null;
   useEffect(() => {
     scrollToBottomIfStuck();
-  }, [messages.length, liveText, liveTool, sendMut.isPending, scrollToBottomIfStuck]);
+  }, [messages.length, liveText, liveTool, sending, scrollToBottomIfStuck]);
 
   return (
+    <>
+      <StandaloneStewardBridge />
     <div className="flex h-full">
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex shrink-0 items-center justify-end border-b border-ink-muted/20 px-3 py-1">
@@ -241,7 +110,7 @@ export function StewardChat(): ReactNode {
                   msg={msg}
                   sessionId={currentSessionId}
                   onResend={handleResend}
-                  busy={sendMut.isPending}
+                  busy={sending}
                   onBtw={
                     msg.seq !== undefined
                       ? () => setBtw({ contextSeq: msg.seq, contextText: msg.text })
@@ -252,7 +121,7 @@ export function StewardChat(): ReactNode {
               {live !== null && (
                 <>
                   <MessageBubble msg={{ role: "user", text: live.userText }} />
-                  <LiveStewardBubble live={live} pending={sendMut.isPending} />
+                  <LiveStewardBubble live={live} pending={sending} />
                 </>
               )}
             </div>
@@ -269,7 +138,7 @@ export function StewardChat(): ReactNode {
         </div>
         <StewardComposer
           sessionId={currentSessionId}
-          disabled={sendMut.isPending}
+          disabled={sending}
           onSend={sendText}
         />
         {btw !== null && currentSessionId !== null && (
@@ -298,26 +167,8 @@ export function StewardChat(): ReactNode {
         />
       )}
     </div>
+    </>
   );
-}
-
-function replyText(reply: StewardReplyDto): string {
-  switch (reply.type) {
-    case "text":
-      return reply.content;
-    case "config_proposal":
-      return `配置变更建议（${reply.proposal_id}）：\n${reply.diff}`;
-    case "task_dispatch_pending":
-      return `任务派发待确认：任务 ${reply.task_id} → 团队 ${reply.team_id}`;
-    case "team_proposal_pending":
-      return `组队提案已进入审批收件箱（${reply.proposal_id}）`;
-    case "evolution_accepted":
-      return `进化周期已受理，周期 ID: ${reply.cycle_id}`;
-    case "clarify":
-      return `请明确您的意图：${reply.candidates.map((c) => c.kind).join(", ")}`;
-    case "refused":
-      return `拒绝: ${reply.reason}`;
-  }
 }
 
 function MessageBubble({
@@ -327,7 +178,7 @@ function MessageBubble({
   busy,
   onBtw,
 }: {
-  msg: ChatMessage;
+  msg: StewardChatMessage;
   sessionId?: string;
   onResend?: (text: string) => void;
   busy?: boolean;

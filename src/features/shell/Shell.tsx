@@ -17,6 +17,7 @@ import { PluginsView } from "../plugins/PluginsView";
 import { PluginConfigView } from "../plugins/PluginConfigView";
 import { SandboxView } from "../sandbox/SandboxView";
 import { StewardView } from "../steward/StewardView";
+import { StewardRuntime } from "../steward/StewardRuntime";
 import { AreaNav } from "./AreaNav";
 import { ChatTabBar } from "./ChatTabBar";
 import { isChatPanelActive } from "./isChatPanelActive";
@@ -302,6 +303,7 @@ export function Shell(): ReactNode {
   }
 
   return (
+    <StewardRuntime>
     <div className="flex h-screen flex-col bg-surface text-ink">
       <AreaNav />
       <BackgroundTray />
@@ -336,6 +338,7 @@ export function Shell(): ReactNode {
         onClose={() => useUiStore.getState().clearPendingCreateWorkspaceDir()}
       />
     </div>
+    </StewardRuntime>
   );
 }
 
