@@ -65,6 +65,19 @@ pub struct ChatMessage {
     /// else, keeping existing payloads byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Model reasoning captured while producing this assistant message.
+    /// Persisted as a `thought` event before the assistant message; never
+    /// sent back to providers (context builders ignore it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    /// Wall-clock ms spent in this message's reasoning phase, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_duration_ms: Option<u64>,
+    /// For `Tool` role: `Some(true)` marks a structured tool failure. Success
+    /// (`Some(false)`) and legacy unknown (`None`) both persist without an
+    /// `ok` flag so existing payloads stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_error: Option<bool>,
 }
 
 impl ChatMessage {
@@ -78,6 +91,9 @@ impl ChatMessage {
             quoted_excerpt: None,
             image_parts: Vec::new(),
             source: None,
+            reasoning: None,
+            reasoning_duration_ms: None,
+            tool_error: None,
         }
     }
     pub fn user(content: impl Into<String>) -> Self {
@@ -90,6 +106,9 @@ impl ChatMessage {
             quoted_excerpt: None,
             image_parts: Vec::new(),
             source: None,
+            reasoning: None,
+            reasoning_duration_ms: None,
+            tool_error: None,
         }
     }
     /// User message with attached images (multimodal input, task 4.1).
@@ -103,6 +122,9 @@ impl ChatMessage {
             quoted_excerpt: None,
             image_parts,
             source: None,
+            reasoning: None,
+            reasoning_duration_ms: None,
+            tool_error: None,
         }
     }
     pub fn user_with_quote(
@@ -119,6 +141,9 @@ impl ChatMessage {
             quoted_excerpt: Some(quoted_excerpt.into()),
             image_parts: Vec::new(),
             source: None,
+            reasoning: None,
+            reasoning_duration_ms: None,
+            tool_error: None,
         }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
@@ -131,6 +156,9 @@ impl ChatMessage {
             quoted_excerpt: None,
             image_parts: Vec::new(),
             source: None,
+            reasoning: None,
+            reasoning_duration_ms: None,
+            tool_error: None,
         }
     }
     pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
@@ -143,6 +171,9 @@ impl ChatMessage {
             quoted_excerpt: None,
             image_parts: Vec::new(),
             source: None,
+            reasoning: None,
+            reasoning_duration_ms: None,
+            tool_error: None,
         }
     }
 }
@@ -256,6 +287,9 @@ pub struct ChatResponse {
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     TextDelta(String),
+    /// Incremental model reasoning/thinking content (UI display only; the
+    /// assembled answer still arrives in `Completed`).
+    ReasoningDelta(String),
     /// Terminal event with the assembled response.
     Completed(ChatResponse),
 }

@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -70,7 +70,7 @@ describe("ChatStatusPill — single-chat signal wiring", () => {
       hasError: false,
       entries: [...history, toolEntry("live-c0", "write_file", { path: "src/lib.rs" })],
     });
-    expect(screen.getByText("🔧 正在调用工具 write_file（src/lib.rs）…")).toBeTruthy();
+    expect(screen.getByText("🔧 调用 write_file（src/lib.rs）…")).toBeTruthy();
   });
 
   it("uses the tool-name-only status when args carry no string value", () => {
@@ -84,7 +84,7 @@ describe("ChatStatusPill — single-chat signal wiring", () => {
       hasError: false,
       entries: [toolEntry("live-c0", "list_dir", { limit: 10 })],
     });
-    expect(screen.getByText("🔧 正在调用工具 list_dir…")).toBeTruthy();
+    expect(screen.getByText("🔧 调用 list_dir…")).toBeTruthy();
   });
 
   it("degrades to rotating fun copy after 10s without any signal", () => {
@@ -244,5 +244,31 @@ describe("ChatStatusPill — single-chat signal wiring", () => {
     });
     expect(screen.getByTestId("status-pill")).toBeTruthy();
     expect(scanRawPaletteClasses(container)).toEqual([]);
+  });
+
+  it("shows intermediate summary counts + timeline for reasoning, tool call and failed result", () => {
+    const history: ChatEntry[] = [toolEntry("c-old", "grep", { pattern: "old" })];
+    const h = renderPill({ isPending: true, hasStreamText: false, hasError: false, entries: history });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    h.rerender({
+      isPending: true,
+      hasStreamText: false,
+      hasError: false,
+      entries: [
+        ...history,
+        { id: "live-t1", kind: "thought", content: "先检查状态机\n再决定", durationMs: 1500 },
+        toolEntry("live-c1", "read_file", { path: "src/lib.rs" }),
+        { id: "live-r1", kind: "tool_result", content: "boom", error: true, tool: "read_file" },
+      ],
+    });
+    expect(screen.getByRole("status").textContent).toBe("⚠️ 工具失败：boom");
+    expect(screen.getByText("中间结果 · 推理 1.5s · 工具 1 · 结果 1")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("展开状态详情"));
+    expect(screen.getByTestId("pill-trace-timeline")).toBeTruthy();
+    expect(screen.getByText("思考 1.5s")).toBeTruthy();
+    expect(screen.getByText("工具失败")).toBeTruthy();
+    expect(screen.getByText("read_file · src/lib.rs")).toBeTruthy();
   });
 });

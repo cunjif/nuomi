@@ -457,6 +457,7 @@ async fn complete_with_budget(
             }
             Ok(Some(Err(error))) => return Err(CompleteFailure::Provider(error)),
             Ok(Some(Ok(StreamEvent::TextDelta(delta)))) => collected.push_str(&delta),
+            Ok(Some(Ok(StreamEvent::ReasoningDelta(_)))) => {}
             Ok(Some(Ok(StreamEvent::Completed(response)))) => {
                 // Some adapters deliver the final text only as deltas; fall
                 // back to the accumulator when the terminal record is empty.

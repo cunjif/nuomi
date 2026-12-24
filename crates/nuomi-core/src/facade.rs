@@ -1081,6 +1081,20 @@ impl NuomiKernel {
                 serde_json::json!({ "sessionId": session_id_for_delta, "text": delta, "seq": seq }),
             ));
         }));
+        // Bridge streaming reasoning deltas onto the kernel bus as live
+        // `session.thought` events (not persisted; the durable `thought` row
+        // is written from the assistant message during persistence).
+        let ctx_for_thought = self.ctx.clone();
+        let session_id_for_thought = session_id.to_string();
+        let reasoning_bridge: Option<DeltaCallback> = Some(Arc::new(move |delta: String| {
+            if delta.is_empty() {
+                return;
+            }
+            ctx_for_thought.publish(crate::harness::Event::new(
+                "session.thought",
+                serde_json::json!({ "sessionId": session_id_for_thought, "content": delta }),
+            ));
+        }));
 
         let effective_provider = provider.unwrap_or_else(|| self.provider.clone());
         let effective_model = model.unwrap_or_else(|| self.model.clone());
@@ -1130,7 +1144,8 @@ impl NuomiKernel {
                 ..LoopConfig::default()
             },
         )
-        .with_delta_callback(delta_bridge);
+        .with_delta_callback(delta_bridge)
+        .with_reasoning_callback(reasoning_bridge);
         // ADR-0045: unified executor / cache-first switches (default on after
         // the double-run comparison; explicit 0/false/off opts out).
         let switches = tool_switches(&self.db_path).await;
@@ -1611,13 +1626,28 @@ impl NuomiKernel {
                         )?);
                     }
                     MessageRole::Assistant => {
+                        if let Some(reasoning) =
+                            m.reasoning.as_deref().filter(|r| !r.trim().is_empty())
+                        {
+                            let mut payload = json!({ "content": reasoning });
+                            if let Some(ms) = m.reasoning_duration_ms {
+                                payload["duration_ms"] = json!(ms);
+                            }
+                            appended.push(repos::events::append(
+                                conn, "session", &sid, "thought", &payload, now,
+                            )?);
+                        }
                         for call in &m.tool_calls {
                             appended.push(repos::events::append(
                                 conn,
                                 "session",
                                 &sid,
                                 "tool_call",
-                                &json!({ "tool": call.name, "arguments": call.arguments }),
+                                &json!({
+                                    "tool": call.name,
+                                    "arguments": call.arguments,
+                                    "call_id": call.id,
+                                }),
                                 now,
                             )?);
                         }
@@ -1631,15 +1661,19 @@ impl NuomiKernel {
                     }
                     MessageRole::Tool => {
                         let call_id = m.tool_call_id.clone().unwrap_or_default();
+                        let mut payload = json!({
+                            "call_id": call_id,
+                            "content": m.content,
+                        });
+                        if m.tool_error == Some(true) {
+                            payload["ok"] = json!(false);
+                        }
                         appended.push(repos::events::append(
                             conn,
                             "session",
                             &sid,
                             "tool_result",
-                            &json!({
-                                "call_id": call_id,
-                                "content": m.content,
-                            }),
+                            &payload,
                             now,
                         )?);
                         persist_tool_result_product(conn, &sid, &call_id, &m.content, now);
@@ -2437,5 +2471,43 @@ mod tests {
             assistant.payload.get("sources").is_none(),
             "mixed session without evidence gets no cli_agent attribution"
         );
+    }
+
+    #[tokio::test]
+    async fn persist_writes_reasoning_thought_and_tool_failure_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("k.db");
+        let kernel = NuomiKernel::boot(fake_config(db_path.clone()))
+            .await
+            .unwrap();
+        let sid = kernel.ensure_session_id().await.unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut assistant = ChatMessage::assistant("answer");
+        assistant.reasoning = Some("step by step".into());
+        assistant.reasoning_duration_ms = Some(1200);
+        assistant.tool_calls = vec![crate::providers::ToolCall {
+            id: "call-1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({ "path": "a.rs" }),
+        }];
+        let mut tool = ChatMessage::tool_result("call-1", "boom");
+        tool.tool_error = Some(true);
+
+        kernel
+            .persist_transcript(&sid, &[assistant, tool], "", Vec::new(), None)
+            .await
+            .unwrap();
+
+        let events = repos::events::list_by_aggregate(&conn, "session", &sid, None).unwrap();
+        let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec!["thought", "tool_call", "message", "tool_result"]
+        );
+        assert_eq!(events[0].payload["content"], "step by step");
+        assert_eq!(events[0].payload["duration_ms"], 1200);
+        assert_eq!(events[1].payload["call_id"], "call-1");
+        assert_eq!(events[3].payload["call_id"], "call-1");
+        assert_eq!(events[3].payload["ok"], false);
     }
 }

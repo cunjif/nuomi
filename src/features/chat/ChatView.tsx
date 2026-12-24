@@ -307,6 +307,7 @@ export function ChatView(): ReactNode {
           <MessageList
             entries={entries}
             streamingId={submitMut.isPending ? STREAM_ENTRY_ID : null}
+            suppressTrailingTrace={submitMut.isPending || turnNotice !== null}
             agentName={agentName}
             agentSeed={agentSeed}
             footer={turnFooter}

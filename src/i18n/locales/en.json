@@ -204,6 +204,58 @@
         "next": "⏭️ Waiting for the next speaker…"
       }
     },
+    "trace": {
+      "timelineLabel": "Intermediate timeline",
+      "kind": {
+        "reasoning": "Reasoning",
+        "toolCall": "Tool call",
+        "toolResult": "Tool result",
+        "failure": "Tool failed"
+      },
+      "item": {
+        "thinkingDuration": "Thinking {{duration}}",
+        "thinking": "Thinking",
+        "thinkingRunning": "Thinking…",
+        "executing": "Running…",
+        "running": "Running"
+      },
+      "chip": {
+        "reasoned": "Thought for {{duration}}",
+        "reasonedNoDuration": "Reasoned",
+        "reasoning": "Thinking…",
+        "tools": "Called {{count}} tool(s)",
+        "failures": "{{count}} failure(s)",
+        "running": "in progress",
+        "fallback": "Intermediate",
+        "expandAria": "Expand intermediate trace: {{summary}}",
+        "collapseAria": "Collapse intermediate trace: {{summary}}"
+      },
+      "panel": {
+        "title": "Intermediate trace",
+        "meta": "{{count}} item(s) · {{duration}} total"
+      },
+      "pill": {
+        "summary": "Intermediate · {{parts}}",
+        "reasoning": "Reasoning {{duration}}",
+        "reasoningRunning": "Reasoning…",
+        "reasoningCount": "Reasoning ×{{count}}",
+        "tools": "Tools {{count}}",
+        "results": "Results {{count}}",
+        "fallback": "Collecting…"
+      },
+      "status": {
+        "reasoningRunning": "🧠 Reasoning: {{summary}}",
+        "reasoningRunningPlain": "🧠 Reasoning…",
+        "reasoningDone": "🧠 Reasoning done · {{duration}}",
+        "reasoningDoneNoTime": "🧠 Reasoning done",
+        "toolRunning": "🔧 Calling {{tool}}…",
+        "toolDone": "🔧 Called {{tool}}",
+        "toolWithTarget": "{{tool}} ({{target}})",
+        "toolResult": "📦 Tool result: {{summary}}",
+        "toolResultRunning": "📦 Processing {{tool}} result…",
+        "toolFailed": "⚠️ Tool failed: {{summary}}"
+      }
+    },
     "htmlPreview": {
       "title": "Page preview",
       "close": "Close",

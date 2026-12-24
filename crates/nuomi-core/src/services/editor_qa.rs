@@ -402,6 +402,7 @@ async fn stream_with_events(
                 });
             }
             Ok(Some(Err(error))) => return Err(EditorQaError::Provider(error.to_string())),
+            Ok(Some(Ok(StreamEvent::ReasoningDelta(_)))) => {}
             Ok(Some(Ok(StreamEvent::TextDelta(delta)))) => {
                 if !delta.is_empty() {
                     collected.push_str(&delta);

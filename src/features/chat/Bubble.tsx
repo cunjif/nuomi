@@ -1,6 +1,7 @@
 import type { MouseEvent, ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { ToolCard } from "./ToolCard";
+import { TraceChip } from "./TraceChip";
+import type { TraceItem } from "./traceModel";
 import { QuoteBlock } from "./QuoteBlock";
 import { SpeakerAside } from "./SpeakerAside";
 import { MarkdownView } from "./MarkdownView";
@@ -34,6 +35,12 @@ interface BubbleProps {
   /** True when the previous entry spoke as the OTHER side (user ↔ agent):
    *  adds breathing room at role switches (WeChat-style grouping). */
   roleGap?: boolean;
+  /** Intermediate trace attached to this assistant message (chip above bubble). */
+  trace?: { traceId: string; items: TraceItem[] } | null;
+  /** Whether this message's trace panel is expanded (single open chip). */
+  traceOpen?: boolean;
+  /** Toggles the trace panel; keeps at most one chip open in the transcript. */
+  onTraceToggle?: (traceId: string, nextOpen: boolean) => void;
 }
 
 /** User bubbles right (mirrored aside), assistant left; tool traffic
@@ -41,14 +48,9 @@ interface BubbleProps {
  *  utterances). Assistant bubbles carry a hairline border; clicking a
  *  bubble body pops a WeChat-style action bar (quote / rollback / copy)
  *  above it. */
-export function Bubble({ entry, streaming = false, agentName = null, agentSeed = null, onQuote, onQuoteClick, onRollback, onBtw, toolbarOpen = false, onToolbarToggle, onToolbarClose, roleGap = false }: BubbleProps): ReactNode {
+export function Bubble({ entry, streaming = false, agentName = null, agentSeed = null, onQuote, onQuoteClick, onRollback, onBtw, toolbarOpen = false, onToolbarToggle, onToolbarClose, roleGap = false, trace = null, traceOpen = false, onTraceToggle }: BubbleProps): ReactNode {
   const { t } = useTranslation();
-  if (entry.kind === "tool_call") {
-    return <ToolCard label={t("chat.toolCall")} tool={entry.tool ?? ""} body={entry.argsJson ?? "{}"} />;
-  }
-  if (entry.kind === "tool_result") {
-    return <ToolCard label={t("chat.toolResult")} tool="" body={entry.content ?? ""} />;
-  }
+  if (entry.kind !== "message") return null;
   const isUser = entry.role === "user";
   const speaker = entry.roleName ?? agentName ?? entry.role ?? "assistant";
   const seq = seqFromId(entry.id);
@@ -106,36 +108,54 @@ export function Bubble({ entry, streaming = false, agentName = null, agentSeed =
     onToolbarToggle!();
   };
 
+  const showTrace = !isUser && trace !== null && onTraceToggle !== undefined;
+  const rowClass = `flex gap-2 px-3 py-1 ${roleGap ? "mt-2" : ""} ${isUser ? "flex-row-reverse" : ""}`;
+  const bubbleBody = (
+    <div
+      onClick={handleBubbleClick}
+      className={`relative rounded-lg text-sm ${
+        showTrace ? "max-w-full px-3 pb-2 pt-3" : "max-w-[80%] px-3 py-2"
+      } ${
+        toolbarAvailable ? "cursor-pointer" : ""
+      } ${
+        isUser
+          ? "bg-ink-accent/20 text-ink"
+          : "border border-ink-muted/40 bg-surface-raised text-ink"
+      }`}
+    >
+      {toolbarOpen && <BubbleToolbar actions={actions} align={isUser ? "right" : "left"} />}
+      {isUser && entry.source === "steer" && (
+        <span className="mb-1 mr-1 inline-block rounded bg-surface-overlay/80 px-1.5 py-0.5 text-[10px] text-ink-muted">
+          {t("chat.steerBadge")}
+        </span>
+      )}
+      {entry.quotedEventSeq !== undefined && entry.quotedExcerpt !== undefined && (
+        <QuoteBlock
+          excerpt={entry.quotedExcerpt}
+          onClick={onQuoteClick !== undefined ? () => onQuoteClick!(entry.quotedEventSeq!) : undefined}
+        />
+      )}
+      <MarkdownView text={entry.text || t("chat.emptyResponse")} streaming={streaming} />
+      {!isUser && <HtmlPreviewEntry text={entry.text ?? ""} />}
+      {!isUser && entry.sources !== undefined && <SourceEvidence sources={entry.sources} />}
+    </div>
+  );
+
+  if (isUser || trace === null || onTraceToggle === undefined) {
+    return (
+      <div className={rowClass}>
+        <SpeakerAside name={isUser ? t("chat.you") : speaker} seed={agentSeed} isUser={isUser} />
+        {bubbleBody}
+      </div>
+    );
+  }
+
   return (
-    <div className={`flex gap-2 px-3 py-1 ${roleGap ? "mt-2" : ""} ${isUser ? "flex-row-reverse" : ""}`}>
+    <div className={rowClass}>
       <SpeakerAside name={isUser ? t("chat.you") : speaker} seed={agentSeed} isUser={isUser} />
-      <div
-        onClick={handleBubbleClick}
-        className={`relative max-w-[80%] rounded-lg px-3 py-2 text-sm ${
-          toolbarAvailable ? "cursor-pointer" : ""
-        } ${
-          isUser
-            ? "bg-ink-accent/20 text-ink"
-            : "border border-ink-muted/40 bg-surface-raised text-ink"
-        }`}
-      >
-        {toolbarOpen && (
-          <BubbleToolbar actions={actions} align={isUser ? "right" : "left"} />
-        )}
-        {isUser && entry.source === "steer" && (
-          <span className="mb-1 mr-1 inline-block rounded bg-surface-overlay/80 px-1.5 py-0.5 text-[10px] text-ink-muted">
-            {t("chat.steerBadge")}
-          </span>
-        )}
-        {entry.quotedEventSeq !== undefined && entry.quotedExcerpt !== undefined && (
-          <QuoteBlock
-            excerpt={entry.quotedExcerpt}
-            onClick={onQuoteClick !== undefined ? () => onQuoteClick!(entry.quotedEventSeq!) : undefined}
-          />
-        )}
-        <MarkdownView text={entry.text || t("chat.emptyResponse")} streaming={streaming} />
-        {!isUser && <HtmlPreviewEntry text={entry.text ?? ""} />}
-        {!isUser && entry.sources !== undefined && <SourceEvidence sources={entry.sources} />}
+      <div className="flex min-w-0 max-w-[80%] flex-col items-start">
+        <TraceChip traceId={trace.traceId} items={trace.items} open={traceOpen} onToggle={onTraceToggle} />
+        {bubbleBody}
       </div>
     </div>
   );

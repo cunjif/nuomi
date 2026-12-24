@@ -127,6 +127,8 @@ pub struct LoopEngine {
     provider: Arc<dyn LlmProvider>,
     config: LoopConfig,
     on_delta: Option<DeltaCallback>,
+    /// Streaming reasoning/thinking observer (live `session.thought` bridge).
+    on_reasoning: Option<DeltaCallback>,
     turn_hook: Option<TurnHook>,
     /// External interjections injected before the next assistant response.
     steering: Arc<Mutex<VecDeque<String>>>,
@@ -231,6 +233,7 @@ impl LoopEngine {
             provider,
             config,
             on_delta: None,
+            on_reasoning: None,
             turn_hook: None,
             steering: Arc::new(Mutex::new(VecDeque::new())),
             follow_ups: Arc::new(Mutex::new(VecDeque::new())),
@@ -418,10 +421,12 @@ impl LoopEngine {
     ) -> Option<SuspendRequest> {
         if output_truncated {
             for call in calls {
-                transcript.push(ChatMessage::tool_result(
+                let mut msg = ChatMessage::tool_result(
                     call.id.clone(),
                     "[tool call skipped] output truncated; arguments may be incomplete",
-                ));
+                );
+                msg.tool_error = Some(true);
+                transcript.push(msg);
             }
             return None;
         }
@@ -436,10 +441,12 @@ impl LoopEngine {
                 allowed.push(call.clone());
                 continue;
             }
-            transcript.push(ChatMessage::tool_result(
+            let mut msg = ChatMessage::tool_result(
                 call.id.clone(),
                 format!("[denied] tool '{}' is not in the role allowlist", call.name),
-            ));
+            );
+            msg.tool_error = Some(true);
+            transcript.push(msg);
         }
 
         let (db_path, secrets) = self.tool_runtime.clone().unwrap_or_else(|| {
@@ -496,10 +503,10 @@ impl LoopEngine {
                     transcript.push(ChatMessage::tool_result(call_id, content));
                 }
                 ToolResult::Err(error) => {
-                    transcript.push(ChatMessage::tool_result(
-                        call_id,
-                        crate::tools::error_text(&error),
-                    ));
+                    let mut msg =
+                        ChatMessage::tool_result(call_id, crate::tools::error_text(&error));
+                    msg.tool_error = Some(true);
+                    transcript.push(msg);
                 }
                 ToolResult::Suspend(request) => {
                     transcript.push(ChatMessage::tool_result(call_id, request.summary.clone()));
@@ -514,6 +521,13 @@ impl LoopEngine {
     /// (used by the headless CLI to echo tokens to the terminal).
     pub fn with_delta_callback(mut self, cb: Option<DeltaCallback>) -> Self {
         self.on_delta = cb;
+        self
+    }
+
+    /// Sets an optional callback invoked for every streamed reasoning delta
+    /// (used by the facade to publish live `session.thought` events).
+    pub fn with_reasoning_callback(mut self, cb: Option<DeltaCallback>) -> Self {
+        self.on_reasoning = cb;
         self
     }
 
@@ -565,19 +579,46 @@ impl LoopEngine {
         &self,
         provider: &Arc<dyn LlmProvider>,
         request: &ChatRequest,
-    ) -> Result<crate::providers::ChatResponse, HarnessError> {
+    ) -> Result<
+        (
+            crate::providers::ChatResponse,
+            Option<(String, Option<u64>)>,
+        ),
+        HarnessError,
+    > {
         let mut stream = provider.stream(request);
         let mut final_resp = None;
+        let mut reasoning = String::new();
+        let mut reasoning_started: Option<std::time::Instant> = None;
+        let mut reasoning_ended: Option<std::time::Instant> = None;
         while let Some(item) = stream.next().await {
             match item {
+                Ok(StreamEvent::ReasoningDelta(delta)) => {
+                    if reasoning_started.is_none() {
+                        reasoning_started = Some(std::time::Instant::now());
+                    }
+                    reasoning_ended = None;
+                    if let Some(cb) = &self.on_reasoning {
+                        cb(delta.clone());
+                    }
+                    reasoning.push_str(&delta);
+                }
                 Ok(StreamEvent::TextDelta(delta)) => {
+                    if !reasoning.is_empty() && reasoning_ended.is_none() {
+                        reasoning_ended = Some(std::time::Instant::now());
+                    }
                     if let Some(cb) = &self.on_delta {
                         cb(delta);
                     }
                     // Deltas are for UI streaming; the assembled response
                     // arrives in Completed.
                 }
-                Ok(StreamEvent::Completed(resp)) => final_resp = Some(resp),
+                Ok(StreamEvent::Completed(resp)) => {
+                    if !reasoning.is_empty() && reasoning_ended.is_none() {
+                        reasoning_ended = Some(std::time::Instant::now());
+                    }
+                    final_resp = Some(resp);
+                }
                 Err(e) => {
                     return Err(HarnessError::PluginFailed {
                         plugin: "loop_engine".into(),
@@ -587,11 +628,28 @@ impl LoopEngine {
                 }
             }
         }
-        final_resp.ok_or_else(|| HarnessError::PluginFailed {
+        let response = final_resp.ok_or_else(|| HarnessError::PluginFailed {
             plugin: "loop_engine".into(),
             phase: "provider_stream",
             message: "stream ended without Completed event".into(),
-        })
+        })?;
+        let thought = if reasoning.trim().is_empty() {
+            None
+        } else {
+            let duration_ms = match (reasoning_started, reasoning_ended) {
+                (Some(start), Some(end)) => {
+                    let ms = end.duration_since(start).as_millis() as u64;
+                    if ms > 0 {
+                        Some(ms)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            Some((reasoning, duration_ms))
+        };
+        Ok((response, thought))
     }
 
     /// Runs the loop until the model answers without tool calls or limits hit.
@@ -833,7 +891,7 @@ impl LoopEngine {
             // terminates the child process immediately (instead of waiting
             // for it to finish thinking). Native HTTP providers likewise
             // drop their in-flight response body.
-            let response = match &self.cancel {
+            let (response, thought) = match &self.cancel {
                 Some(cancel) => {
                     tokio::select! {
                         biased;
@@ -879,7 +937,12 @@ impl LoopEngine {
                 // expired with no content). The frontend surfaces a toast in
                 // this case; an empty bubble would be meaningless noise.
                 if !response.content.is_empty() {
-                    transcript.push(ChatMessage::assistant(response.content.clone()));
+                    let mut assistant = ChatMessage::assistant(response.content.clone());
+                    if let Some((content, duration_ms)) = thought {
+                        assistant.reasoning = Some(content);
+                        assistant.reasoning_duration_ms = duration_ms;
+                    }
+                    transcript.push(assistant);
                 }
                 // Dual-queue check on natural stop: interjections and
                 // follow-ups extend the run with a new turn.
@@ -921,6 +984,10 @@ impl LoopEngine {
 
             let mut assistant = ChatMessage::assistant(response.content.clone());
             assistant.tool_calls = response.tool_calls.clone();
+            if let Some((content, duration_ms)) = thought {
+                assistant.reasoning = Some(content);
+                assistant.reasoning_duration_ms = duration_ms;
+            }
             transcript.push(assistant);
 
             // ADR-0045 P2: tool_search runs inline; normal calls flow through
@@ -987,10 +1054,12 @@ impl LoopEngine {
             } else {
                 for call in normal_calls {
                     if output_truncated {
-                        transcript.push(ChatMessage::tool_result(
+                        let mut msg = ChatMessage::tool_result(
                             call.id,
                             "[tool call skipped] output truncated; arguments may be incomplete",
-                        ));
+                        );
+                        msg.tool_error = Some(true);
+                        transcript.push(msg);
                         continue;
                     }
                     let payload =
@@ -1058,6 +1127,7 @@ impl LoopEngine {
                         },
                     };
                     let suspend_tool = tools.is_suspend_tool(&call.name).await;
+                    let failed = error_code.is_some();
                     sink.result(
                         &call.name,
                         &call.id,
@@ -1138,7 +1208,9 @@ impl LoopEngine {
                             &decision,
                         ));
                     }
-                    transcript.push(ChatMessage::tool_result(call.id, result));
+                    let mut msg = ChatMessage::tool_result(call.id, result);
+                    msg.tool_error = Some(failed);
+                    transcript.push(msg);
                 }
             }
             // Step boundary: the tool batch is settled, so a side question may
@@ -1446,6 +1518,35 @@ mod tests {
             .unwrap();
         assert_eq!(result.final_text, "streamed answer");
         assert_eq!(*seen.lock().unwrap(), vec!["streamed answer".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn reasoning_delta_reaches_callback_and_assistant_message() {
+        let provider = Arc::new(
+            FakeLlm::new("fake", vec![FakeLlm::response("final answer")])
+                .with_reasoning("think step"),
+        );
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let engine =
+            LoopEngine::new(provider, LoopConfig::default()).with_reasoning_callback(Some(
+                Arc::new(move |delta: String| sink.lock().unwrap().push(delta)),
+            ));
+        let ctx = Context::default();
+        let tools = ToolRegistry::new();
+        let result = engine
+            .run(&ctx, &tools, None, None, "think then answer")
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec!["think step".to_string()]);
+        let assistant = result
+            .transcript
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::Assistant)
+            .expect("assistant message");
+        assert_eq!(assistant.reasoning.as_deref(), Some("think step"));
+        assert_eq!(assistant.content, "final answer");
     }
 
     #[tokio::test]

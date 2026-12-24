@@ -77,6 +77,7 @@ async fn openai_compatible_stream_emits_text_and_completed() {
     while let Some(ev) = stream.next().await {
         match ev.unwrap() {
             nuomi_core::providers::StreamEvent::TextDelta(d) => text.push_str(&d),
+            nuomi_core::providers::StreamEvent::ReasoningDelta(_) => {}
             nuomi_core::providers::StreamEvent::Completed(r) => completed = Some(r),
         }
     }

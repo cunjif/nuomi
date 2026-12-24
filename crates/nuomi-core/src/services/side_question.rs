@@ -873,6 +873,7 @@ async fn stream_once(
     while let Some(event) = stream.next().await {
         match event.map_err(|e| SideQuestionError::Provider(e.to_string()))? {
             StreamEvent::TextDelta(delta) => on_delta(delta),
+            StreamEvent::ReasoningDelta(_) => {}
             StreamEvent::Completed(response) => return Ok(response),
         }
     }

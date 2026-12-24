@@ -16,6 +16,8 @@ use super::ProviderError;
 pub struct FakeLlm {
     tag: String,
     script: Mutex<VecDeque<ChatResponse>>,
+    /// Optional reasoning chunks emitted before the next text delta.
+    reasoning: Mutex<VecDeque<String>>,
     pub requests: Mutex<Vec<ChatRequest>>,
 }
 
@@ -24,6 +26,7 @@ impl FakeLlm {
         Self {
             tag: tag.into(),
             script: Mutex::new(VecDeque::from(script)),
+            reasoning: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
         }
     }
@@ -33,6 +36,12 @@ impl FakeLlm {
             content: content.to_string(),
             ..ChatResponse::default()
         }
+    }
+
+    /// Queues one reasoning/thinking chunk emitted before the next reply.
+    pub fn with_reasoning(self, reasoning: impl Into<String>) -> Self {
+        self.reasoning.lock().unwrap().push_back(reasoning.into());
+        self
     }
 
     /// Appends responses to the script (test convenience).
@@ -63,10 +72,12 @@ impl LlmProvider for FakeLlm {
         request: &ChatRequest,
     ) -> BoxStream<'static, Result<StreamEvent, ProviderError>> {
         let resp = self.next(request);
-        futures::stream::iter(vec![
-            Ok(StreamEvent::TextDelta(resp.content.clone())),
-            Ok(StreamEvent::Completed(resp)),
-        ])
-        .boxed()
+        let mut items = Vec::new();
+        if let Some(reasoning) = self.reasoning.lock().unwrap().pop_front() {
+            items.push(Ok(StreamEvent::ReasoningDelta(reasoning)));
+        }
+        items.push(Ok(StreamEvent::TextDelta(resp.content.clone())));
+        items.push(Ok(StreamEvent::Completed(resp)));
+        futures::stream::iter(items).boxed()
     }
 }

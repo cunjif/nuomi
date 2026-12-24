@@ -320,7 +320,7 @@ impl LlmProvider for CliAgentClient {
         while let Some(event) = stream.next().await {
             match event? {
                 StreamEvent::Completed(response) => return Ok(response),
-                StreamEvent::TextDelta(_) => {}
+                StreamEvent::TextDelta(_) | StreamEvent::ReasoningDelta(_) => {}
             }
         }
         Err(ProviderError::Protocol {

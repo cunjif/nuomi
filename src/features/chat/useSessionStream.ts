@@ -14,7 +14,7 @@ import { useDomainEvents } from "../../lib/events/useDomainEvents";
 
 export interface ChatEntry {
   id: string;
-  kind: "message" | "tool_call" | "tool_result";
+  kind: "message" | "tool_call" | "tool_result" | "thought";
   role?: "user" | "assistant";
   roleName?: string;
   text?: string;
@@ -28,6 +28,14 @@ export interface ChatEntry {
   source?: string;
   /** Source evidence riding the assistant message payload (spec 5.2). */
   sources?: SourceEntryDto[];
+  /** Correlation id carried by tool.result payloads when available. */
+  callId?: string;
+  /** Tool failure flag (`ok: false` / structured error markers). */
+  error?: boolean;
+  /** Reasoning duration reported by thought payloads when available. */
+  durationMs?: number;
+  /** Optional one-line summary carried by thought payloads. */
+  summary?: string;
 }
 
 /** Live per-agent stream in a group chat (delta carrying `roleName`). */
@@ -78,9 +86,33 @@ export function toEntries(events: EventDto[]): ChatEntry[] {
         kind: "tool_call",
         tool: asString(p.tool),
         argsJson: JSON.stringify(p.arguments ?? {}),
+        callId: asString(p.call_id) || asString(p.callId) || undefined,
       });
     } else if (e.kind === "tool_result") {
-      out.push({ id: `r${e.seq}`, kind: "tool_result", content: asString(p.content) });
+      const callId = asString(p.call_id) || asString(p.callId);
+      const errorFlag = p.ok === false || p.is_error === true || p.error === true;
+      out.push({
+        id: `r${e.seq}`,
+        kind: "tool_result",
+        tool: asString(p.tool) || undefined,
+        content: asString(p.content),
+        callId: callId || undefined,
+        error: errorFlag ? true : undefined,
+      });
+    } else if (e.kind === "thought") {
+      const durationMs =
+        typeof p.duration_ms === "number"
+          ? p.duration_ms
+          : typeof p.durationMs === "number"
+            ? p.durationMs
+            : undefined;
+      out.push({
+        id: `t${e.seq}`,
+        kind: "thought",
+        content: asString(p.content) || asString(p.text),
+        summary: asString(p.summary) || undefined,
+        durationMs,
+      });
     }
   }
   return out;
@@ -224,16 +256,66 @@ export function useSessionStream(sessionId: string | null): {
               roleName: asString(p.chosenRoleName) || undefined,
             });
           }
+        } else if (ev.type === "session.thought" || ev.type === "thought") {
+          liveActivityRef.current = true;
+          const durationMs =
+            typeof p.duration_ms === "number"
+              ? p.duration_ms
+              : typeof p.durationMs === "number"
+                ? p.durationMs
+                : undefined;
+          const piece = asString(p.content) || asString(p.text);
+          const summary = asString(p.summary) || undefined;
+          setLiveEntries((prev) => {
+            const last = prev[prev.length - 1];
+            // Consecutive reasoning deltas coalesce into one timeline item;
+            // a tool/user/message entry between them starts a new segment.
+            if (last !== undefined && last.kind === "thought") {
+              return [
+                ...prev.slice(0, -1),
+                {
+                  ...last,
+                  content: (last.content ?? "") + piece,
+                  summary: summary ?? last.summary,
+                  durationMs: durationMs ?? last.durationMs,
+                },
+              ];
+            }
+            return [
+              ...prev,
+              {
+                id: `live-t${prev.length}`,
+                kind: "thought",
+                content: piece,
+                summary,
+                durationMs,
+              },
+            ];
+          });
         } else if (ev.type === "tool.call") {
           liveActivityRef.current = true;
           setLiveEntries((prev) => [
             ...prev,
-            { id: `live-c${prev.length}`, kind: "tool_call", tool: asString(p.tool), argsJson: JSON.stringify(p.arguments ?? {}) },
+            {
+              id: `live-c${prev.length}`,
+              kind: "tool_call",
+              tool: asString(p.tool),
+              argsJson: JSON.stringify(p.arguments ?? {}),
+              callId: asString(p.call_id) || asString(p.callId) || undefined,
+            },
           ]);
         } else if (ev.type === "tool.result") {
+          const errorFlag = p.ok === false || p.is_error === true || p.error === true;
           setLiveEntries((prev) => [
             ...prev,
-            { id: `live-r${prev.length}`, kind: "tool_result", content: asString(p.content) },
+            {
+              id: `live-r${prev.length}`,
+              kind: "tool_result",
+              tool: asString(p.tool) || undefined,
+              content: asString(p.content),
+              callId: asString(p.tool_call_id) || asString(p.call_id) || undefined,
+              error: errorFlag ? true : undefined,
+            },
           ]);
         } else if (ev.type === "session.turn_end") {
           // ADR 0015: turn finished — refresh the message queue list so the

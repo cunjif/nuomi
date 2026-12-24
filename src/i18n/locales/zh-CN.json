@@ -204,6 +204,58 @@
         "next": "⏭️ 等待下一位 Agent 发言…"
       }
     },
+    "trace": {
+      "timelineLabel": "中间结果 timeline",
+      "kind": {
+        "reasoning": "推理",
+        "toolCall": "工具调用",
+        "toolResult": "工具结果",
+        "failure": "工具失败"
+      },
+      "item": {
+        "thinkingDuration": "思考 {{duration}}",
+        "thinking": "思考",
+        "thinkingRunning": "思考中…",
+        "executing": "正在执行…",
+        "running": "运行中"
+      },
+      "chip": {
+        "reasoned": "已思考 {{duration}}",
+        "reasonedNoDuration": "已思考",
+        "reasoning": "思考中…",
+        "tools": "已调用 {{count}} 次工具",
+        "failures": "{{count}} 项失败",
+        "running": "进行中",
+        "fallback": "中间结果",
+        "expandAria": "展开中间结果轨迹：{{summary}}",
+        "collapseAria": "收起中间结果轨迹：{{summary}}"
+      },
+      "panel": {
+        "title": "中间过程",
+        "meta": "{{count}} 项 · 总用时 {{duration}}"
+      },
+      "pill": {
+        "summary": "中间结果 · {{parts}}",
+        "reasoning": "推理 {{duration}}",
+        "reasoningRunning": "推理进行中",
+        "reasoningCount": "推理 {{count}} 段",
+        "tools": "工具 {{count}}",
+        "results": "结果 {{count}}",
+        "fallback": "整理中…"
+      },
+      "status": {
+        "reasoningRunning": "🧠 推理中：{{summary}}",
+        "reasoningRunningPlain": "🧠 推理中…",
+        "reasoningDone": "🧠 思考完成 · {{duration}}",
+        "reasoningDoneNoTime": "🧠 思考完成",
+        "toolRunning": "🔧 调用 {{tool}}…",
+        "toolDone": "🔧 已调用 {{tool}}",
+        "toolWithTarget": "{{tool}}（{{target}}）",
+        "toolResult": "📦 工具结果：{{summary}}",
+        "toolResultRunning": "📦 正在处理 {{tool}} 结果…",
+        "toolFailed": "⚠️ 工具失败：{{summary}}"
+      }
+    },
     "htmlPreview": {
       "title": "网页预览",
       "close": "关闭",

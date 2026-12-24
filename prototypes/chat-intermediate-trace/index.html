@@ -1,0 +1,961 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper-light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>nuomi - 中间结果摘要胶囊与气泡 Timeline Chip（交互原型 v1）</title>
+<style>
+@font-face{font-family:"Patrick Hand";src:url("../../node_modules/@fontsource/patrick-hand/files/patrick-hand-latin-400-normal.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"Kalam";src:url("../../node_modules/@fontsource/kalam/files/kalam-latin-400-normal.woff2") format("woff2");font-weight:400;font-display:swap}
+/* 设计令牌：复制自 src/styles/global.css（2026-12-24） */
+:root{
+  --surface:#f4efe1; --raised:#fffdf5; --overlay:#eee8d9; --scrim:rgba(15,23,42,.35);
+  --ink:#2a2520; --muted:#6b6358; --accent:#9c3f0a;
+  --ok:#166a2a; --warn:#8a6508; --danger:#bd2626;
+  --divider:rgba(107,99,88,.28); --sel-ink:#fffdf5;
+  --font-mono:"JetBrains Mono","Cascadia Mono","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+.dark{
+  --surface:#000000; --raised:#0d0d0d; --overlay:#141414; --scrim:rgba(0,0,0,.6);
+  --ink:#e8e8e8; --muted:#9aa3ad; --accent:#5b9bf8;
+  --ok:#9ece6a; --warn:#e0af68; --danger:#f7768e;
+  --divider:rgba(154,163,173,.26); --sel-ink:#000000;
+}
+[data-theme="grid-notebook"]{
+  --surface:#f8f9fa; --raised:#ffffff; --overlay:#eceef2; --ink:#1f2430; --muted:#5b6572;
+  --accent:#3150cb; --ok:#166a2a; --warn:#8a6508; --danger:#bd2626;
+  --divider:rgba(91,101,114,.28); --sel-ink:#ffffff;
+}
+[data-theme="eink-paper"]{
+  --surface:#e8e8e6; --raised:#f6f6f4; --overlay:#e2e2e0; --ink:#1a1a1a; --muted:#55575a;
+  --accent:#1a1a1a; --ok:#1e5f41; --warn:#80600a; --danger:#ab2222;
+  --divider:rgba(85,87,90,.28); --sel-ink:#f6f6f4;
+}
+[data-theme="high-contrast"]{
+  --surface:#000000; --raised:#0a0a0a; --overlay:#141414; --ink:#ffffff; --muted:#cccccc;
+  --accent:#ffff00; --ok:#00ff00; --warn:#ffff00; --danger:#ff0000;
+  --divider:rgba(204,204,204,.5); --sel-ink:#000000;
+}
+[data-theme="grid-notebook"] body{background-image:linear-gradient(rgba(49,80,203,.06) 1px,transparent 1px),linear-gradient(90deg,rgba(49,80,203,.06) 1px,transparent 1px);background-size:24px 24px}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0; background:var(--surface); color:var(--ink); overflow:auto;
+  font-family:"Kalam","Patrick Hand",system-ui,-apple-system,"Segoe UI",sans-serif; font-size:14px;
+}
+button{font:inherit; color:inherit}
+select,textarea{font:inherit}
+::selection{background:var(--accent); color:var(--sel-ink)}
+.hidden{display:none!important}
+.mono{font-family:var(--font-mono)}
+.app{
+  height:100vh; min-height:720px; min-width:1120px; display:flex; flex-direction:column; gap:6px;
+  padding:0 12px 10px 12px;
+}
+.status-top{
+  position:sticky; top:0; z-index:30; display:flex; align-items:center; gap:7px; flex-wrap:wrap;
+  min-height:24px; padding:4px 2px 3px; background:var(--surface);
+  border-bottom:1px dashed var(--divider); color:var(--muted); font-size:11.5px;
+}
+.status-draft{
+  color:var(--accent); font-weight:600; border:1px dashed var(--accent);
+  border-radius:255px 9px 225px 9px/9px 225px 9px 255px; padding:0 7px;
+}
+.status-hint{margin-left:auto; color:var(--muted)}
+.spacer{flex:1}
+.topbar{flex:none; display:flex; align-items:center; gap:8px; min-height:32px}
+.brand{font-family:"Patrick Hand",cursive; font-size:23px; letter-spacing:.01em; white-space:nowrap}
+.chip{
+  border:1px dashed var(--muted); border-radius:255px 10px 225px 10px/10px 225px 10px 255px;
+  padding:1px 8px; font-size:11.5px; color:var(--muted); white-space:nowrap;
+}
+.btn{
+  border:1px solid var(--muted); border-radius:255px 12px 225px 12px/12px 225px 12px 255px;
+  background:transparent; padding:2px 9px; font-size:11.5px; color:var(--ink); cursor:default; white-space:nowrap;
+}
+.btn:hover{background:var(--overlay)}
+.btn.primary{background:var(--accent); border-color:var(--accent); color:var(--sel-ink)}
+.btn:focus-visible,.theme-btn:focus-visible,.icon-btn:focus-visible,.trace-chip:focus-visible,.tl-head:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
+.theme-btn{
+  border:1px solid var(--divider); background:transparent; border-radius:7px 3px 8px 4px;
+  padding:2px 7px; font-size:11px; color:var(--muted); cursor:default;
+}
+.theme-btn:hover{background:var(--overlay); color:var(--ink)}
+.theme-btn.active{background:var(--overlay); border-color:var(--accent); color:var(--accent); font-weight:600}
+.demo-strip{
+  flex:none; display:flex; align-items:center; gap:6px 10px; flex-wrap:wrap; padding:4px 8px;
+  background:color-mix(in srgb,var(--overlay) 58%,transparent);
+  border:1px dashed var(--divider); border-radius:9px 4px 10px 5px; font-size:11.5px; color:var(--muted);
+}
+.demo-label{font-weight:600; color:var(--accent); white-space:nowrap}
+.demo-strip label{display:flex; align-items:center; gap:4px; white-space:nowrap}
+.demo-strip select{background:var(--raised); color:var(--ink); border:1px dashed var(--muted); border-radius:6px; padding:1px 5px; font-size:11px}
+.demo-sep{width:0; height:16px; border-left:1px dashed var(--divider)}
+#demo-status{color:var(--accent); font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.shell{flex:1; min-height:0; display:flex; gap:10px}
+.sidebar{
+  flex:none; width:216px; display:flex; flex-direction:column; gap:5px; padding:8px;
+  background:var(--raised); border:1px solid var(--divider); border-radius:12px 5px 10px 6px;
+  box-shadow:3px 3px 0 color-mix(in srgb,var(--muted) 22%,transparent);
+}
+.side-head{font-size:11px; color:var(--muted); letter-spacing:.06em; padding:2px 4px 4px; border-bottom:1px dashed var(--divider)}
+.conv{
+  display:flex; flex-direction:column; align-items:flex-start; gap:1px; text-align:left; width:100%;
+  border:1px solid transparent; background:transparent; border-radius:8px 4px 9px 5px; padding:5px 7px; cursor:default;
+}
+.conv:hover{background:color-mix(in srgb,var(--overlay) 70%,transparent)}
+.conv.active{background:var(--overlay); border-color:var(--divider); box-shadow:2px 2px 0 color-mix(in srgb,var(--muted) 28%,transparent)}
+.conv-title{font-size:12.5px; color:var(--ink)}
+.conv-meta{font-size:10px; color:var(--muted)}
+.side-note{margin-top:auto; font-size:10.5px; line-height:1.55; color:var(--muted); border-top:1px dashed var(--divider); padding:7px 3px 1px}
+.chat-panel{
+  flex:1; min-width:0; min-height:0; display:flex; flex-direction:column; overflow:hidden;
+  background:var(--raised); border:1px solid var(--divider); border-radius:10px 4px 12px 6px;
+  box-shadow:3px 3px 0 color-mix(in srgb,var(--muted) 22%,transparent);
+}
+.chat-head{
+  flex:none; display:flex; align-items:center; gap:8px; padding:7px 11px;
+  border-bottom:1px dashed var(--divider); font-size:12px; color:var(--muted); white-space:nowrap;
+}
+.chat-head b{color:var(--ink); font-weight:600; font-size:13px}
+.transcript{flex:1; min-height:0; overflow-y:auto; padding:10px 4px 14px; scroll-behavior:auto}
+.transcript::-webkit-scrollbar{width:8px}
+.transcript::-webkit-scrollbar-thumb{background:var(--divider); border-radius:4px}
+.msg-row{display:flex; gap:8px; padding:4px 10px; position:relative}
+.msg-row.user{flex-direction:row-reverse}
+.msg-row.assistant{padding-top:2px}
+.avatar{
+  flex:none; width:28px; height:28px; border-radius:50%; display:flex; align-items:center; justify-content:center;
+  font-size:11px; color:var(--muted); background:var(--overlay); border:1px solid var(--divider); font-family:"Patrick Hand",cursive;
+}
+.avatar.agent{background:color-mix(in srgb,var(--accent) 15%,transparent); color:var(--accent); border-color:color-mix(in srgb,var(--accent) 45%,transparent)}
+.msg-col{display:flex; flex-direction:column; align-items:flex-start; min-width:0; max-width:80%}
+.msg-row.user .msg-col{align-items:flex-end}
+.bubble{
+  border-radius:10px; padding:9px 12px; font-size:14px; line-height:1.65; width:fit-content; max-width:100%;
+  user-select:text; word-break:break-word;
+}
+.bubble.user{background:color-mix(in srgb,var(--accent) 20%,transparent); color:var(--ink)}
+.bubble.assistant{border:1px solid color-mix(in srgb,var(--muted) 45%,transparent); background:var(--raised)}
+.bubble.assistant.has-trace{padding-top:12px}
+.bubble p{margin:0 0 6px}
+.bubble p:last-child{margin-bottom:0}
+.bubble code{font-family:var(--font-mono); font-size:12px; background:var(--overlay); border:1px solid var(--divider); border-radius:4px; padding:0 3px}
+.stream-caret{display:inline-block; width:6px; height:13px; margin-left:2px; vertical-align:-2px; background:var(--accent); animation:blink .9s steps(1) infinite}
+.trace-wrap{display:flex; flex-direction:column; align-items:flex-start; min-width:0; max-width:100%}
+.trace-chip{
+  position:relative; z-index:2; display:inline-flex; align-items:center; gap:5px; height:24px; max-width:100%;
+  padding:0 10px; margin-left:10px; margin-bottom:-7px;
+  background:color-mix(in srgb,var(--raised) 70%,var(--surface));
+  border:1px solid color-mix(in srgb,var(--muted) 30%,transparent);
+  border-radius:999px;
+  box-shadow:0 1px 2px color-mix(in srgb,var(--ink) 5%,transparent);
+  font-size:11px; color:var(--muted); white-space:nowrap; cursor:default;
+  transition:background-color .15s ease, color .15s ease, border-color .15s ease;
+}
+.trace-chip:hover{background:color-mix(in srgb,var(--overlay) 45%,var(--raised)); color:var(--ink)}
+.trace-chip[aria-expanded="true"]{border-color:color-mix(in srgb,var(--muted) 45%,transparent); background:color-mix(in srgb,var(--overlay) 45%,var(--raised)); color:var(--ink)}
+.chip-icon{display:inline-flex; flex:none; color:var(--muted)}
+.trace-chip:hover .chip-icon,.trace-chip[aria-expanded="true"] .chip-icon{color:var(--muted)}
+.chip-label{overflow:hidden; text-overflow:ellipsis}
+.chip-fail{color:color-mix(in srgb,var(--danger) 72%,var(--muted)); font-weight:600}
+.chip-running{color:var(--muted)}
+.chip-pulse{width:6px; height:6px; border-radius:50%; background:var(--muted); flex:none; animation:livePulse 1.2s ease-in-out infinite}
+.chev{display:inline-flex; flex:none; color:var(--muted); transition:transform .16s ease}
+.trace-chip[aria-expanded="true"] .chev,.tl-head[aria-expanded="true"] .chev,.icon-btn[aria-expanded="true"] .chev{transform:rotate(180deg)}
+.trace-panel{
+  width:540px; max-width:100%; max-height:360px; overflow:auto; margin:10px 0 8px; padding:8px 11px;
+  background:var(--raised); border:1px solid var(--divider); border-radius:10px 4px 12px 6px;
+  box-shadow:1px 1px 0 color-mix(in srgb,var(--muted) 18%,transparent), 0 2px 8px color-mix(in srgb,var(--ink) 5%,transparent);
+}
+.trace-wrap.enter .trace-chip{animation:drawIn .18s ease-out both}
+.trace-wrap.enter .trace-panel{animation:drawIn .18s ease-out both}
+.tp-head{display:flex; align-items:baseline; gap:6px; padding:0 2px 6px; margin-bottom:6px; border-bottom:1px dashed var(--divider); font-size:11px; color:var(--muted)}
+.tp-title{font-weight:600; color:var(--ink); letter-spacing:.02em}
+.tp-meta{margin-left:auto; font-family:var(--font-mono); font-size:10px}
+.timeline{list-style:none; margin:0; padding:0}
+.tl-item{position:relative; display:flex; gap:7px; padding-bottom:10px}
+.tl-item:last-child{padding-bottom:2px}
+.tl-item::before{content:""; position:absolute; left:8.5px; top:18px; bottom:0; border-left:1px dashed var(--divider)}
+.tl-item:last-child::before{display:none}
+.tl-rail{flex:none; width:18px}
+.tl-node{
+  position:relative; z-index:1; width:18px; height:18px; border-radius:50%;
+  display:flex; align-items:center; justify-content:center;
+  background:var(--overlay); border:1px solid var(--divider); color:var(--muted);
+}
+.tl-reasoning .tl-node{color:var(--accent); border-color:color-mix(in srgb,var(--accent) 55%,transparent)}
+.tl-tool_call .tl-node{color:var(--ink)}
+.tl-tool_result .tl-node{color:var(--ok); border-color:color-mix(in srgb,var(--ok) 50%,transparent)}
+.tl-item.error .tl-node{color:var(--danger); border-color:color-mix(in srgb,var(--danger) 55%,transparent)}
+.tl-item.running .tl-node::after{
+  content:""; position:absolute; inset:-3px; border-radius:50%; border:1px solid currentColor; opacity:.55;
+  animation:nodePulse 1.1s ease-out infinite;
+}
+.tl-body{min-width:0; flex:1}
+.tl-head{
+  display:flex; align-items:center; gap:6px; width:100%; margin:0; padding:1px 2px; text-align:left;
+  background:transparent; border:0; border-radius:5px; font:inherit; font-size:12.5px; color:var(--ink); cursor:default;
+}
+.tl-head:hover{background:color-mix(in srgb,var(--overlay) 60%,transparent)}
+.tl-head:disabled{opacity:1; cursor:default}
+.tl-head:disabled:hover{background:transparent}
+.tl-kind{
+  flex:none; font-size:10px; line-height:15px; padding:0 5px; border:1px dashed currentColor;
+  border-radius:255px 7px 225px 7px/7px 225px 7px 255px; color:var(--muted);
+}
+.tl-reasoning .tl-kind{color:var(--accent)}
+.tl-tool_call .tl-kind{color:var(--muted)}
+.tl-tool_result .tl-kind{color:var(--ok)}
+.tl-item.error .tl-kind{color:var(--danger)}
+.tl-title{min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; font-size:12.5px}
+.tl-meta{margin-left:auto; flex:none; font-family:var(--font-mono); font-size:10.5px; color:var(--muted)}
+.tl-item.running .tl-meta{color:var(--accent); font-family:inherit; font-weight:600}
+.tl-summary{
+  margin:1px 2px 0; font-size:12px; line-height:1.5; color:var(--muted);
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; word-break:break-word;
+}
+.tl-item.running .tl-summary{font-style:italic}
+.tl-detail{
+  margin:5px 2px 4px; padding:7px 9px; max-height:220px; overflow:auto;
+  background:var(--overlay); border:1px dashed var(--divider); border-radius:6px 3px 7px 4px;
+  font-size:11.5px; line-height:1.55; color:var(--ink);
+}
+.tl-detail pre{margin:0; font-family:var(--font-mono); font-size:11px; white-space:pre-wrap; word-break:break-word}
+.tl-detail .tl-detail-text{white-space:pre-wrap; word-break:break-word}
+.timeline.compact .tl-item{padding-bottom:8px}
+.timeline.compact .tl-head{font-size:12px}
+.timeline.compact .tl-summary{font-size:11.5px; -webkit-line-clamp:1}
+.turn-row{display:flex; gap:8px; padding:4px 10px 2px}
+.turn-main{min-width:0; flex:1; display:flex; flex-direction:column; align-items:flex-start; gap:6px; padding-top:2px}
+.status-pill{
+  display:flex; flex-direction:column; align-items:flex-start; gap:4px; max-width:540px; padding:6px 10px;
+  background:var(--raised); border:1px solid color-mix(in srgb,var(--muted) 45%,transparent);
+  border-radius:10px 4px 12px 5px; box-shadow:2px 2px 0 color-mix(in srgb,var(--muted) 28%,transparent);
+  transition:opacity .2s ease-out, transform .2s ease-out;
+}
+.status-pill.closing{opacity:0; transform:scale(.96)}
+.pill-row{display:flex; align-items:center; gap:7px; font-size:13px}
+.pill-dots{display:inline-flex; gap:2px; flex:none}
+.pill-dots i{width:4px; height:4px; border-radius:50%; background:var(--muted); animation:dotPulse 1.2s ease-in-out infinite}
+.pill-dots i:nth-child(2){animation-delay:.2s}
+.pill-dots i:nth-child(3){animation-delay:.4s}
+.pill-current{max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.pill-elapsed{flex:none; font-family:var(--font-mono); font-size:11px; color:var(--muted)}
+.icon-btn{
+  flex:none; display:inline-flex; align-items:center; justify-content:center; width:22px; height:22px; padding:0;
+  border:0; border-radius:5px; background:transparent; color:var(--muted); cursor:default;
+}
+.icon-btn:hover{background:var(--overlay); color:var(--ink)}
+.icon-btn:disabled{opacity:.35}
+.pill-summary{
+  width:100%; border-top:1px dashed var(--divider); padding-top:3px; font-size:11px; color:var(--muted);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.pill-timeline{width:460px; max-width:100%; max-height:260px; overflow:auto; margin-top:1px; padding-top:6px; border-top:1px dashed var(--divider)}
+.turn-notice{
+  padding:8px 11px; font-size:12.5px; color:var(--muted); background:var(--raised);
+  border:1px dashed var(--divider); border-radius:9px 4px 10px 5px; line-height:1.55;
+}
+.turn-notice b{color:var(--ink); font-weight:600}
+.demo-hint{
+  margin:6px 10px; padding:8px 11px; font-size:12px; line-height:1.65; color:var(--muted);
+  background:color-mix(in srgb,var(--overlay) 45%,transparent); border:1px dashed var(--divider);
+  border-radius:9px 4px 10px 5px;
+}
+.demo-hint b{color:var(--ink); font-weight:600}
+.demo-hint.compact{margin-top:4px}
+.composer{flex:none; display:flex; gap:8px; align-items:flex-end; padding:8px 11px; border-top:1px dashed var(--divider)}
+.composer textarea{
+  flex:1; min-height:38px; max-height:90px; resize:none; padding:7px 10px; color:var(--ink);
+  background:var(--surface); border:1px dashed var(--divider); border-radius:9px 4px 10px 5px; outline:none;
+}
+.composer textarea:focus-visible{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 55%,transparent)}
+.composer-tip{font-size:10.5px; color:var(--muted); padding-bottom:9px; white-space:nowrap}
+@keyframes drawIn{from{opacity:0; transform:translateY(3px) scale(.98)} to{opacity:1; transform:none}}
+@keyframes dotPulse{0%,100%{opacity:.35; transform:scale(.85)} 50%{opacity:1; transform:scale(1)}}
+@keyframes livePulse{0%,100%{opacity:.45; transform:scale(.85)} 50%{opacity:1; transform:scale(1.15)}}
+@keyframes nodePulse{0%{transform:scale(.8); opacity:.6} 100%{transform:scale(1.55); opacity:0}}
+@keyframes blink{0%,49%{opacity:1} 50%,100%{opacity:0}}
+@media (prefers-reduced-motion: reduce){*{animation:none!important; transition:none!important}}
+
+
+
+
+
+
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="status-top">
+    <span class="status-draft">草案</span>
+    <span>v1 · 2026-12-24 · 关联需求：中间结果摘要进入状态胶囊，模型输出后收为气泡上方摘要 chip（点击展开 timeline）</span>
+    <span class="status-hint">原型 · 不进入构建 / 测试</span>
+  </div>
+  <div class="topbar">
+    <span class="brand">nuomi · 糯米</span>
+    <span class="chip">RoleAgent 对话</span>
+    <span class="chip">中间过程 timeline</span>
+    <span class="spacer"></span>
+    <span class="chip">主题</span>
+    <button type="button" class="theme-btn active" data-theme-btn="paper-light">纸白</button>
+    <button type="button" class="theme-btn" data-theme-btn="chalkboard-dark">黑板</button>
+    <button type="button" class="theme-btn" data-theme-btn="grid-notebook">网格</button>
+    <button type="button" class="theme-btn" data-theme-btn="eink-paper">电纸</button>
+    <button type="button" class="theme-btn" data-theme-btn="high-contrast">高对比</button>
+  </div>
+  <div class="demo-strip">
+    <span class="demo-label">演示</span>
+    <label>场景
+      <select id="scenario-select">
+        <option value="standard">标准回合 · 推理 + 工具 + 输出</option>
+        <option value="reasoning">仅推理</option>
+        <option value="tools">仅工具（含失败命令）</option>
+        <option value="long">长列表（滚动）</option>
+        <option value="plain">纯文本（无中间结果）</option>
+      </select>
+    </label>
+    <label>速度
+      <select id="speed-select">
+        <option value="1">1×</option>
+        <option value="2" selected>2×</option>
+        <option value="4">4×</option>
+      </select>
+    </label>
+    <button type="button" class="btn primary" id="play-btn">▶ 播放本轮</button>
+    <button type="button" class="btn" id="reset-btn">↺ 重置</button>
+    <span class="demo-sep"></span>
+    <span id="demo-status">等待播放：点击「▶ 播放本轮」</span>
+  </div>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="side-head">会话</div>
+      <button type="button" class="conv active"><span class="conv-title">内核重构</span><span class="conv-meta">RoleAgent · 刚刚</span></button>
+      <button type="button" class="conv"><span class="conv-title">Provider 流式排查</span><span class="conv-meta">RoleAgent · 12 分钟前</span></button>
+      <button type="button" class="conv"><span class="conv-title">群聊 · 发布检查</span><span class="conv-meta">Team · 30 分钟前</span></button>
+      <div class="side-note">原型只演示单聊消息流中的中间结果展示；群聊 / 后台 / 定时会话按同一组件接入。</div>
+    </aside>
+    <main class="chat-panel">
+      <div class="chat-head">
+        <b>内核重构</b>
+        <span>·</span>
+        <span>ChatStatusPill 可见性状态机</span>
+        <span class="spacer"></span>
+        <span class="chip">历史 chip 与当前 chip 互斥展开</span>
+      </div>
+      <div class="transcript" id="transcript">
+        <div id="history"></div>
+        <div id="live-area"></div>
+      </div>
+      <div class="composer">
+        <textarea rows="1" readonly aria-label="消息输入（原型占位）">继续追问，或按 Enter 发送（原型不实际发送）…</textarea>
+        <span class="composer-tip">Enter 发送 · Esc 关闭展开面板</span>
+        <button type="button" class="btn primary" disabled>发送</button>
+      </div>
+    </main>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var transcript = document.getElementById("transcript");
+  var liveArea = document.getElementById("live-area");
+  var historyEl = document.getElementById("history");
+
+  var ICON = {
+    spark: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 1.6l1.6 4.2 4.4 1.2-4.4 1.2L8 12.4 6.4 8.2 2 7l4.4-1.2z"/></svg>',
+    tool: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="3" width="12.4" height="10" rx="2"/><path d="M4.4 6.4l2 1.6-2 1.6M8.4 9.6h3.2"/></svg>',
+    check: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="12" height="12" rx="3"/><path d="M5 8.2l2 2 4-4.4"/></svg>',
+    warn: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2l6 11H2z"/><path d="M8 6.4v3.3M8 11.5v.3"/></svg>',
+    chev: '<span class="chev" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg></span>',
+    stop: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/></svg>'
+  };
+
+  function esc(s) {
+    return String(s === undefined || s === null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function escAttr(s) {
+    return esc(s).replace(/"/g, "&quot;");
+  }
+  function fmtMs(ms) {
+    var v = Number(ms) || 0;
+    if (v <= 0) return "0s";
+    return (v / 1000).toFixed(1) + "s";
+  }
+  function truncate(s, n) {
+    var t = String(s || "");
+    return t.length > n ? t.slice(0, n) + "…" : t;
+  }
+  function firstLine(s) {
+    return String(s || "").split("\n")[0];
+  }
+  function md(text, caret) {
+    var blocks = String(text || "").split(/\n\n+/);
+    var html = blocks.map(function (b) {
+      var inline = esc(b).replace(/\n/g, "<br>").replace(/\x60([^\x60]+)\x60/g, "<code>$1</code>");
+      return "<p>" + inline + "</p>";
+    }).join("");
+    if (caret) {
+      var i = html.lastIndexOf("</p>");
+      var span = '<span class="stream-caret" aria-hidden="true"></span>';
+      if (i >= 0) html = html.slice(0, i) + span + html.slice(i);
+      else html += span;
+    }
+    return html;
+  }
+  function wait(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+    function R(dur, summary, detail) { return { kind: "reasoning", durationMs: dur, summary: summary, detail: detail }; }
+  function C(tool, target, dur, args) { return { kind: "tool_call", tool: tool, target: target, durationMs: dur, args: args }; }
+  function T(tool, dur, summary, preview, detail) { return { kind: "tool_result", tool: tool, durationMs: dur, summary: summary, preview: preview, detail: detail, error: false }; }
+  function E(tool, dur, summary, preview, detail) { return { kind: "tool_result", tool: tool, durationMs: dur, summary: summary, preview: preview, detail: detail, error: true }; }
+  function withKeys(items, prefix) {
+    return items.map(function (it, i) {
+      var copy = Object.assign({}, it, { key: prefix + ":" + i, status: "done" });
+      return copy;
+    });
+  }
+
+  var HISTORY = [
+    { role: "user", text: "ChatStatusPill 最近偶尔会闪一下，帮我看看可见性状态机哪里有问题？" },
+    {
+      role: "assistant",
+      traceId: "h1",
+      text: "主要疑点在 \x60streamActive\x60 翻转时的时序：胶囊的显示 / 隐藏由 showTimer 与 hideTimer 两条路径控制，首次 token 的 latch 只覆盖了旧路径。\n\n建议把可见性收敛成单一所有者，并在首 token 到达时同步取消待显示的定时器；同时把中间的推理与工具结果收进胶囊 / chip 的 timeline。",
+      items: withKeys([
+        R(1800, "先对照 ChatStatusPill 的 liveness effect 与 StatusPill 的 closing 过渡，定位闪烁来源。", "先对照 ChatStatusPill 的 liveness effect 与 StatusPill 的 closing 过渡。\n\n疑点：streamActive 翻转时，可见性 effect 会 setClosing(true) 并安排 hideTimer；但 showTimer 只由 scheduleShow 管理，在这个分支里似乎没有清理。\n\n下一步读完整组件确认。"),
+        C("read_file", "ChatStatusPill.tsx", 400, { path: "src/features/chat/ChatStatusPill.tsx", offset: 1, limit: 320 }),
+        T("read_file", 300, "读取 313 行 · 11.9 KB", "L1: import type { ReactNode } from \"react\";", "L1: import type { ReactNode } from \"react\";\nL2: import { useEffect, useRef, useState } from \"react\";\n...\nL142: if (streamActive) {\nL143:   clearTimers();\nL144:   setClosing(true);\nL145:   hideTimerRef.current = window.setTimeout(...);\nL146: }\n...\nL301: scheduleShow();"),
+        R(1400, "确认：streamActive 翻转分支会清理两个定时器；更可疑的是落库消息到达与 delta 空闲窗口重叠。", "确认 streamActive 翻转分支同时清理了 show / hide 定时器，所以泄漏不成立。\n\n更可能的触发链：delta 空闲超过 DELTA_IDLE_MS 后胶囊按设计重新出现，此时落库消息到达、hasStreamText 短暂翻转，胶囊被重新安排显示。\n\n建议：首 token latch 继续作为硬保险，并在 messages 落库接管时取消 showTimer。")
+      ], "h1")
+    }
+  ];
+    var SCENARIOS = {
+    standard: {
+      prompt: '那按你的方案来：把推理和工具调用的摘要收进状态胶囊，输出时在气泡上方放一个 chip，点开就是 timeline。',
+      items: [
+        R(2100, '先定位可见性状态机的竞态：核对 streamActive、firstTokenRef 与落库消息到达的时序。', '先定位可见性状态机的竞态。\n\n检查三处：1) streamActive 翻转时 show / hide 定时器的清理；2) firstTokenRef 的 latch 是否只覆盖旧路径；3) 落库消息到达与 delta 空闲窗口是否重叠。\n\n需要读组件确认，再决定修正点。'),
+        C('read_file', 'ChatStatusPill.tsx', 400, { path: 'src/features/chat/ChatStatusPill.tsx', offset: 1, limit: 120 }),
+        T('read_file', 300, '读取 120 行 · 6.4 KB', 'L1: import type { ReactNode } from "react";', 'L1: import type { ReactNode } from "react";\nL2: import { useEffect, useRef, useState } from "react";\n...\nL118: if (streamActive) {\nL119:   clearTimers();\nL120: }'),
+              R(1600, '初步判断：胶囊重新出现来自 DELTA_IDLE_MS 空闲窗口，而不是定时器泄漏；继续检查 stop / error 分支。', '初步判断：流式输出开始时胶囊已经淡出，但 CLI / 工具停顿超过 DELTA_IDLE_MS 会让它按设计重新出现；如果此时落库消息到达、hasStreamText 短暂翻转，就会看起来像闪回。\n\n继续用 grep 核对 stop / error 分支是否也清理了 showTimer。'),
+        C('grep', 'src/features/chat', 300, { pattern: 'firstTokenRef|streamActive|hideTimerRef', path: 'src/features/chat' }),
+        T('grep', 200, '命中 4 处 · ChatStatusPill.tsx', 'ChatStatusPill.tsx:118: if (streamActive) {', 'ChatStatusPill.tsx:118: if (streamActive) {\nChatStatusPill.tsx:141: firstTokenRef.current = true;\nChatStatusPill.tsx:207: hideTimerRef.current = ...\nChatStatusPill.tsx:241: showTimerRef.current = ...'),
+      ],
+      output: '问题出在可见性状态机的竞态：\n\n1. \x60streamActive\x60 翻转为 \x60true\x60 时会调用 \x60setClosing(true)\x60 并安排 200ms 后卸载胶囊，但 \x60showTimer\x60 在这一分支没有清理。\n2. \x60firstTokenRef\x60 只拦住了旧路径的首 token；接上 liveness 后，首 token 完全依赖 delta 时间戳判断。\n\n修正方式：在 \x60clearTimers()\x60 中同时清掉 show / hide 定时器，并在 \x60hasStreamText\x60 到达时直接关闭可见性状态。\n\n展示层则把中间结果从独立卡片收进胶囊与 chip 的 timeline，消息流只保留提问和回答。'
+    },
+        reasoning: {
+      prompt: '只用推理，不调用工具，帮我比较一下两种状态迁移方案。',
+      items: [
+        R(4200, '把状态流转按阶段拆开：回合开始 → 中间信号 → 首 token → 落库消息接管，逐段比较两个方案。', '把状态流转按阶段拆开比较。\n\n方案 A：继续用 ref + 定时器管理可见性，只在首 token 时 latch。优点是改动小；缺点是 show / hide 两个定时器与流式空闲窗口交织，容易出现闪回，测试要覆盖大量时序组合。\n\n方案 B：把可见性收敛为单一状态机（idle / visible / closing / hidden），所有转移由事件驱动，定时器只是副产物；首 token、落库消息、stop / error 都走同一条关闭边。\n\n结论：优先方案 B，迁移成本主要在 ChatStatusPill，但行为更可预测。'),
+        R(2600, '补一个对照：方案 A 也可以打补丁，但需要额外守卫三种竞态，长期维护成本更高。', '补一个对照：方案 A 若要稳定，需要额外守卫三类竞态——\n\n1. 首 token 与 300ms 延迟显示之间；\n2. delta 空闲重显与落库消息接管之间；\n3. stop / error 与已排队的 hideTimer 之间。\n\n每加一个守卫就多一份隐式状态，不如方案 B 用一个显式状态机承载。')
+      ],
+      output: '结论：选方案 B。\n\n- 可见性只保留一个状态机，定时器只作为副产物；\n- 首 token、落库消息、stop / error 统一走关闭边；\n- 方案 A 虽然改动小，但需要额外守卫三类竞态，越修越脆。\n\n迁移时保留现有 5.8.1 的外部行为，只替换内部状态管理。'
+    },
+        tools: {
+      prompt: '跑一下类型检查和 grep，把失败报错整理给我。',
+      items: [
+        C('exec_command', 'pnpm typecheck', 1500, { cmd: 'pnpm typecheck', cwd: 'nuomi' }),
+        T('exec_command', 350, '退出码 0 · 无类型错误', 'tsc --noEmit (静默通过)', '> nuomi@0.1.0 typecheck\n> tsc --noEmit\n\n(无输出，退出码 0)'),
+        C('grep', 'src/features/chat', 500, { pattern: 'hideTimerRef|showTimerRef', path: 'src/features/chat' }),
+        T('grep', 220, '命中 5 处 · ChatStatusPill.tsx', 'ChatStatusPill.tsx:207: hideTimerRef.current = ...', 'ChatStatusPill.tsx:207: hideTimerRef.current = ...\nChatStatusPill.tsx:210: if (hideTimerRef.current !== null) {\nChatStatusPill.tsx:241: showTimerRef.current = window.setTimeout(...)\nChatStatusPill.tsx:244: clearTimeout(showTimerRef.current);\nChatStatusPill.tsx:301: scheduleShow();'),
+        C('exec_command', 'node scripts/check-timers.mjs', 1100, { cmd: 'node scripts/check-timers.mjs' }),
+        E('exec_command', 300, '退出码 1 · 检测到 1 个未清理定时器', 'stderr: showTimer leaked after close', '> node scripts/check-timers.mjs\n[seed: 3 turns]\nFAIL close() left showTimerRef pending\n  at scheduleShow (scripts/check-timers.mjs:42:7)\nProcess exited with code 1')
+      ],
+      output: '检查结果：\n\n- \x60pnpm typecheck\x60 通过，无类型错误；\n- \x60grep\x60 定位到 \x60showTimerRef / hideTimerRef\x60 共 5 处使用；\n- 辅助脚本 \x60check-timers.mjs\x60 失败：触发关闭后 \x60showTimerRef\x60 仍处于 pending。\n\n建议把两个定时器的清理放进同一个 \x60clearTimers()\x60，在 close / stop / error 三条边统一调用；修复后重跑该脚本即可验证。'
+    },
+        long: {
+      prompt: '长列表压力测试：多轮工具调用和长推理摘要。',
+      items: [
+        R(1500, '先扫一遍相关文件，列出需要核对的状态节点和渲染出口。', '先扫一遍相关文件，列出需要核对的状态节点和渲染出口。\n\n清单：ChatStatusPill、StatusPill、Bubble、MessageList、useSessionStream 以及对应测试文件。重点确认中间事件从实时流到持久化事件的映射是否一致。'),
+        C('read_file', 'ChatStatusPill.tsx', 700, { path: 'src/features/chat/ChatStatusPill.tsx', limit: 320 }),
+        T('read_file', 240, '读取 313 行 · 11.9 KB', 'L1: import type { ReactNode } from "react";', 'L1: import type { ReactNode } from "react";\nL2: import { useEffect, useRef, useState } from "react";\nL3: import { useTranslation } from "react-i18next";\n...\nL300: scheduleShow();\nL301: }, [streamActive, isPending, t]);'),
+        R(2400, '把可见性状态机按输入分类：回合状态、流式文本、delta 时间戳、工具事件四类输入，逐一标注触发边。', '把可见性状态机按输入分类。\n\n1. 回合状态 isPending：开始重置、结束卸载；\n2. 流式文本 hasStreamText：既是首 token 信号，也是旧 latch；\n3. delta 时间戳 lastDeltaAt：驱动 streamActive 与空闲重显；\n4. 工具事件 entries：不能直接改可见性，只能更新摘要文案与 timeline 项。\n\n关键约束：输入交叉时必须只有一个所有者决定可见性。'),
+              C('grep', 'ChatStatusPill.tsx', 500, { pattern: 'setVisible|setClosing|scheduleShow', path: 'src/features/chat/ChatStatusPill.tsx' }),
+        T('grep', 200, '命中 8 处', '47: const scheduleShow = ...', '47: const scheduleShow = () => {\n48:   if (showTimerRef.current !== null) return;\n49:   showTimerRef.current = window.setTimeout(...);\n50: };\n...'),
+        C('read_file', 'Bubble.tsx', 600, { path: 'src/features/chat/Bubble.tsx', limit: 140 }),
+        T('read_file', 260, '读取 142 行 · 6.0 KB', 'L1: import type { MouseEvent } from "react";', 'L1: import type { ReactNode } from "react";\nL62: if (entry.kind === "tool_call") {\nL63:   return <ToolCard ... />;\nL64: }'),
+        R(4200, '如果只在界面上隐藏 ToolCard，历史回放会丢中间信息；需要在事件分组层做归属，并让实时与历史共用同一结构与摘要函数。', '只在 UI 上隐藏 ToolCard 不够。\n\n- 实时流与历史 listEvents 的条目结构不同；\n- 如果不共用 traceModel，实时与落库重载之间会出现条数、摘要或顺序差异；\n- 应先用纯函数分组：按 seq 收集中间项，遇到 assistant 消息即归属并清空；末尾缓冲归属流式气泡；\n- thought 事件需要后端补持久化与实时转发，工具失败需要结构化标记；\n- 组件只消费 items，不关心来源，历史与实时自然一致。'),
+        E('exec_command', 900, '退出码 1 · snapshot 对比失败', 'stderr: live/history trace mismatch: 1 item', '> node scripts/trace-snapshot.mjs\nFAIL.live items=9 history_items=8\nmissing: reasoning 收敛 (duration 800ms)\nProcess exited with code 1')
+      ],
+      output: '长列表结论：\n\n1. 中间结果按紧邻 assistant 消息之前的一组归属，实时流与历史事件共用同一分组纯函数；\n2. 胶囊与 chip 只消费 TraceItem[]，不感知数据来源；\n3. thought 需要后端补采集、持久化与 live 推送，工具失败需要结构化字段；\n4. 快照对比脚本暴露的差异来自末尾缓冲归属：回合结束时缓冲中最后一项必须并入当前流式气泡，否则重载后少一项。\n\n按以上四点修正后，实时与历史 timeline 项数、顺序、摘要一致。'
+    },
+    plain: {
+      prompt: '不用工具，直接告诉我：先有鸡还是先有蛋？',
+      items: [],
+      output: '按演化论回答：先有蛋。\n\n某种接近鸡的祖先产下了一枚带有可遗传突变的蛋，孵出了第一只符合「鸡」定义的个体——所以蛋比鸡先出现。当然，如果问的是「鸡蛋」还是「鸡」，也可以说这个定义问题本身没有唯一答案。'
+    }
+  };
+    function sumDur(items) {
+    return items.reduce(function (acc, it) { return acc + (Number(it.durationMs) || 0); }, 0);
+  }
+  function summarize(items) {
+    var reasonMs = 0, toolCount = 0, resultCount = 0, failCount = 0;
+    var running = false, reasoningRunning = false;
+    items.forEach(function (it) {
+      if (it.status === "running") {
+        running = true;
+        if (it.kind === "reasoning") reasoningRunning = true;
+      }
+      if (it.kind === "reasoning" && it.status !== "running") reasonMs += Number(it.durationMs) || 0;
+      if (it.kind === "tool_call") toolCount += 1;
+      if (it.kind === "tool_result") resultCount += 1;
+      if (it.error) failCount += 1;
+    });
+    var parts = [];
+    if (reasonMs > 0) parts.push("已思考 " + fmtMs(reasonMs));
+    else if (reasoningRunning) parts.push("思考中…");
+    if (toolCount > 0) parts.push("已调用 " + toolCount + " 次工具");
+    if (!parts.length && running) parts.push("正在处理…");
+    if (!parts.length) parts.push("中间结果");
+    var pillParts = [];
+    if (reasonMs > 0) pillParts.push("推理 " + fmtMs(reasonMs));
+    else if (reasoningRunning) pillParts.push("推理进行中");
+    if (toolCount > 0) pillParts.push("工具 " + toolCount);
+    if (resultCount > 0) pillParts.push("结果 " + resultCount);
+    if (!pillParts.length) pillParts.push(running ? "进行中…" : "已记录");
+    return {
+      text: parts.join(" · "),
+      running: running,
+      failCount: failCount,
+      pill: "中间结果 · " + pillParts.join(" · ")
+    };
+  }
+  function chipSummaryHtml(items) {
+    var s = summarize(items);
+    var html = '<span class="chip-label">' + esc(s.text) + '</span>';
+    if (s.running) html += '<span class="chip-running"> · 进行中</span>';
+    if (s.failCount > 0) html += '<span class="chip-fail"> · ' + s.failCount + ' 项失败</span>';
+    return { html: html, s: s };
+  }
+    var state = {
+    scenario: "standard", speed: 2, stage: "idle", items: [], output: "",
+    streaming: false, closing: false, startedAt: 0,
+    pillExpanded: false, openTrace: null, openItems: {}, stick: true
+  };
+  var runSeq = 0;
+  var runActive = false;
+
+  function itemIcon(it) {
+    if (it.kind === "reasoning") return ICON.spark;
+    if (it.kind === "tool_call") return ICON.tool;
+    return it.error ? ICON.warn : ICON.check;
+  }
+  function itemTitle(it) {
+    if (it.kind === "reasoning") return it.status === "running" ? "思考中…" : "思考 " + fmtMs(it.durationMs);
+    if (it.kind === "tool_call") return it.tool + (it.target ? " · " + it.target : "");
+    return (it.tool ? it.tool + " · " : "") + firstLine(it.summary);
+  }
+  function itemBadge(it) {
+    if (it.kind === "reasoning") return "推理";
+    if (it.kind === "tool_call") return "工具调用";
+    if (it.status === "running") return "工具结果";
+    return it.error ? "工具失败" : "工具结果";
+  }
+  function itemPreview(it) {
+    if (it.status === "running") return it.kind === "reasoning" ? "正在思考…" : "正在执行…";
+    if (it.kind === "reasoning") return it.summary;
+    if (it.kind === "tool_call") return JSON.stringify(it.args || {});
+    return firstLine(it.preview || it.summary);
+  }
+  function itemDetail(it) {
+    if (it.kind === "reasoning") return '<div class="tl-detail-text">' + esc(it.detail || it.summary) + '</div>';
+    if (it.kind === "tool_call") {
+      var pretty = "";
+      try { pretty = JSON.stringify(it.args || {}, null, 2); } catch (e) { pretty = String(it.args); }
+      return '<pre>' + esc(pretty) + '</pre>';
+    }
+    return '<pre>' + esc(it.detail || it.summary) + '</pre>';
+  }
+  function currentStatusText(items) {
+    if (!items.length) return "🤔 正在思考…";
+    var it = items[items.length - 1];
+    var running = it.status === "running";
+    if (it.kind === "reasoning") {
+      return running ? "🧠 推理中：" + truncate(it.summary, 28) : "🧠 思考完成 · " + fmtMs(it.durationMs);
+    }
+    if (it.kind === "tool_call") {
+      var target = it.target ? "（" + it.target + "）" : "";
+      return running ? "🔧 调用 " + it.tool + target + "…" : "🔧 已调用 " + it.tool + target;
+    }
+    if (running) return "📦 正在处理 " + it.tool + " 结果…";
+    if (it.error) return "⚠️ 工具失败：" + truncate(firstLine(it.summary), 24);
+    return "📦 工具结果：" + truncate(firstLine(it.summary), 22);
+  }
+    function timelineItemHtml(it) {
+    var running = it.status === "running";
+    var expanded = !running && state.openItems[it.key] === true;
+    var cls = "tl-item tl-" + it.kind + (it.error ? " error" : "") + (running ? " running" : "");
+    var meta = running ? "运行中" : fmtMs(it.durationMs);
+    var head = '<button type="button" class="tl-head"' + (running ? ' disabled' : '')
+      + ' aria-expanded="' + String(expanded) + '" data-tl-head="' + escAttr(it.key) + '"'
+      + ' data-focus-key="item-' + escAttr(it.key) + '">'
+      + '<span class="tl-kind">' + itemBadge(it) + '</span>'
+      + '<span class="tl-title">' + esc(itemTitle(it)) + '</span>'
+      + '<span class="tl-meta">' + esc(meta) + '</span>'
+      + (running ? '' : ICON.chev) + '</button>';
+    var detail = '<div class="tl-detail' + (expanded ? '' : ' hidden') + '">' + itemDetail(it) + '</div>';
+    return '<li class="' + cls + '">'
+      + '<span class="tl-rail"><span class="tl-node">' + itemIcon(it) + '</span></span>'
+      + '<div class="tl-body">' + head
+      + '<p class="tl-summary">' + esc(itemPreview(it)) + '</p>'
+      + detail + '</div></li>';
+  }
+  function timelineHtml(items, compact) {
+    var rows = items.map(function (it) { return timelineItemHtml(it); }).join("");
+    return '<ol class="timeline' + (compact ? ' compact' : '') + '" aria-label="中间结果 timeline">' + rows + '</ol>';
+  }
+    function traceChipHtml(items, traceId, enter) {
+    if (!items || !items.length) return "";
+    var open = state.openTrace === traceId;
+    var sum = chipSummaryHtml(items);
+    var total = sumDur(items);
+    var label = (open ? "收起" : "展开") + "中间结果轨迹：" + sum.s.text + (sum.s.failCount ? "，" + sum.s.failCount + " 项失败" : "");
+    var lead = sum.s.running
+      ? '<span class="chip-pulse" aria-hidden="true"></span>'
+      : '<span class="chip-icon" aria-hidden="true">' + ICON.spark + '</span>';
+    var head = '<button type="button" class="trace-chip" data-trace-chip="' + traceId + '"'
+      + ' aria-expanded="' + String(open) + '" aria-controls="panel-' + traceId + '"'
+      + ' aria-label="' + escAttr(label) + '" data-focus-key="chip-' + traceId + '">'
+      + lead + sum.html + ICON.chev + '</button>';
+    var meta = items.length + " 项 · 总用时 " + fmtMs(total);
+    var panel = '<div class="trace-panel' + (open ? '' : ' hidden') + '" id="panel-' + traceId + '">'
+      + '<div class="tp-head"><span class="tp-title">中间过程</span><span class="tp-meta">' + meta + '</span></div>'
+      + timelineHtml(items, false) + '</div>';
+    return '<div class="trace-wrap' + (enter ? ' enter' : '') + '" data-trace-wrap="' + traceId + '">' + head + panel + '</div>';
+  }
+    function userRowHtml(text) {
+    return '<div class="msg-row user"><div class="avatar" aria-hidden="true">你</div>'
+      + '<div class="msg-col"><div class="bubble user">' + md(text, false) + '</div></div></div>';
+  }
+  function assistantRowHtml(traceId, items, text, streaming, enter) {
+    var has = !!(items && items.length);
+    var trace = has ? traceChipHtml(items, traceId, enter) : '';
+    var bubble = '<div class="bubble assistant' + (has ? ' has-trace' : '') + '">' + md(text, streaming) + '</div>';
+    return '<div class="msg-row assistant"><div class="avatar agent" aria-hidden="true">糯</div><div class="msg-col">' + trace + bubble + '</div></div>';
+  }
+  function renderHistory() {
+    var html = '';
+    HISTORY.forEach(function (m) {
+      html += m.role === 'user' ? userRowHtml(m.text) : assistantRowHtml(m.traceId, m.items, m.text, false, false);
+    });
+    html += userRowHtml(SCENARIOS[state.scenario].prompt);
+    historyEl.innerHTML = html;
+  }
+    function pillHtml() {
+    var items = state.items;
+    var sum = summarize(items);
+    var current = currentStatusText(items);
+    var expanded = state.pillExpanded;
+    var elapsed = Math.max(0, Math.floor((Date.now() - state.startedAt) / 1000));
+    var dots = '<span class="pill-dots" aria-hidden="true"><i></i><i></i><i></i></span>';
+    var stopBtn = '<button type="button" class="icon-btn" data-stop aria-label="停止" title="停止" data-focus-key="pill-stop">' + ICON.stop + '</button>';
+    var expandBtn = '<button type="button" class="icon-btn" data-pill-toggle aria-expanded="' + String(expanded) + '" aria-controls="pill-timeline" aria-label="' + (expanded ? '收起状态详情' : '展开状态详情') + '" data-focus-key="pill-toggle"' + (items.length ? '' : ' disabled') + '>' + ICON.chev + '</button>';
+    var summary = '';
+    if (items.length) {
+      summary = '<div class="pill-summary">' + esc(sum.pill) + '</div>';
+      summary += '<div class="pill-timeline' + (expanded ? '' : ' hidden') + '" id="pill-timeline">' + timelineHtml(items, true) + '</div>';
+    }
+    return '<div class="turn-row" data-testid="agent-turn-row"><div class="avatar agent" aria-hidden="true">糯</div><div class="turn-main">'
+      + '<div class="status-pill' + (state.closing ? ' closing' : '') + '" data-testid="status-pill">'
+      + '<div class="pill-row">' + dots + '<span class="pill-current" data-pill-current aria-live="polite">' + esc(current) + '</span>'
+      + '<span class="pill-elapsed" data-elapsed aria-label="已等待 ' + elapsed + ' 秒">' + elapsed + 's</span>'
+      + stopBtn + expandBtn + '</div>' + summary + '</div></div></div>';
+  }
+    function hintHtml(compact) {
+    var tip = compact
+      ? '回合完成：点击上方摘要 chip 展开中间结果 timeline；点击「↺ 重置」或切换场景重播。'
+      : '<b>原型演示：</b>点击上方「▶ 播放本轮」。先出现<b>状态胶囊</b>（可展开 timeline）；模型开始输出时胶囊淡出，<b>摘要 chip</b> 悬浮到流式气泡上方。点击 chip / 时间线条目体验展开，支持键盘 ↑↓ / Enter / Esc；历史消息上的 chip 也可直接点击。';
+    return '<div class="demo-hint' + (compact ? ' compact' : '') + '">' + tip + '</div>';
+  }
+  function liveAreaHtml() {
+    if (state.stage === 'idle') return hintHtml(false);
+    if (state.stage === 'pending') return pillHtml();
+    if (state.stage === 'output' || state.stage === 'done') {
+      var enter = state.animateChip === true;
+      state.animateChip = false;
+      var row = assistantRowHtml('live', state.items, state.output, state.streaming, enter);
+      if (state.stage === 'done') {
+        if (state.items.length) row += hintHtml(true);
+        else row += '<div class="demo-hint compact">该场景没有中间结果，因此不显示摘要 chip；点击「▶ 播放本轮」可与「标准回合」对比演示。</div>';
+      }
+      return row;
+    }
+    if (state.stage === 'stopped') {
+      return '<div class="turn-row"><div class="avatar agent" aria-hidden="true">糯</div><div class="turn-main"><div class="turn-notice"><b>⏹ 已停止</b> · 原型演示已取消本回合，点击「▶ 播放本轮」重新开始。</div></div></div>' + hintHtml(true);
+    }
+    return '';
+  }
+    function syncPanelOpenUI() {
+    var wraps = document.querySelectorAll('[data-trace-wrap]');
+    for (var i = 0; i < wraps.length; i++) {
+      var wrap = wraps[i];
+      var id = wrap.getAttribute('data-trace-wrap');
+      var open = state.openTrace === id;
+      var chip = wrap.querySelector('.trace-chip');
+      var panel = wrap.querySelector('.trace-panel');
+      if (chip) chip.setAttribute('aria-expanded', String(open));
+      if (panel) panel.classList.toggle('hidden', !open);
+    }
+  }
+  function findFocus(key) {
+    var els = document.querySelectorAll('[data-focus-key]');
+    for (var i = 0; i < els.length; i++) {
+      if (els[i].getAttribute('data-focus-key') === key) return els[i];
+    }
+    return null;
+  }
+  function updateElapsed() {
+    var el = document.querySelector('[data-elapsed]');
+    if (!el || state.stage !== 'pending') return;
+    var sec = Math.max(0, Math.floor((Date.now() - state.startedAt) / 1000));
+    el.textContent = sec + 's';
+    el.setAttribute('aria-label', '已等待 ' + sec + ' 秒');
+  }
+  function renderLive() {
+    var active = document.activeElement;
+    var focusKey = active && active.getAttribute ? active.getAttribute('data-focus-key') : null;
+    liveArea.innerHTML = liveAreaHtml();
+    syncPanelOpenUI();
+    if (focusKey) {
+      var el = findFocus(focusKey);
+      if (el && !el.disabled) el.focus({ preventScroll: true });
+    }
+    if (state.stick) transcript.scrollTop = transcript.scrollHeight;
+  }
+    function setStatus(msg) { document.getElementById('demo-status').textContent = msg; }
+  function stopDemo() {
+    runSeq++;
+    runActive = false;
+    state.stage = 'stopped';
+    state.items = [];
+    state.output = '';
+    state.streaming = false;
+    state.closing = false;
+    state.pillExpanded = false;
+    if (state.openTrace === 'live') state.openTrace = null;
+    state.openItems = {};
+    setStatus('已停止：点击「▶ 播放本轮」重新开始');
+    renderLive();
+  }
+  function resetDemo() {
+    runSeq++;
+    runActive = false;
+    state.stage = 'idle';
+    state.items = [];
+    state.output = '';
+    state.streaming = false;
+    state.closing = false;
+    state.pillExpanded = false;
+    state.openTrace = null;
+    state.openItems = {};
+    state.animateChip = false;
+    state.stick = true;
+    setStatus('等待播放：点击「▶ 播放本轮」');
+    renderHistory();
+    renderLive();
+    transcript.scrollTop = transcript.scrollHeight;
+  }
+    async function playTurn() {
+    if (runActive) return;
+    runActive = true;
+    var my = ++runSeq;
+    var sc = SCENARIOS[state.scenario];
+    state.stage = 'pending';
+    state.items = [];
+    state.output = '';
+    state.streaming = false;
+    state.closing = false;
+    state.startedAt = Date.now();
+    state.pillExpanded = false;
+    state.openTrace = null;
+    state.openItems = {};
+    state.animateChip = false;
+    state.stick = true;
+    setStatus('进行中：状态胶囊显示当前中间结果摘要');
+    renderHistory();
+    renderLive();
+    transcript.scrollTop = transcript.scrollHeight;
+    if (sc.items.length === 0) {
+      await wait(650 / state.speed);
+      if (my !== runSeq) return;
+    }
+    for (var i = 0; i < sc.items.length; i++) {
+      if (my !== runSeq) return;
+      var it = Object.assign({}, sc.items[i], { key: 'live:' + i, status: 'running' });
+      state.items.push(it);
+      renderLive();
+      var sim = Math.min(950, Math.max(190, (it.durationMs || 400) * 0.45)) / state.speed;
+      await wait(sim);
+      if (my !== runSeq) return;
+      it.status = it.error ? 'error' : 'done';
+      setStatus('进行中：状态胶囊 · ' + itemBadge(it));
+      renderLive();
+    }
+    if (my !== runSeq) return;
+    state.closing = true;
+    renderLive();
+    await wait(200 / Math.min(state.speed, 2));
+    if (my !== runSeq) return;
+    state.closing = false;
+    state.stage = 'output';
+    state.streaming = true;
+    state.output = '';
+    state.animateChip = true;
+    setStatus('模型输出中：胶囊淡出，摘要 chip 悬浮到气泡上方');
+    renderLive();
+    var text = sc.output || '';
+    for (var k = 1; k <= text.length; k++) {
+      if (my !== runSeq) return;
+      state.output = text.slice(0, k);
+      renderLive();
+      if (k % 2 === 0) await wait(26 / state.speed);
+    }
+    state.streaming = false;
+    state.stage = 'done';
+    runActive = false;
+    setStatus('回合完成：点击 chip 展开 timeline');
+    renderLive();
+  }
+    function toggleTrace(id) {
+    var opening = state.openTrace !== id;
+    state.openTrace = opening ? id : null;
+    if (state.pillExpanded) {
+      state.pillExpanded = false;
+      renderLive();
+    }
+    syncPanelOpenUI();
+    if (opening) {
+      var panel = document.getElementById('panel-' + id);
+      if (panel) setTimeout(function () { panel.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }, 20);
+    }
+  }
+  function toggleItem(head) {
+    var key = head.getAttribute('data-tl-head');
+    var body = head.parentNode;
+    var detail = body ? body.querySelector('.tl-detail') : null;
+    if (!detail) return;
+    var open = head.getAttribute('aria-expanded') === 'true';
+    head.setAttribute('aria-expanded', String(!open));
+    detail.classList.toggle('hidden', open);
+    state.openItems[key] = !open;
+  }
+  function closePanels() {
+    var changed = false;
+    if (state.openTrace !== null) {
+      state.openTrace = null;
+      syncPanelOpenUI();
+      changed = true;
+    }
+    if (state.pillExpanded) {
+      state.pillExpanded = false;
+      renderLive();
+      changed = true;
+    }
+    return changed;
+  }
+    document.addEventListener('click', function (e) {
+    var t = e.target;
+    if (!t || !t.closest) return;
+    var stopBtn = t.closest('[data-stop]');
+    if (stopBtn) { stopDemo(); return; }
+    var pillBtn = t.closest('[data-pill-toggle]');
+    if (pillBtn) {
+      if (pillBtn.disabled) return;
+      state.pillExpanded = !state.pillExpanded;
+      renderLive();
+      return;
+    }
+    var chip = t.closest('[data-trace-chip]');
+    if (chip) {
+      toggleTrace(chip.getAttribute('data-trace-chip'));
+      return;
+    }
+    var head = t.closest('[data-tl-head]');
+    if (head) {
+      if (!head.disabled) toggleItem(head);
+      return;
+    }
+    if (t.closest('.trace-panel') || t.closest('.pill-timeline')) return;
+    closePanels();
+  });
+  transcript.addEventListener('scroll', function () {
+    state.stick = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 100;
+  });
+    document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') {
+      if (state.openTrace !== null) {
+        var id = state.openTrace;
+        state.openTrace = null;
+        syncPanelOpenUI();
+        var chip = findFocus('chip-' + id);
+        if (chip) chip.focus();
+        return;
+      }
+      if (state.pillExpanded) {
+        state.pillExpanded = false;
+        renderLive();
+        var pillBtn = findFocus('pill-toggle');
+        if (pillBtn) pillBtn.focus();
+        return;
+      }
+    }
+    var target = e.target;
+    var head = target && target.closest ? target.closest('.tl-head') : null;
+    if (!head || head.disabled) return;
+    var isNav = e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End';
+    if (!isNav) return;
+    var timeline = head.closest('.timeline');
+    if (!timeline) return;
+    var heads = Array.prototype.slice.call(timeline.querySelectorAll('.tl-head:not([disabled])'));
+    var idx = heads.indexOf(head);
+    if (idx < 0) return;
+    if (e.key === 'ArrowDown') idx = Math.min(heads.length - 1, idx + 1);
+    else if (e.key === 'ArrowUp') idx = Math.max(0, idx - 1);
+    else if (e.key === 'Home') idx = 0;
+    else idx = heads.length - 1;
+    e.preventDefault();
+    heads[idx].focus();
+  });
+    var themeBtns = document.querySelectorAll('[data-theme-btn]');
+  for (var ti = 0; ti < themeBtns.length; ti++) {
+    themeBtns[ti].addEventListener('click', function () {
+      var name = this.getAttribute('data-theme-btn');
+      document.documentElement.setAttribute('data-theme', name);
+      document.documentElement.classList.toggle('dark', name === 'chalkboard-dark');
+      for (var j = 0; j < themeBtns.length; j++) {
+        themeBtns[j].classList.toggle('active', themeBtns[j] === this);
+      }
+    });
+  }
+  document.getElementById('play-btn').addEventListener('click', function () { playTurn(); });
+  document.getElementById('reset-btn').addEventListener('click', function () { resetDemo(); });
+    document.getElementById('scenario-select').addEventListener('change', function (e) {
+    state.scenario = e.target.value;
+    resetDemo();
+  });
+  document.getElementById('speed-select').addEventListener('change', function (e) {
+    state.speed = Number(e.target.value) || 2;
+  });
+  setInterval(updateElapsed, 250);
+  renderHistory();
+  renderLive();
+  transcript.scrollTop = transcript.scrollHeight;
+})();
+
+
+
+
+
+
+
+
+
+
+
+</script>
+</body>
+</html>

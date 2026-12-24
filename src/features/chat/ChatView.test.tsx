@@ -55,7 +55,13 @@ describe("ChatView — live token stream (AC10)", () => {
 
     renderWithProviders(<ChatView />);
     expect(await screen.findByText("帮我看看这个 bug")).toBeInTheDocument();
-    expect(screen.getByText("read_file")).toBeInTheDocument();
+    // Intermediate tool traffic is grouped into the summary chip; expanding
+    // the chip reveals the timeline with the tool call name.
+    const chip = screen.getByRole("button", { name: /展开中间结果轨迹/ });
+    expect(screen.getByText("已调用 1 次工具")).toBeInTheDocument();
+    fireEvent.click(chip);
+    expect(screen.getByRole("button", { name: /收起中间结果轨迹/ })).toBeInTheDocument();
+    expect(await screen.findByText(/read_file/)).toBeInTheDocument();
   });
 
   it("swaps the live buffer for the persisted message without duplication", async () => {

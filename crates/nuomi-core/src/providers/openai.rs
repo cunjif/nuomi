@@ -200,6 +200,17 @@ fn parse_usage(v: Option<&Value>) -> Option<Usage> {
     })
 }
 
+/// Extracts incremental reasoning content from an OpenAI-compatible chunk.
+/// DeepSeek-style providers use `delta.reasoning_content`; some gateways
+/// expose `delta.reasoning`. Returns `None` for ordinary text chunks.
+pub(crate) fn stream_reasoning_delta(chunk: &Value) -> Option<&str> {
+    let delta = chunk.get("choices")?.as_array()?.first()?.get("delta")?;
+    delta
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .or_else(|| delta.get("reasoning").and_then(Value::as_str))
+}
+
 /// Applies one streaming chunk to the accumulating response.
 pub(crate) fn apply_chunk(state: &mut ChatResponse, chunk: &Value) {
     let Some(choice) = chunk
@@ -337,6 +348,16 @@ impl LlmProvider for OpenAiCompatibleClient {
                     };
                     if let Ok(chunk) = serde_json::from_str::<Value>(&payload) {
                         apply_chunk(&mut state, &chunk);
+                        if let Some(piece) = stream_reasoning_delta(&chunk) {
+                            if !piece.is_empty()
+                                && tx
+                                    .send(Ok(StreamEvent::ReasoningDelta(piece.to_string())))
+                                    .await
+                                    .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
                         if state.content.len() > emitted {
                             let delta = state.content[emitted..].to_string();
                             emitted = state.content.len();
@@ -478,5 +499,15 @@ mod tests {
         });
         assert_eq!(body, legacy);
         assert!(body["messages"][1]["content"].is_string());
+    }
+
+    #[test]
+    fn stream_reasoning_delta_reads_reasoning_content_or_reasoning() {
+        let c1 = json!({"choices":[{"delta":{"reasoning_content":"step "}}]});
+        assert_eq!(stream_reasoning_delta(&c1), Some("step "));
+        let c2 = json!({"choices":[{"delta":{"reasoning":"thought"}}]});
+        assert_eq!(stream_reasoning_delta(&c2), Some("thought"));
+        let c3 = json!({"choices":[{"delta":{"content":"text"}}]});
+        assert_eq!(stream_reasoning_delta(&c3), None);
     }
 }

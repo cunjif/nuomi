@@ -357,6 +357,7 @@ impl GroupChatExecutor {
                         cb(&role.id, &role.name, &delta);
                     }
                 }
+                StreamEvent::ReasoningDelta(_) => {}
                 StreamEvent::Completed(response) => return Ok(response),
             }
         }

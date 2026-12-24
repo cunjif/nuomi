@@ -229,6 +229,11 @@ fn parse_usage(v: Option<&Value>) -> Option<Usage> {
 }
 
 /// Parses a non-streaming response body.
+/// Extracts an Anthropic `thinking_delta` payload from an SSE event.
+pub(crate) fn stream_thinking_delta(event: &Value) -> Option<&str> {
+    event.get("delta")?.get("thinking").and_then(Value::as_str)
+}
+
 pub(crate) fn parse_response(body: &Value) -> Result<ChatResponse, ProviderError> {
     if let Some(err) = body.get("error") {
         return Err(ProviderError::Protocol {
@@ -360,6 +365,18 @@ impl LlmProvider for AnthropicCompatibleClient {
                     match event.get("type").and_then(Value::as_str) {
                         Some("content_block_delta") => {
                             let delta = event.get("delta");
+                            // Anthropic extended thinking streams as
+                            // `thinking_delta` with the text under `thinking`.
+                            if let Some(thinking) = stream_thinking_delta(&event) {
+                                if !thinking.is_empty()
+                                    && tx
+                                        .send(Ok(StreamEvent::ReasoningDelta(thinking.to_string())))
+                                        .await
+                                        .is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
                             if let Some(text) =
                                 delta.and_then(|d| d.get("text")).and_then(Value::as_str)
                             {
@@ -579,5 +596,13 @@ mod tests {
         request.cache_retention = CacheRetention::Long;
         let long = build_body(&request, false);
         assert_eq!(long["system"][0]["cache_control"]["ttl"], "1h");
+    }
+
+    #[test]
+    fn stream_thinking_delta_reads_thinking_field() {
+        let event = json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"step"}});
+        assert_eq!(stream_thinking_delta(&event), Some("step"));
+        let text = json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}});
+        assert_eq!(stream_thinking_delta(&text), None);
     }
 }

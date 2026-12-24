@@ -3,7 +3,10 @@ import { useEffect, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useStickToBottom } from "../../components/ui/useStickToBottom";
 import { Bubble } from "./Bubble";
+import { SpeakerAside } from "./SpeakerAside";
+import { TraceChip } from "./TraceChip";
 import { AuthorizationBubble } from "./AuthorizationBubble";
+import { buildChatRows, traceDomKey, type ChatRow } from "./traceModel";
 import type { AuthorizationRequest } from "./useAuthorizationStream";
 import type { ChatEntry } from "./useSessionStream";
 
@@ -43,6 +46,8 @@ interface MessageListProps {
   authorizationNow?: number;
   /** Refresh hook after a resolution lands (invalidates the stream). */
   onAuthorizationResolved?: () => void;
+  /** Active turn owns unclaimed trailing intermediates via the status capsule. */
+  suppressTrailingTrace?: boolean;
 }
 
 /** Plain list below the threshold; virtualized above it (AC11). */
@@ -50,26 +55,32 @@ const VIRTUALIZE_THRESHOLD = 100;
 
 /** User-side classifier for role-gap grouping: tool traffic belongs to
  *  the agent side, so only user messages flip the speaker. */
-function isUserSide(entry: ChatEntry): boolean {
-  return entry.kind === "message" && entry.role === "user";
+function rowMessageSide(row: ChatRow | undefined): "user" | "agent" | null {
+  if (row === undefined || row.kind !== "message" || row.entry.kind !== "message") return null;
+  return row.entry.role === "user" ? "user" : "agent";
 }
 
-/** A message opens a gap when the previous entry spoke as the other side
- *  (user ↔ agent) — WeChat-style breathing room between the two parties. */
-function opensRoleGap(entries: ChatEntry[], index: number): boolean {
-  const entry = index > 0 ? entries[index] : undefined;
-  const prev = index > 0 ? entries[index - 1] : undefined;
-  if (entry === undefined || prev === undefined || entry.kind !== "message") return false;
-  return isUserSide(prev) !== isUserSide(entry);
+/** A message row opens a gap when the previous message row spoke as the
+ *  other side (user ↔ agent) — WeChat-style breathing room between parties. */
+function opensRowRoleGap(rows: ChatRow[], index: number): boolean {
+  const side = rowMessageSide(rows[index]);
+  if (side === null) return false;
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const prevSide = rowMessageSide(rows[i]);
+    if (prevSide !== null) return prevSide !== side;
+  }
+  return false;
 }
 
-export function MessageList({ entries, streamingId, footer, footerKey, agentName, agentSeed, onQuote, onQuoteClick, onRollback, onBtw, authorizations, authorizationNow, onAuthorizationResolved }: MessageListProps): ReactNode {
+export function MessageList({ entries, streamingId, footer, footerKey, agentName, agentSeed, onQuote, onQuoteClick, onRollback, onBtw, authorizations, authorizationNow, onAuthorizationResolved, suppressTrailingTrace = false }: MessageListProps): ReactNode {
   const virtualized = entries.length > VIRTUALIZE_THRESHOLD;
   const { scrollRef, scrollToBottomIfStuck } = useStickToBottom({ rebindKey: virtualized });
+  const rows = buildChatRows(entries, { suppressTrailingTrace });
 
   // WeChat-style bubble toolbar: at most one bubble's toolbar is open at a
   // time; the id tracks which entry owns it.
   const [toolbarEntryId, setToolbarEntryId] = useState<string | null>(null);
+  const [openTraceId, setOpenTraceId] = useState<string | null>(null);
 
   // Clicking anywhere outside a message row closes the open toolbar.
   useEffect(() => {
@@ -83,40 +94,97 @@ export function MessageList({ entries, streamingId, footer, footerKey, agentName
     return () => document.removeEventListener("mousedown", onDocMouseDown);
   }, [toolbarEntryId]);
 
+  // Only one trace chip panel is open at a time; clicks outside any trace
+  // wrap (and Esc) collapse it and return focus to the chip.
+  useEffect(() => {
+    if (openTraceId === null) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target === null || target.closest("[data-trace-wrap]") !== null) return;
+      setOpenTraceId(null);
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [openTraceId]);
+
+  useEffect(() => {
+    if (openTraceId === null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const chip = document.getElementById(`trace-chip-${traceDomKey(openTraceId)}`);
+      setOpenTraceId(null);
+      chip?.focus();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [openTraceId]);
+
   // Snap to the latest message whenever the list grows or the streaming
   // bubble updates — but only while the user is following the tail.
   const lastText = entries[entries.length - 1]?.text ?? "";
   useEffect(() => {
     scrollToBottomIfStuck();
-  }, [entries.length, lastText, streamingId, virtualized, footerKey, scrollToBottomIfStuck]);
+  }, [rows.length, lastText, streamingId, virtualized, footerKey, scrollToBottomIfStuck]);
 
   const virtualizer = useVirtualizer({
-    count: entries.length,
+    count: rows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 56,
     overscan: 10,
     enabled: virtualized,
   });
 
+  const handleTraceToggle = (traceId: string, nextOpen: boolean): void => {
+    setOpenTraceId(nextOpen ? traceId : null);
+  };
+
+  const renderRowContent = (row: ChatRow, rowIndex: number): ReactNode => {
+    if (row.kind === "orphan_trace") {
+      return (
+        <div className="flex gap-2 px-3 py-1">
+          <SpeakerAside name={agentName ?? "assistant"} seed={agentSeed} />
+          <div className="flex min-w-0 max-w-[80%] flex-col items-start">
+            <TraceChip
+              traceId={row.traceId}
+              items={row.traceItems}
+              open={openTraceId === row.traceId}
+              onToggle={handleTraceToggle}
+            />
+          </div>
+        </div>
+      );
+    }
+    const entry = row.entry;
+    return (
+      <Bubble
+        entry={entry}
+        streaming={entry.id === streamingId}
+        agentName={agentName}
+        agentSeed={agentSeed}
+        onQuote={onQuote}
+        onQuoteClick={onQuoteClick}
+        onRollback={onRollback}
+        onBtw={onBtw}
+        toolbarOpen={toolbarEntryId === entry.id}
+        onToolbarToggle={() => setToolbarEntryId((prev) => (prev === entry.id ? null : entry.id))}
+        onToolbarClose={() => setToolbarEntryId(null)}
+        roleGap={opensRowRoleGap(rows, rowIndex)}
+        trace={row.traceId !== null ? { traceId: row.traceId, items: row.traceItems } : null}
+        traceOpen={row.traceId !== null && openTraceId === row.traceId}
+        onTraceToggle={handleTraceToggle}
+      />
+    );
+  };
+
   if (!virtualized) {
     return (
       <div ref={scrollRef} data-testid="message-scroll" className={`min-h-0 h-full overflow-y-auto ${SCROLL_PT} pb-2`}>
-        {entries.map((entry, index) => (
-          <div key={entry.id} data-entry-id={entry.id}>
-            <Bubble
-              entry={entry}
-              streaming={entry.id === streamingId}
-              agentName={agentName}
-              agentSeed={agentSeed}
-              onQuote={onQuote}
-              onQuoteClick={onQuoteClick}
-              onRollback={onRollback}
-              onBtw={onBtw}
-              toolbarOpen={toolbarEntryId === entry.id}
-              onToolbarToggle={() => setToolbarEntryId((prev) => (prev === entry.id ? null : entry.id))}
-              onToolbarClose={() => setToolbarEntryId(null)}
-              roleGap={opensRoleGap(entries, index)}
-            />
+        {rows.map((row, index) => (
+          <div
+            key={row.kind === "message" ? row.entry.id : row.traceId}
+            data-entry-id={row.kind === "message" ? row.entry.id : undefined}
+          >
+            {renderRowContent(row, index)}
           </div>
         ))}
         {(authorizations ?? []).map((request) => (
@@ -134,37 +202,25 @@ export function MessageList({ entries, streamingId, footer, footerKey, agentName
   return (
     <div ref={scrollRef} data-testid="message-scroll" className={`min-h-0 h-full overflow-y-auto ${SCROLL_PT} pb-2`}>
       <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
-        {virtualizer.getVirtualItems().map((item) => (
-          <div
-            key={entries[item.index]?.id ?? item.key}
-            data-entry-id={entries[item.index]?.id}
-            style={{
-              position: "absolute",
-              top: 0,
-              left: 0,
-              width: "100%",
-              transform: `translateY(${item.start}px)`,
-            }}
-          >
-            <Bubble
-              entry={entries[item.index] as ChatEntry}
-              streaming={entries[item.index]?.id === streamingId}
-              agentName={agentName}
-              agentSeed={agentSeed}
-              onQuote={onQuote}
-              onQuoteClick={onQuoteClick}
-              onRollback={onRollback}
-              onBtw={onBtw}
-              toolbarOpen={entries[item.index] !== undefined && toolbarEntryId === entries[item.index]?.id}
-              onToolbarToggle={() => {
-                const id = entries[item.index]?.id;
-                if (id !== undefined) setToolbarEntryId((prev) => (prev === id ? null : id));
+        {virtualizer.getVirtualItems().map((item) => {
+          const row = rows[item.index];
+          if (row === undefined) return null;
+          return (
+            <div
+              key={row.kind === "message" ? row.entry.id : row.traceId}
+              data-entry-id={row.kind === "message" ? row.entry.id : undefined}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                width: "100%",
+                transform: `translateY(${item.start}px)`,
               }}
-              onToolbarClose={() => setToolbarEntryId(null)}
-              roleGap={opensRoleGap(entries, item.index)}
-            />
-          </div>
-        ))}
+            >
+              {renderRowContent(row, item.index)}
+            </div>
+          );
+        })}
       </div>
       {footer}
     </div>

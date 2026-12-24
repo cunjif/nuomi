@@ -2,6 +2,8 @@ import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../../components/ui/Icon/Icon";
+import { TraceTimeline } from "./TraceTimeline";
+import { formatTraceDuration, summarizeTrace, type TraceItem } from "./traceModel";
 
 /** One line of the pill's status history. `text` is already translated by
  *  the producer (8.2/8.3 wiring); `at` is the epoch-ms timestamp the entry
@@ -21,6 +23,9 @@ export interface StatusPillProps {
   closing?: boolean;
   /** Optional stop affordance (spec 5.8.1-5). Rendered only when provided. */
   onStop?: () => void;
+  /** Structured intermediate items for the single-chat capsule: summary
+   *  counts + expandable TraceTimeline. Group chat leaves this undefined. */
+  traceItems?: TraceItem[];
 }
 
 const TIMER_INTERVAL_MS = 1000;
@@ -28,17 +33,15 @@ const DOT_STAGGER_MS = 200;
 
 /**
  * Compact in-flow status pill (spec 5.8.1-1): three-dot loading animation +
- * current status copy + elapsed timer + expandable history. All motion is
- * CSS transform/opacity only — `animate-draw-in` (200ms) covers the pill
- * entrance and each status-copy swap, `animate-pulse` covers the staggered
- * dots (and is disabled under prefers-reduced-motion), and the chevron
- * rotation plus closing fade ride Tailwind transitions.
+ * current status copy + elapsed timer + expandable history or, when trace
+ * items are wired, an intermediate-summary row and the shared timeline.
  */
 export function StatusPill({
   entries,
   startedAt,
   closing = false,
   onStop,
+  traceItems,
 }: StatusPillProps): ReactNode {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
@@ -53,11 +56,35 @@ export function StatusPill({
 
   const current = entries[entries.length - 1]!;
   const elapsedSeconds = Math.max(0, Math.floor((now - startedAt) / 1000));
+  const trace = traceItems ?? [];
+  const hasTrace = trace.length > 0;
+  let summaryText = "";
+  if (hasTrace) {
+    const summary = summarizeTrace(trace);
+    const parts: string[] = [];
+    if (summary.reasoningCount > 0) {
+      if (summary.reasoningMs > 0) {
+        parts.push(t("chat.trace.pill.reasoning", { duration: formatTraceDuration(summary.reasoningMs) }));
+      } else if (summary.reasoningRunning) {
+        parts.push(t("chat.trace.pill.reasoningRunning"));
+      } else {
+        parts.push(t("chat.trace.pill.reasoningCount", { count: summary.reasoningCount }));
+      }
+    }
+    if (summary.toolCallCount > 0) {
+      parts.push(t("chat.trace.pill.tools", { count: summary.toolCallCount }));
+    }
+    if (summary.resultCount > 0) {
+      parts.push(t("chat.trace.pill.results", { count: summary.resultCount }));
+    }
+    if (parts.length === 0) parts.push(t("chat.trace.pill.fallback"));
+    summaryText = t("chat.trace.pill.summary", { parts: parts.join(" · ") });
+  }
 
   return (
     <div
       data-testid="status-pill"
-      className={`sketch-card inline-flex animate-draw-in flex-col items-start gap-1 bg-surface-raised px-3 py-1.5 shadow-sketch-sm transition-[opacity,transform] duration-200 ease-out ${
+      className={`sketch-card inline-flex max-w-full animate-draw-in flex-col items-start gap-1 bg-surface-raised px-3 py-1.5 shadow-sketch-sm transition-[opacity,transform] duration-200 ease-out ${
         closing ? "scale-95 opacity-0" : "scale-100 opacity-100"
       }`}
     >
@@ -105,8 +132,23 @@ export function StatusPill({
         </button>
       </div>
 
-      {expanded && (
-        <ul className="w-full animate-draw-in space-y-0.5 border-t border-divider pt-1 text-xs">
+      {hasTrace && (
+        <div className="w-full max-w-[460px] truncate border-t border-dashed border-divider pt-0.5 text-[11px] text-ink-muted">
+          {summaryText}
+        </div>
+      )}
+
+      {expanded && hasTrace && (
+        <div
+          className="max-h-[260px] w-[460px] max-w-full overflow-auto border-t border-dashed border-divider pt-1.5"
+          data-testid="pill-trace-timeline"
+        >
+          <TraceTimeline items={trace} compact />
+        </div>
+      )}
+
+      {expanded && !hasTrace && (
+        <ul className="w-full max-w-[460px] animate-draw-in space-y-0.5 border-t border-divider pt-1 text-xs">
           {entries.map((entry, i) => {
             const isCurrent = i === entries.length - 1;
             return (

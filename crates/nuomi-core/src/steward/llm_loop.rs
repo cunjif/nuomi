@@ -708,6 +708,9 @@ pub async fn run_with_config(
             quoted_excerpt: None,
             image_parts: Vec::new(),
             source: None,
+            reasoning: None,
+            reasoning_duration_ms: None,
+            tool_error: None,
         });
 
         for call in &response.tool_calls {
@@ -928,6 +931,7 @@ where
                     partial.push_str(&delta);
                     on_delta(delta);
                 }
+                StreamEvent::ReasoningDelta(_) => {}
                 StreamEvent::Completed(response) => return Ok(StreamOutcome::Completed(response)),
             },
         }

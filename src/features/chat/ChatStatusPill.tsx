@@ -1,8 +1,17 @@
 import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { STATUS_RENDER_DELAY_MS, useStatusPhase } from "./statusPhase";
 import { StatusPill, type StatusPillEntry } from "./StatusPill";
+import {
+  firstLine,
+  formatTraceDuration,
+  intermediateEntriesToTraceItems,
+  isTraceEntry,
+  truncateText,
+  type TraceItem,
+} from "./traceModel";
 import type { ChatEntry } from "./useSessionStream";
 
 /** No real agent signal for this long → degrade to rotating fun copy
@@ -17,7 +26,6 @@ const LIVENESS_TICK_MS = 500;
  *  the agent framework boots or tools run, and LLMs pause between tool
  *  hops. The pill returns for the stall instead of staying dead. */
 const DELTA_IDLE_MS = 2_000;
-const TARGET_SUMMARY_MAX = 24;
 
 export interface ChatStatusPillProps {
   isPending: boolean;
@@ -40,26 +48,34 @@ export interface ChatStatusPillProps {
   lastDeltaAt?: number | null;
 }
 
-/** First string-typed argument as a short target summary, or null when the
- *  args carry no usable string (malformed JSON included — the bare tool
- *  name is still an accurate status). */
-function toolTargetSummary(argsJson: string | undefined): string | null {
-  if (argsJson === undefined) return null;
-  try {
-    const parsed: unknown = JSON.parse(argsJson);
-    if (typeof parsed !== "object" || parsed === null) return null;
-    for (const value of Object.values(parsed as Record<string, unknown>)) {
-      if (typeof value === "string" && value.trim().length > 0) {
-        const trimmed = value.trim();
-        return trimmed.length > TARGET_SUMMARY_MAX
-          ? `${trimmed.slice(0, TARGET_SUMMARY_MAX)}…`
-          : trimmed;
-      }
+/** Translates the latest intermediate item into the capsule status line. */
+function describeTraceStatus(item: TraceItem, t: TFunction): string {
+  if (item.kind === "reasoning") {
+    if (item.status === "running") {
+      const summary = truncateText(firstLine(item.text ?? item.summary ?? ""), 30);
+      return summary !== ""
+        ? t("chat.trace.status.reasoningRunning", { summary })
+        : t("chat.trace.status.reasoningRunningPlain");
     }
-  } catch {
-    // malformed args — fall back to the tool-name-only status
+    if (item.durationMs !== undefined) {
+      return t("chat.trace.status.reasoningDone", { duration: formatTraceDuration(item.durationMs) });
+    }
+    return t("chat.trace.status.reasoningDoneNoTime");
   }
-  return null;
+  if (item.kind === "tool_call") {
+    const toolLabel = item.target
+      ? t("chat.trace.status.toolWithTarget", { tool: item.tool ?? "?", target: item.target })
+      : (item.tool ?? "?");
+    return item.status === "running"
+      ? t("chat.trace.status.toolRunning", { tool: toolLabel })
+      : t("chat.trace.status.toolDone", { tool: toolLabel });
+  }
+  if (item.status === "running") {
+    return t("chat.trace.status.toolResultRunning", { tool: item.tool ?? "?" });
+  }
+  const summary = truncateText(firstLine(item.text ?? item.summary ?? ""), 24);
+  if (item.error === true) return t("chat.trace.status.toolFailed", { summary });
+  return t("chat.trace.status.toolResult", { summary });
 }
 
 /**
@@ -98,7 +114,8 @@ export function ChatStatusPill({
    *  hasStreamText); with liveness wiring the idle watchdog below owns
    *  the return decision, so the latch only stops the legacy path. */
   const firstTokenRef = useRef(false);
-  const consumedToolIdsRef = useRef<Set<string>>(new Set());
+  /** Trace entries (thought / tool_call / tool_result) already accounted for. */
+  const consumedTraceIdsRef = useRef<Set<string>>(new Set());
   const lastSignalAtRef = useRef(0);
   const showTimerRef = useRef<number | null>(null);
   const hideTimerRef = useRef<number | null>(null);
@@ -135,10 +152,8 @@ export function ChatStatusPill({
       firstTokenRef.current = false;
       lastDeltaSeenRef.current = 0;
       wasActiveRef.current = false;
-      consumedToolIdsRef.current = new Set(
-        entriesRef.current
-          .filter((e) => e.kind === "tool_call")
-          .map((e) => e.id),
+      consumedTraceIdsRef.current = new Set(
+        entriesRef.current.filter(isTraceEntry).map((e) => e.id),
       );
       lastSignalAtRef.current = nowMs;
       setStartedAt(nowMs);
@@ -246,40 +261,19 @@ export function ChatStatusPill({
   // the same (spec 5.8.1-5) — the view shows the terminal TurnNotice.
   // (Covered by the visibility effect above via hasError/stopped inputs.)
 
-  // Real signals: tool_call entries arriving during the turn. History
-  // tool_calls are pre-consumed at turn start so only fresh calls count.
+  // Real signals: thought / tool_call / tool_result entries arriving during
+  // the turn. Turn-start history trace entries are pre-consumed (ignored)
+  // while fresh entries stay derived from `entries` so streaming thought
+  // updates under the same live id refresh the timeline.
   useEffect(() => {
     if (!isPending || firstTokenRef.current) return;
-    const fresh = entries.filter(
-      (e) => e.kind === "tool_call" && !consumedToolIdsRef.current.has(e.id),
+    const fresh = entries.some(
+      (e) => isTraceEntry(e) && !consumedTraceIdsRef.current.has(e.id),
     );
-    if (fresh.length === 0) return;
-    const now = Date.now();
-    const additions: StatusPillEntry[] = [];
-    for (const e of fresh) {
-      consumedToolIdsRef.current.add(e.id);
-      const target = toolTargetSummary(e.argsJson);
-      additions.push({
-        text:
-          target !== null
-            ? t("chat.status.toolCallWithTarget", { tool: e.tool ?? "?", target })
-            : t("chat.status.toolCall", { tool: e.tool ?? "?" }),
-        at: now,
-      });
-    }
-    setPillEntries((prev) => {
-      const next = [...prev];
-      for (const a of additions) {
-        // Consecutive-duplicate guard: the same call can surface as a live
-        // entry (live-cN) and again as a persisted one (cM) after a gap
-        // refetch — one status line is enough.
-        if (next[next.length - 1]?.text !== a.text) next.push(a);
-      }
-      return next;
-    });
-    lastSignalAtRef.current = now;
+    if (!fresh) return;
+    lastSignalAtRef.current = Date.now();
     setDegraded(false);
-  }, [entries, isPending, t]);
+  }, [entries, isPending]);
 
   // Degradation watchdog: 10s without a real signal → fun-copy rotation.
   useEffect(() => {
@@ -305,9 +299,28 @@ export function ChatStatusPill({
 
   useEffect(() => () => clearTimers(), []);
 
+  const traceItems = intermediateEntriesToTraceItems(
+    entries.filter((e) => isTraceEntry(e) && !consumedTraceIdsRef.current.has(e.id)),
+    "live-pill",
+    { markUnmatchedRunning: true },
+  );
+
   if (!visible || pillEntries.length === 0) return null;
+  const latestTrace = traceItems.length > 0 ? traceItems[traceItems.length - 1]! : null;
+  const traceStatus = latestTrace !== null ? describeTraceStatus(latestTrace, t) : null;
+  const fallbackText = pillEntries[pillEntries.length - 1]?.text ?? t("chat.status.pill.initial");
+  const displayText = degraded || traceStatus === null ? fallbackText : traceStatus;
+  const displayEntries: StatusPillEntry[] = [
+    { text: displayText, at: pillEntries[pillEntries.length - 1]?.at ?? startedAt },
+  ];
 
   return (
-    <StatusPill entries={pillEntries} startedAt={startedAt} closing={closing} onStop={onStop} />
+    <StatusPill
+      entries={displayEntries}
+      startedAt={startedAt}
+      closing={closing}
+      onStop={onStop}
+      traceItems={traceItems}
+    />
   );
 }
