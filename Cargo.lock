@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "nuomi-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -2987,7 +2987,7 @@ dependencies = [
 
 [[package]]
 name = "nuomi-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3035,7 +3035,7 @@ dependencies = [
 
 [[package]]
 name = "nuomi-shell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "dunce",
@@ -3067,7 +3067,7 @@ dependencies = [
 
 [[package]]
 name = "nuomi-trampoline"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "sha2",
