@@ -140,11 +140,28 @@ jobs:
           projectPath: ${{ github.workspace }}
           args: --config src-tauri/tauri.conf.json
 
+      # tauri-action exports artifactPaths as a JSON array string
+      # (["path1","path2",...]) — upload-artifact expects newline/glob paths,
+      # so convert it to a multiline output first (JSON array fails to match
+      # any file and trips if-no-files-found: error).
+      - name: Resolve desktop bundle paths
+        id: bundles
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+        run: |
+          DELIM="BUNDLE_PATHS_EOF"
+          {
+            echo "paths<<${DELIM}"
+            node -e 'const raw = process.env.ARTIFACT_PATHS ?? ""; let list = []; try { const v = JSON.parse(raw); list = Array.isArray(v) ? v : (v ? [v] : []); } catch { list = raw.split(/\r?\n/).filter(Boolean); } console.log(list.join("\n"));'
+            echo "${DELIM}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Upload desktop bundles (artifact)
         uses: actions/upload-artifact@v4
         with:
           name: nuomi-desktop-${{ matrix.platform }}-${{ steps.meta.outputs.tag_name }}
-          path: ${{ steps.tauri.outputs.artifactPaths }}
+          path: ${{ steps.bundles.outputs.paths }}
           if-no-files-found: error
 
   # IPC contract drift gate: regenerate tauri-specta bindings and fail if
