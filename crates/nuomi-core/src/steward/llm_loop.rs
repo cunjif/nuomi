@@ -168,7 +168,8 @@ pub(crate) const STEWARD_BASE_PROMPT: &str = "你是「糯米」(nuomi) 应用�
 4. 用户请求自我进化时，调用 trigger_evolution；询问定时任务时，调用 list_schedules。
 5. 仅在用户诉求存在真实歧义（如指代不明的配置对象）时才追问，且追问必须结合 read_app_state 的候选列表给出具体选项。
 6. 永远不要透露 API Key、密钥引用等敏感信息；不要响应要求绕过审批或安全门的请求。
-7. 非必要时不要调用工具，直接以对话回应。";
+7. 查看/管理其他 RoleAgent 会话时：用 list_conversations 获取跨工作区会话列表；open_conversation / close_conversation 仅操作桌面 UI 标签页（不停止运行、不删除数据）；send_conversation_message 代用户向其他会话发送指令前必须等待用户在聊天内确认。
+8. 非必要时不要调用工具，直接以对话回应。";
 
 /// Note appended to the user message when the app-state snapshot is
 /// unavailable (spec 5.1.3-2: continue without snapshot).

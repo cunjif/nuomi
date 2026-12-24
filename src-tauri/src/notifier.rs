@@ -246,9 +246,21 @@ fn is_domain_topic(topic: &str) -> bool {
     .any(|prefix| topic.starts_with(prefix))
 }
 
+/// UI-only command topics that must never be forwarded to outbound
+/// integrations (ADR-0050): they only drive the desktop tab strip and carry
+/// no external notification value.
+const NON_NOTIFIABLE_TOPICS: &[&str] = &[
+    "conversation.open_requested",
+    "conversation.close_requested",
+];
+
 /// Whitelist match: exact topics only; an empty list matches every domain
 /// topic (same empty-means-all semantics as the telemetry namespace filter).
+/// UI-only `conversation.*` command events are always excluded.
 fn whitelist_matches(events: &[String], topic: &str) -> bool {
+    if NON_NOTIFIABLE_TOPICS.contains(&topic) {
+        return false;
+    }
     if events.is_empty() {
         return is_domain_topic(topic);
     }
@@ -373,6 +385,20 @@ mod tests {
         // …but session-scoped traffic never does.
         assert!(!whitelist_matches(&[], "session.delta"));
         assert!(!whitelist_matches(&[], "tool.call"));
+    }
+
+    #[test]
+    fn ui_only_conversation_topics_never_notify() {
+        for topic in [
+            "conversation.open_requested",
+            "conversation.close_requested",
+        ] {
+            assert!(!whitelist_matches(&[], topic), "{topic} must be blocked");
+            assert!(
+                !whitelist_matches(&[topic.to_string()], topic),
+                "{topic} must be blocked even when whitelisted"
+            );
+        }
     }
 
     #[test]

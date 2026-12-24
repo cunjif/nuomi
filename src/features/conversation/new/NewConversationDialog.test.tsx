@@ -124,4 +124,40 @@ describe("NewConversationDialog workspace defaulting", () => {
     expect(useUiStore.getState().selectedSessionId).toBe(created.id);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("switches to the chat view and activates the chosen workspace after creating", async () => {
+    useUiStore.setState({
+      view: "settings",
+      activeArea: "workbench",
+      activeWorkspaceId: "ws-1",
+      editorByWorkspace: {},
+      pendingWorkspaceAction: null,
+      selectedSessionId: null,
+    });
+    seedWorkspace("ws-1", "repo", [dir("dir-1", "alpha-dir", true, true)]);
+    seedWorkspace("ws-2", "notes", [dir("dir-2", "beta-dir", true, true)]);
+    seedRole({ id: "role-2", name: "helper2", providerId: "prov-1" });
+
+    renderWithProviders(
+      <NewConversationDialog
+        kind="chat"
+        onClose={() => {}}
+        initialWorkspaceId="ws-2"
+        initialDirectoryId="dir-2"
+      />,
+    );
+
+    const selector = await waitFor(() => screen.getByTestId("directory-selector"));
+    await waitFor(() => expect(within(selector).getByText("beta-dir")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /helper2/ }));
+    fireEvent.click(screen.getByRole("button", { name: "创建" }));
+
+    await waitFor(() => {
+      expect(useUiStore.getState().activeWorkspaceId).toBe("ws-2");
+    });
+    await waitFor(() => {
+      expect(useUiStore.getState().view).toBe("chat");
+    });
+    expect(useUiStore.getState().selectedSessionId).not.toBeNull();
+  });
 });

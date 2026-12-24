@@ -454,6 +454,12 @@ export interface PendingWorkspaceAction {
   dirtyFiles: string[];
   /** Active runs that keep running in the background after a close. */
   runningTasks: RunningTaskSummaryDto[];
+  /**
+   * Session to open after a parked switch completes (set by
+   * `openConversation` when the picked conversation belongs to another
+   * workspace). Absent for plain workspace-bar switches.
+   */
+  targetSessionId?: string;
 }
 
 interface UiState {
@@ -580,6 +586,16 @@ interface UiState {
   setSettingsInitialTab: (tab: string | null) => void;
   setTheme: (theme: Theme) => void;
   selectSession: (sessionId: string | null) => void;
+  /**
+   * Opens a conversation from any surface: switches to the chat panel,
+   * activates the conversation's workspace (through the unsaved-edits guard)
+   * when it differs from the open workspace, then selects the session.
+   */
+  openConversation: (
+    sessionId: string,
+    workspaceId?: string | null,
+    workspaceLabel?: string,
+  ) => Promise<void>;
   /** Queue a one-shot message for ChatView to send after it activates the session. */
   queuePendingSessionSend: (sessionId: string, text: string) => void;
   /** Atomically consume a queued chat message; returns null when none matches. */
@@ -898,6 +914,50 @@ export const useUiStore = create<UiState>((set, get) => ({
         : [...s.openSessionIds, sessionId];
       return { selectedSessionId: sessionId, activeArea: "chat", openSessionIds };
     }),
+  openConversation: async (sessionId, workspaceId = null, workspaceLabel) => {
+    const targetWorkspaceId =
+      workspaceId !== null && workspaceId !== "__migrated__" ? workspaceId : null;
+    const active = get().activeWorkspaceId;
+    if (targetWorkspaceId !== null && active !== targetWorkspaceId) {
+      const dirtyFiles = active !== null ? get().dirtyFilesOf(active) : [];
+      if (active !== null && dirtyFiles.length > 0) {
+        // Park the whole jump until the guard resolves: switching the view
+        // first would unmount the dirty editor before the user decides.
+        set({
+          pendingWorkspaceAction: {
+            kind: "switch",
+            workspaceId: active,
+            targetWorkspaceId,
+            workspaceLabel: workspaceLabel ?? active,
+            dirtyFiles,
+            runningTasks: [],
+            targetSessionId: sessionId,
+          },
+        });
+        return;
+      }
+      get().setView("chat");
+      if (get().layoutMode !== "single") {
+        void get().setLayoutMode("single");
+      }
+      try {
+        await get().switchToWorkspace(targetWorkspaceId);
+      } catch {
+        // Target workspace could not be opened (e.g. removed meanwhile):
+        // stay put instead of showing a conversation out of context.
+        return;
+      }
+      if (get().activeWorkspaceId === targetWorkspaceId) {
+        get().selectSession(sessionId);
+      }
+      return;
+    }
+    get().setView("chat");
+    if (get().layoutMode !== "single") {
+      void get().setLayoutMode("single");
+    }
+    get().selectSession(sessionId);
+  },
   queuePendingSessionSend: (sessionId, text) =>
     set({ pendingSessionSend: { sessionId, text } }),
   consumePendingSessionSend: (sessionId) => {
@@ -1601,6 +1661,16 @@ export const useUiStore = create<UiState>((set, get) => ({
     set({ pendingWorkspaceAction: null });
     if (pending.kind === "switch") {
       await get().switchToWorkspace(pending.targetWorkspaceId);
+      if (
+        pending.targetSessionId !== undefined &&
+        get().activeWorkspaceId === pending.targetWorkspaceId
+      ) {
+        get().setView("chat");
+        if (get().layoutMode !== "single") {
+          void get().setLayoutMode("single");
+        }
+        get().selectSession(pending.targetSessionId);
+      }
     } else {
       // Confirmed through the guard: force past the backend's active-run
       // refusal (the runs keep going in the background either way).

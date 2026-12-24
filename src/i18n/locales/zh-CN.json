@@ -1694,6 +1694,8 @@
     "provider_default_model_not_found": "所选默认模型不在该 Provider 的模型列表中，请重新选择或清空默认模型",
     "role_name_conflict": "已存在同名且已绑定 Provider 的角色，请改用编辑而不是新建",
     "steward_binding_unusable": "该 Provider 当前不可用（例如已被禁用），请启用或重新选择",
+    "steward_conversation_target_invalid": "目标会话不存在、已归档或不可操作",
+    "steward_conversation_message_not_pending": "该发送请求已处理或已失效",
     "role_no_provider": "没有可用的 Provider 来生成 Role",
     "role_director_invalid": "生成的 Role 未通过校验，请调整描述后重试",
     "role_director_failed": "Role 生成失败",
@@ -1791,6 +1793,17 @@
     }
   },
   "steward": {
+    "conversationMessage": {
+      "title": "代发消息确认",
+      "target": "目标会话：{{title}}",
+      "workspace": "工作区：{{label}}",
+      "confirm": "确认发送",
+      "cancel": "取消",
+      "confirming": "发送中...",
+      "sent": "已加入队列，目标会话将处理该指令",
+      "cancelled": "已取消发送",
+      "failed": "发送失败：{{message}}"
+    },
     "composer": {
       "placeholder": "向管家发送消息...",
       "pendingAttachments": "待发送附件",

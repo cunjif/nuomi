@@ -1207,6 +1207,18 @@ pub async fn steward_confirm_task_dispatch(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn steward_confirm_conversation_message(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    pending_id: String,
+    confirmed: bool,
+) -> Result<Option<commands::MessageQueueItemDto>, IpcError> {
+    commands::impl_steward_confirm_conversation_message(app_handle, &state, pending_id, confirmed)
+        .await
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn run_team_session(
     state: tauri::State<'_, AppState>,
     session_id: String,

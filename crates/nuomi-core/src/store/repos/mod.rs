@@ -26,6 +26,7 @@ pub mod session_cli_handles;
 pub mod sessions;
 pub mod settings;
 pub mod steward;
+pub mod steward_pending_messages;
 pub mod tasks_runs;
 pub mod teams;
 pub mod user_preference_profiles;

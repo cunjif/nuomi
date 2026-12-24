@@ -126,3 +126,64 @@ describe("ConversationsList — workspace filter (spec 5.5.1-7a, ADR-0021 task 6
     expect(combo.querySelector('option[value="ws2"]')?.textContent).toBe("gamma");
   });
 });
+
+describe("ConversationsList — opening a conversation", () => {
+  function seedWorkspace(id: string, label: string): void {
+    tdState.workspaces.push({
+      id,
+      rootPath: `/tmp/${id}`,
+      colorTag: "paper-yellow",
+      createdAt: 1,
+      isActive: false,
+      directoryPresent: true,
+      label,
+      labelFull: label,
+    });
+  }
+
+  it("switches to the chat view and selects the clicked conversation", async () => {
+    useUiStore.setState({
+      view: "settings",
+      activeArea: "workbench",
+      activeWorkspaceId: null,
+      selectedSessionId: null,
+      openSessionIds: [],
+    });
+    seedConversation({ id: "im-1", title: "普通单聊" });
+    renderWithProviders(<ConversationsList />);
+
+    fireEvent.click(await screen.findByText("普通单聊"));
+
+    await waitFor(() => {
+      expect(useUiStore.getState().view).toBe("chat");
+    });
+    expect(useUiStore.getState().activeArea).toBe("chat");
+    expect(useUiStore.getState().selectedSessionId).toBe("im-1");
+  });
+
+  it("activates the conversation's workspace before selecting it", async () => {
+    seedWorkspace("ws1", "alpha");
+    seedWorkspace("ws2", "gamma");
+    useUiStore.setState({
+      view: "settings",
+      activeArea: "chat",
+      activeWorkspaceId: "ws1",
+      selectedSessionId: null,
+      openSessionIds: [],
+      editorByWorkspace: {},
+      pendingWorkspaceAction: null,
+    });
+    seedConversation({ id: "im-ws2", title: "另一个工作区的会话", workspaceId: "ws2" });
+    renderWithProviders(<ConversationsList />);
+
+    fireEvent.click(await screen.findByText("另一个工作区的会话"));
+
+    await waitFor(() => {
+      expect(useUiStore.getState().activeWorkspaceId).toBe("ws2");
+    });
+    await waitFor(() => {
+      expect(useUiStore.getState().selectedSessionId).toBe("im-ws2");
+    });
+    expect(useUiStore.getState().view).toBe("chat");
+  });
+});

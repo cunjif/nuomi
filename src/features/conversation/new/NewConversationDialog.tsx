@@ -41,7 +41,7 @@ export function NewConversationDialog({
 }: NewConversationDialogProps): ReactNode {
   const { t } = useTranslation();
   const qc = useQueryClient();
-  const selectSession = useUiStore((s) => s.selectSession);
+  const openConversation = useUiStore((s) => s.openConversation);
   const setView = useUiStore((s) => s.setView);
   const [title, setTitle] = useState("");
   const [selectedRoleIds, setSelectedRoleIds] = useState<Set<string>>(new Set());
@@ -127,7 +127,12 @@ export function NewConversationDialog({
         await ipc.addConversationAgent(session.id, { kind: "role", id: roleIds[i]! });
       }
       void qc.invalidateQueries({ queryKey: ["conversations"] });
-      selectSession(session.id);
+      const workspace = (workspacesQuery.data ?? []).find((ws) => ws.id === selectedWorkspaceId);
+      await openConversation(
+        session.id,
+        selectedWorkspaceId,
+        workspace?.name ?? workspace?.labelFull ?? workspace?.rootPath,
+      );
       onCreated?.(session);
       onClose();
     } catch (e) {

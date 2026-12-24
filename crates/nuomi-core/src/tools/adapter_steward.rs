@@ -39,14 +39,15 @@ pub async fn register_builtins(
 /// T0.3 annotation table for the built-in steward tools.
 pub fn steward_annotations(name: &str) -> ToolAnnotations {
     let (read_only, destructive, idempotent, timeout_ms) = match name {
-        "read_app_state" | "list_schedules" | "list_tasks" | "read_artifact" | "memory_recall" => {
-            (true, false, true, 5_000)
-        }
+        "read_app_state" | "list_schedules" | "list_tasks" | "list_conversations"
+        | "read_artifact" | "memory_recall" => (true, false, true, 5_000),
+        "open_conversation" | "close_conversation" => (false, false, true, 5_000),
         "propose_config_change" | "propose_team_dispatch" | "memory_dispatch" => {
             (false, false, false, 10_000)
         }
         // Approving a global-memory request changes app-wide truth: fail closed.
         "memory_grant_decide" => (false, true, false, 10_000),
+        "send_conversation_message" => (false, true, false, 10_000),
         "trigger_evolution" => (false, true, false, 15_000),
         "create_background_task" => (false, true, false, 10_000),
         "dispatch_task_now" => (false, true, false, 20_000),
@@ -157,6 +158,15 @@ pub fn suspend_request_from_reply(reply: &crate::steward::kernel::StewardReply) 
             entity_id: Some(proposal_id.clone()),
             payload: None,
         },
+        StewardReply::ConversationMessagePending(payload) => SuspendRequest {
+            confirm_handle: payload.confirm_handle.clone(),
+            summary: format!(
+                "sending a message to conversation «{}» is pending confirmation",
+                payload.target_title
+            ),
+            entity_id: Some(payload.pending_id.clone()),
+            payload: None,
+        },
         StewardReply::EvolutionAccepted { cycle_id, .. } => SuspendRequest {
             confirm_handle: "evolution_started".to_string(),
             summary: format!("evolution cycle {cycle_id} was accepted"),
@@ -194,7 +204,10 @@ pub fn steward_error_to_tool_error(error: &StewardError) -> ToolError {
         StewardError::AttachmentInvalid { .. }
         | StewardError::Conflict { .. }
         | StewardError::DevTeamNotReady(_) => ToolError::invalid_arguments(error.to_string()),
-        StewardError::Provider(_) | StewardError::Store(_) | StewardError::Binding(_) => {
+        StewardError::Provider(_)
+        | StewardError::Store(_)
+        | StewardError::Binding(_)
+        | StewardError::UiUnavailable(_) => {
             ToolError::new(ToolErrorCode::Unavailable, error.to_string())
         }
         StewardError::Intent(_) => ToolError::internal(error.to_string()),
@@ -281,13 +294,13 @@ mod tests {
     #[tokio::test]
     async fn adapted_builtins_match_the_steward_registry() {
         let adapted = adapted_builtins();
-        assert_eq!(adapted.len(), 12);
+        assert_eq!(adapted.len(), 16);
         let steward = crate::steward::tools::StewardToolRegistry::with_builtin_tools();
         assert_eq!(adapted.len(), steward.names().len());
 
         let registry = crate::plugins::tools::ToolRegistry::new();
         register_builtins(&registry).await.unwrap();
-        assert_eq!(registry.defs_for(&[]).await.len(), 12);
+        assert_eq!(registry.defs_for(&[]).await.len(), 16);
 
         for tool in &adapted {
             let descriptor = tool.descriptor();
@@ -307,6 +320,7 @@ mod tests {
             "trigger_evolution",
             "create_background_task",
             "dispatch_task_now",
+            "send_conversation_message",
         ] {
             assert!(steward_annotations(name).needs_approval());
             assert!(!steward_annotations(name).parallelizable());
@@ -315,10 +329,15 @@ mod tests {
             "read_app_state",
             "list_schedules",
             "list_tasks",
+            "list_conversations",
             "read_artifact",
         ] {
             assert!(!steward_annotations(name).needs_approval());
             assert!(steward_annotations(name).parallelizable());
+        }
+        for name in ["open_conversation", "close_conversation"] {
+            assert!(!steward_annotations(name).needs_approval());
+            assert!(!steward_annotations(name).read_only);
         }
     }
 

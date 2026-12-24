@@ -43,6 +43,7 @@ export function ConversationsList(): ReactNode {
   const qc = useQueryClient();
   const selectedSessionId = useUiStore((s) => s.selectedSessionId);
   const selectSession = useUiStore((s) => s.selectSession);
+  const openConversation = useUiStore((s) => s.openConversation);
   const [filter, setFilter] = useState<ConversationKind | "all">("all");
   const workspaceFilter = useUiStore((s) => s.conversationWorkspaceFilter);
   const [dialogKind, setDialogKind] = useState<ConversationKind | null>(null);
@@ -292,7 +293,11 @@ export function ConversationsList(): ReactNode {
                   type="button"
                   onClick={() => {
                     if (!batchMode) {
-                      selectSession(conv.id);
+                      void openConversation(
+                        conv.id,
+                        conv.workspaceId,
+                        workspaceLabelMap.get(conv.workspaceId),
+                      );
                       resumeMut.mutate(conv.id);
                     }
                   }}

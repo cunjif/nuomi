@@ -121,6 +121,27 @@ describe("confirmPendingWorkspaceAction", () => {
     expect(useUiStore.getState().dirtyFilesOf("ws-a")).toEqual([]);
   });
 
+  it("opens a cross-workspace conversation after the guard is confirmed", async () => {
+    useUiStore.setState({
+      view: "settings",
+      activeArea: "workbench",
+      selectedSessionId: null,
+      openSessionIds: [],
+    });
+    markDirty("ws-a", "draft.md");
+    await useUiStore.getState().openConversation("sess-b", "ws-b");
+    expect(useUiStore.getState().activeWorkspaceId).toBe("ws-a");
+    expect(useUiStore.getState().selectedSessionId).toBeNull();
+    expect(useUiStore.getState().view).toBe("settings");
+    expect(useUiStore.getState().pendingWorkspaceAction?.targetSessionId).toBe("sess-b");
+
+    await useUiStore.getState().confirmPendingWorkspaceAction();
+    expect(useUiStore.getState().activeWorkspaceId).toBe("ws-b");
+    expect(useUiStore.getState().view).toBe("chat");
+    expect(useUiStore.getState().selectedSessionId).toBe("sess-b");
+    expect(useUiStore.getState().openSessionIds).toContain("sess-b");
+  });
+
   it("drops dirty marks and executes the parked close", async () => {
     markDirty("ws-a", "draft.md");
     await useUiStore.getState().requestCloseWorkspace("ws-a");

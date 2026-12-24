@@ -9,6 +9,7 @@ import type { ReactNode } from "react";
 import { useDomainEvents } from "../../lib/events/useDomainEvents";
 import { sessionChannel } from "../../lib/events/types";
 import { useStewardStore } from "../../lib/store/stewardStore";
+import { StewardConversationBridge } from "./StewardConversationBridge";
 
 const StewardRuntimeContext = createContext(false);
 
@@ -24,6 +25,7 @@ export function StewardRuntime({ children }: { children: ReactNode }): ReactNode
   return (
     <StewardRuntimeContext.Provider value={true}>
       <StewardEventBridge />
+      <StewardConversationBridge />
       {children}
     </StewardRuntimeContext.Provider>
   );

@@ -990,6 +990,14 @@ async stewardConfirmTaskDispatch(taskId: string, teamId: string, confirmed: bool
     else return { status: "error", error: e  as any };
 }
 },
+async stewardConfirmConversationMessage(pendingId: string, confirmed: boolean) : Promise<Result<MessageQueueItemDto | null, IpcError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("steward_confirm_conversation_message", { pendingId, confirmed }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async runTeamSession(sessionId: string, teamId: string, task: string) : Promise<Result<TeamRunResultDto, IpcError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("run_team_session", { sessionId, teamId, task }) };
@@ -3058,7 +3066,7 @@ seq: number; role: StewardMessageRoleDto; text: string; reply?: StewardReplyDto 
 export type StewardMessageRoleDto = "user" | "steward"
 export type StewardPromptOptimizeResultDto = { optimized: string }
 export type StewardPruneRecordDto = { occurredAt: number; budgetTokens: number; approxTokens: number; duplicatesCollapsed: number; resultsSummarized: number; foldedMessages: number }
-export type StewardReplyDto = { type: "text"; content: string } | { type: "config_proposal"; proposal_id: string; diff: string; confirm_handle: string } | { type: "task_dispatch_pending"; task_id: string; team_id: string; confirm_handle: string } | { type: "team_proposal_pending"; proposal_id: string; confirm_handle: string } | { type: "evolution_accepted"; cycle_id: string; progress_subscribe_handle: string } | { type: "clarify"; candidates: StewardIntentDto[] } | { type: "refused"; reason: string }
+export type StewardReplyDto = { type: "text"; content: string } | { type: "config_proposal"; proposal_id: string; diff: string; confirm_handle: string } | { type: "task_dispatch_pending"; task_id: string; team_id: string; confirm_handle: string } | { type: "team_proposal_pending"; proposal_id: string; confirm_handle: string } | { type: "conversation_message_pending"; pending_id: string; target_session_id: string; target_title: string; target_workspace_label: string | null; text: string; confirm_handle: string } | { type: "evolution_accepted"; cycle_id: string; progress_subscribe_handle: string } | { type: "clarify"; candidates: StewardIntentDto[] } | { type: "refused"; reason: string }
 export type StewardRunStatusDto = { state: StewardRunStatusStateDto; label: string }
 export type StewardRunStatusStateDto = "idle" | "running" | "awaiting_approval" | "failed"
 export type StewardSessionDto = { id: string; stewardId: string; title: string; goal?: string | null; createdAt: number; updatedAt: number; todoList?: TodoItemDto[] | null; runStatus?: StewardRunStatusDto | null }

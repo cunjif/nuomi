@@ -20,6 +20,17 @@ use super::llm_loop::{self, StewardLoopInput};
 use super::snapshot;
 use super::StewardError;
 
+/// Payload for `StewardReply::ConversationMessagePending` (ADR-0050).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ConversationMessagePendingPayload {
+    pub pending_id: String,
+    pub target_session_id: String,
+    pub target_title: String,
+    pub target_workspace_label: Option<String>,
+    pub text: String,
+    pub confirm_handle: String,
+}
+
 /// The steward's reply to a user message. Variants match design.md §2.2.2.2.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
@@ -45,6 +56,10 @@ pub enum StewardReply {
         proposal_id: String,
         confirm_handle: String,
     },
+    /// An instruction for another RoleAgent conversation, awaiting in-chat
+    /// user confirmation before the shell enqueues it (ADR-0050). Boxed to
+    /// keep `StewardReply` (and thus the safety-policy `Result`) small.
+    ConversationMessagePending(Box<ConversationMessagePendingPayload>),
     /// An evolution cycle has been accepted and started.
     EvolutionAccepted {
         cycle_id: String,
@@ -650,6 +665,10 @@ fn reply_text_for_event(reply: &StewardReply) -> String {
         StewardReply::TeamProposalPending { proposal_id, .. } => {
             format!("组队提案已进入审批收件箱（{proposal_id}）")
         }
+        StewardReply::ConversationMessagePending(payload) => format!(
+            "待确认向「{}」发送消息：{}",
+            payload.target_title, payload.text
+        ),
         StewardReply::EvolutionAccepted { cycle_id, .. } => {
             format!("进化周期已受理，周期 ID: {cycle_id}")
         }

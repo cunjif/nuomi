@@ -1217,6 +1217,76 @@ async fn get_conversation_exposes_bound_work_directory_id() {
 }
 
 #[tokio::test]
+async fn conversation_dtos_carry_the_real_workspace_id() {
+    let (state, dir) = boot(vec![]).await;
+    let alpha = dir.path().join("alpha");
+    std::fs::create_dir_all(&alpha).unwrap();
+    let ws = commands::impl_workspace_create(
+        &state,
+        "alpha".into(),
+        Some(alpha.to_string_lossy().to_string()),
+    )
+    .await
+    .unwrap();
+    commands::impl_workspace_switch(&state, ws.id.clone())
+        .await
+        .unwrap();
+    let dir_id = ws.directories.as_ref().unwrap()[0].id.clone();
+
+    // Every read/write command returning a ConversationDto must surface the
+    // session's real workspace id (not the legacy "__migrated__" sentinel).
+    let created = commands::impl_create_conversation(
+        &state,
+        commands::ConversationInput {
+            kind: "chat".to_string(),
+            title: Some("workspace-tagged".to_string()),
+            agent: None,
+            team_id: None,
+            workspace_id: ws.id.clone(),
+            work_directory_id: Some(dir_id),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.workspace_id, ws.id);
+
+    let listed = commands::impl_list_conversations(&state, None, Some(ws.id.clone()))
+        .await
+        .unwrap();
+    let listed_row = listed
+        .iter()
+        .find(|c| c.id == created.id)
+        .expect("created conversation listed in its workspace");
+    assert_eq!(listed_row.workspace_id, ws.id);
+
+    let all = commands::impl_list_conversations(&state, None, None)
+        .await
+        .unwrap();
+    let all_row = all
+        .iter()
+        .find(|c| c.id == created.id)
+        .expect("created conversation present in cross-workspace listing");
+    assert_eq!(all_row.workspace_id, ws.id);
+
+    let fetched = commands::impl_get_conversation(&state, created.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(fetched.workspace_id, ws.id);
+
+    let switched = commands::impl_set_conversation_agent(
+        &state,
+        created.id.clone(),
+        Some(commands::AgentRefInput {
+            kind: "role".to_string(),
+            id: "role-1".to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(switched.workspace_id, ws.id);
+}
+
+#[tokio::test]
 async fn role_upsert_merges_params_and_rejects_silent_unbind_and_bad_pin() {
     let (state, _dir) = boot(vec![]).await;
     commands::impl_upsert_provider(

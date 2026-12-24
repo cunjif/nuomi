@@ -37,7 +37,7 @@ export function ChatTabBar(): ReactNode {
   const [dialogOpen, setDialogOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const { data: conversations } = useQuery({
+  const { data: conversations, isFetching } = useQuery({
     queryKey: ["conversations", null, activeWorkspaceId],
     queryFn: () => ipc.listConversations(null, activeWorkspaceId),
     staleTime: 10_000,
@@ -85,6 +85,10 @@ export function ChatTabBar(): ReactNode {
   // keep their tab state untouched.
   const lastActiveSessionByWorkspace = useUiStore((s) => s.lastActiveSessionByWorkspace);
   useEffect(() => {
+    // Wait for fresh workspace-scoped data: old cached rows may not include a
+    // just-created / just-opened session, and re-homing against them would
+    // overwrite the caller's pending selection.
+    if (isFetching) return;
     if (scopedIds.length === 0) return;
     if (scopedIds.includes(selectedSessionId ?? "")) return;
     const remembered =
@@ -96,7 +100,7 @@ export function ChatTabBar(): ReactNode {
         ? remembered
         : (scopedIds[0] as string);
     activateChatTab(target);
-  }, [scopedIds, selectedSessionId, activateChatTab, activeWorkspaceId, lastActiveSessionByWorkspace]);
+  }, [isFetching, scopedIds, selectedSessionId, activateChatTab, activeWorkspaceId, lastActiveSessionByWorkspace]);
 
   // Virtualization: when tab count exceeds threshold, window based on scrollLeft.
   const [scrollLeft, setScrollLeft] = useState(0);

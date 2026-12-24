@@ -115,6 +115,8 @@ export function stewardReplyText(reply: StewardReplyDto): string {
       return `配置变更建议（${reply.proposal_id}）：\n${reply.diff}`;
     case "task_dispatch_pending":
       return `任务派发待确认：任务 ${reply.task_id} → 团队 ${reply.team_id}`;
+    case "conversation_message_pending":
+      return `待确认向「${reply.target_title}」发送消息：${reply.text}`;
     case "team_proposal_pending":
       return `组队提案已进入审批收件箱（${reply.proposal_id}）`;
     case "evolution_accepted":

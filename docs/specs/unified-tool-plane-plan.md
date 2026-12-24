@@ -225,6 +225,9 @@ pub trait Tool: Send + Sync {
 | `create_background_task` | ❌ | ✅ | ❌ | ❌ | 10000 | 写库 |
 | `propose_team_dispatch` | ❌ | ❌ | ❌ | ❌ | 10000 | suspend |
 | `dispatch_task_now` | ❌ | ✅ | ❌ | ❌ | 20000 | 触发执行 |
+| `list_conversations`（ADR-0050） | ✅ | ❌ | ✅ | ❌ | 5000 | 可复现 |
+| `open_conversation` / `close_conversation`（ADR-0050） | ❌ | ❌ | ✅ | ❌ | 5000 | UI-only 事件（直接执行） |
+| `send_conversation_message`（ADR-0050） | ❌ | ✅ | ❌ | ❌ | 10000 | suspend |
 | `create_self_task`（agent_task） | ❌ | ✅ | ❌ | ❌ | 10000 | |
 | host 文件工具（P1） | 读 ✅ / 写删 ❌ | 写删 ✅ | ❌ | ❌ | 10000 | 目录策略另算 |
 | MCP 工具 | hints 优先 | 缺失 → 保守默认 | | | 60000 | `source=McpHints/McpDefault` |

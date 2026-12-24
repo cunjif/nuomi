@@ -54,6 +54,36 @@ fn focused_workspace_id(db_path: &str) -> Option<String> {
         .map(|r| r.workspace_id)
 }
 
+/// The registered workspace root a session belongs to (ADR-0050). Returns
+/// `None` for legacy `__migrated__` rows or unregistered workspace ids so
+/// callers can fall back to the focused workspace.
+fn session_workspace_root(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+) -> Option<std::path::PathBuf> {
+    let ws_id = repos::sessions::workspace_id_of(conn, session_id).ok()?;
+    if ws_id == "__migrated__" {
+        return None;
+    }
+    let ws = repos::workspaces::find_by_id(conn, &ws_id).ok().flatten()?;
+    Some(std::path::PathBuf::from(ws.root_path))
+}
+
+/// Workspace id for a team run: the session's own registered workspace,
+/// falling back to the focused workspace for legacy/unregistered rows.
+fn session_team_workspace_id(db_path: &str, session_id: &str) -> Option<String> {
+    if let Ok(db) = Db::open(db_path) {
+        if let Ok(ws_id) = repos::sessions::workspace_id_of(&db.0, session_id) {
+            if ws_id != "__migrated__"
+                && matches!(repos::workspaces::find_by_id(&db.0, &ws_id), Ok(Some(_)))
+            {
+                return Some(ws_id);
+            }
+        }
+    }
+    focused_workspace_id(db_path)
+}
+
 // ---------- sessions / chat ----------
 
 pub async fn impl_create_session(state: &AppState) -> Result<SessionDto, IpcError> {
@@ -315,7 +345,7 @@ pub async fn run_conversation_turn(
             let secrets = state.secrets.clone();
             let cwd = Some(session_cwd(state, session_id).await);
             let bus = state.kernel.context().bus();
-            let ws_id = focused_workspace_id(&db_path);
+            let ws_id = session_team_workspace_id(&db_path, session_id);
             // SPEC 5.8.1-5: an in-line team chat turn must honor the
             // session's cancel token. Racing the executor drops it at its
             // next await point — whatever already hit the whiteboard stays
@@ -870,6 +900,51 @@ pub struct MessageQueueItemDto {
     pub created_at: i64,
 }
 
+/// Inserts one `message_queue` row for `session_id`. AppHandle-free and
+/// directly testable; the wake-up step lives in [`wake_queue_drainer`].
+async fn enqueue_message_row(
+    state: &AppState,
+    session_id: &str,
+    text: &str,
+) -> Result<nuomi_core::domain::MessageQueueEntry, IpcError> {
+    let db_path = state.db_path.clone();
+    let sid = session_id.to_string();
+    let text = text.to_string();
+    let entry = tokio::task::spawn_blocking(
+        move || -> Result<nuomi_core::domain::MessageQueueEntry, StoreError> {
+            let db = Db::open(&db_path)?;
+            repos::message_queue::enqueue(&db.0, &sid, &text)
+        },
+    )
+    .await
+    .map_err(join_err)??;
+    Ok(entry)
+}
+
+/// Tries to acquire the session busy lock and, on success, spawns the queue
+/// drainer. Takes the `AppHandle` only (state is read from it) so there is no
+/// unused parameter to trip clippy.
+async fn wake_queue_drainer(
+    app_handle: tauri::AppHandle,
+    session_id: String,
+) -> Result<(), IpcError> {
+    let db_path = app_handle.state::<AppState>().db_path.clone();
+    let sid_busy = session_id.clone();
+    let acquired = tokio::task::spawn_blocking(move || -> Result<bool, StoreError> {
+        let db = Db::open(&db_path)?;
+        repos::sessions::try_set_busy(&db.0, &sid_busy)
+    })
+    .await
+    .map_err(join_err)??;
+    if acquired {
+        let sid = session_id;
+        tokio::task::spawn(async move {
+            process_queue(app_handle, sid).await;
+        });
+    }
+    Ok(())
+}
+
 /// Enqueues a message. If the agent is idle, spawns a background loop that
 /// drains the queue turn by turn. Returns immediately (does not wait for
 /// the turn to complete).
@@ -879,37 +954,8 @@ pub async fn impl_enqueue_message(
     session_id: String,
     input: String,
 ) -> Result<MessageQueueItemDto, IpcError> {
-    let db_path = state.db_path.clone();
-    let sid = session_id.clone();
-    let text = input.clone();
-    let entry = tokio::task::spawn_blocking(
-        move || -> Result<nuomi_core::domain::MessageQueueEntry, StoreError> {
-            let db = Db::open(&db_path)?;
-            repos::message_queue::enqueue(&db.0, &sid, &text)
-        },
-    )
-    .await
-    .map_err(join_err)??;
-
-    // Try to acquire the busy lock. If successful, spawn the queue drainer.
-    let acquired = {
-        let db_path = state.db_path.clone();
-        let sid = session_id.clone();
-        tokio::task::spawn_blocking(move || -> Result<bool, StoreError> {
-            let db = Db::open(&db_path)?;
-            repos::sessions::try_set_busy(&db.0, &sid)
-        })
-        .await
-        .map_err(join_err)??
-    };
-    if acquired {
-        let app_handle = app_handle.clone();
-        let sid = session_id.clone();
-        tokio::task::spawn(async move {
-            process_queue(app_handle, sid).await;
-        });
-    }
-
+    let entry = enqueue_message_row(state, &session_id, &input).await?;
+    wake_queue_drainer(app_handle, session_id).await?;
     Ok(MessageQueueItemDto {
         id: entry.id,
         text: entry.text,
@@ -1582,6 +1628,16 @@ impl From<Session> for ConversationDto {
             archived_workspace_path: s.archived_workspace_path,
             archived_directory_path: s.archived_directory_path,
         }
+    }
+}
+
+impl ConversationDto {
+    /// Fills the DTO's real workspace id. `Session` (and the
+    /// `From<Session>` conversion above) carries no workspace column, so
+    /// callers read it from the sessions table and attach it here.
+    fn with_workspace(mut self, workspace_id: String) -> Self {
+        self.workspace_id = workspace_id;
+        self
     }
 }
 
@@ -2388,6 +2444,96 @@ pub async fn impl_steward_confirm_task_dispatch(
         );
     }
     Ok(Some(run))
+}
+
+/// In-chat confirmation of a steward-initiated message to another RoleAgent
+/// conversation (ADR-0050). The pending row is authoritative: only
+/// `pending_id` + `confirmed` cross the IPC boundary, and
+/// `claim_and_enqueue` atomically consumes the row (pending -> sent plus the
+/// message_queue insert) so replayed or duplicate confirms never enqueue
+/// twice. A missing/invalid target cancels the pending row and errors.
+/// AppHandle-free core of the confirm IPC: validates the pending row,
+/// re-validates the target (cancelling the row when it became invalid) and
+/// claims + enqueues atomically. Split out so it is unit-testable without a
+/// Tauri runtime.
+fn confirm_pending_conversation_message(
+    conn: &rusqlite::Connection,
+    pending_id: &str,
+) -> Result<(nuomi_core::domain::MessageQueueEntry, String), IpcError> {
+    let pending = repos::steward_pending_messages::get(conn, pending_id)?.ok_or_else(|| {
+        IpcError::new(
+            "steward.conversation_message_not_pending",
+            "pending message not found or already resolved",
+        )
+    })?;
+    if pending.status != repos::steward_pending_messages::STATUS_PENDING {
+        return Err(IpcError::new(
+            "steward.conversation_message_not_pending",
+            "pending message is no longer pending",
+        ));
+    }
+    if let Err(error) =
+        nuomi_core::steward::targets::load_target_conversation(conn, &pending.target_session_id)
+    {
+        let _ = repos::steward_pending_messages::cancel_pending(conn, &pending.id, now_ms());
+        return Err(IpcError::new(
+            "steward.conversation_target_invalid",
+            error.to_string(),
+        ));
+    }
+    let now = now_ms();
+    let (row, entry) = repos::steward_pending_messages::claim_and_enqueue(conn, &pending.id, now)?
+        .ok_or_else(|| {
+            IpcError::new(
+                "steward.conversation_message_not_pending",
+                "pending message is no longer pending",
+            )
+        })?;
+    Ok((entry, row.target_session_id))
+}
+
+/// AppHandle-free cancel path for the confirm IPC (declined confirmation).
+fn cancel_pending_conversation_message(
+    conn: &rusqlite::Connection,
+    pending_id: &str,
+) -> Result<(), IpcError> {
+    repos::steward_pending_messages::cancel_pending(conn, pending_id, now_ms())?;
+    Ok(())
+}
+
+pub async fn impl_steward_confirm_conversation_message(
+    app_handle: tauri::AppHandle,
+    state: &AppState,
+    pending_id: String,
+    confirmed: bool,
+) -> Result<Option<MessageQueueItemDto>, IpcError> {
+    let db_path = state.db_path.clone();
+    if !confirmed {
+        tokio::task::spawn_blocking(move || -> Result<(), IpcError> {
+            let db = Db::open(&db_path)?;
+            cancel_pending_conversation_message(&db.0, &pending_id)
+        })
+        .await
+        .map_err(join_err)??;
+        return Ok(None);
+    }
+
+    let (entry, target_session_id) = tokio::task::spawn_blocking(
+        move || -> Result<(nuomi_core::domain::MessageQueueEntry, String), IpcError> {
+            let db = Db::open(&db_path)?;
+            confirm_pending_conversation_message(&db.0, &pending_id)
+        },
+    )
+    .await
+    .map_err(join_err)??;
+
+    wake_queue_drainer(app_handle, target_session_id).await?;
+    Ok(Some(MessageQueueItemDto {
+        id: entry.id,
+        text: entry.text,
+        seq: entry.seq,
+        created_at: entry.created_at,
+    }))
 }
 
 /// Persists a pending team-plan proposal and announces it on the bus. The
@@ -6455,22 +6601,26 @@ fn now_ms() -> i64 {
 async fn session_cwd(state: &AppState, session_id: &str) -> std::path::PathBuf {
     let db_path = state.db_path.clone();
     let sid = session_id.to_string();
-    let bound = tokio::task::spawn_blocking(move || -> Option<std::path::PathBuf> {
+    let resolved = tokio::task::spawn_blocking(move || -> Option<std::path::PathBuf> {
         let db = Db::open(&db_path).ok()?;
         let binding = nuomi_core::store::repos::sessions::get_work_directory_binding(&db.0, &sid)
             .ok()
-            .flatten()?;
-        if !binding.available {
-            return None;
+            .flatten();
+        if let Some(binding) = binding {
+            if binding.available {
+                if let Some(dir) = binding.directory {
+                    return Some(std::path::PathBuf::from(dir.abs_path));
+                }
+            }
         }
-        binding
-            .directory
-            .map(|d| std::path::PathBuf::from(d.abs_path))
+        // ADR-0050: fall back to the session's own registered workspace root
+        // so a cross-workspace turn never runs in the focused workspace.
+        session_workspace_root(&db.0, &sid)
     })
     .await
     .ok()
     .flatten();
-    bound.unwrap_or_else(|| state.current_workspace())
+    resolved.unwrap_or_else(|| state.current_workspace())
 }
 
 pub async fn impl_create_conversation(
@@ -6492,35 +6642,37 @@ pub async fn impl_create_conversation(
     let workspace_id = input.workspace_id.clone();
     let work_directory_id = input.work_directory_id.clone();
     let path = state.db_path.clone();
-    let session = tokio::task::spawn_blocking(move || -> Result<Session, IpcError> {
-        let db = Db::open(&path)?;
-        migrations::run(&db.0)?;
-        // ADR 0013: agent 透传为 participants 写入 conversation_participants。
-        let participants: Vec<(AgentRefKind, &str)> = agent
-            .as_ref()
-            .map(|(k, id)| vec![(*k, id.as_str())])
-            .unwrap_or_default();
-        let session = nuomi_core::services::create_conversation(
-            &db.0,
-            kind,
-            title.as_deref().unwrap_or(""),
-            &participants,
-            team_id.as_deref(),
-            None,
-            &workspace_id,
-            work_directory_id.as_deref(),
-        )
-        .map_err(|e| match e {
-            nuomi_core::store::repos::sessions::BindingError::InvalidDirectory { .. } => {
-                IpcError::new("session.invalid_directory", e.to_string())
-            }
-            nuomi_core::store::repos::sessions::BindingError::Store(err) => IpcError::from(err),
-        })?;
-        Ok(session)
-    })
-    .await
-    .map_err(join_err)??;
-    Ok(ConversationDto::from(session))
+    let (session, workspace_id) =
+        tokio::task::spawn_blocking(move || -> Result<(Session, String), IpcError> {
+            let db = Db::open(&path)?;
+            migrations::run(&db.0)?;
+            // ADR 0013: agent 透传为 participants 写入 conversation_participants。
+            let participants: Vec<(AgentRefKind, &str)> = agent
+                .as_ref()
+                .map(|(k, id)| vec![(*k, id.as_str())])
+                .unwrap_or_default();
+            let session = nuomi_core::services::create_conversation(
+                &db.0,
+                kind,
+                title.as_deref().unwrap_or(""),
+                &participants,
+                team_id.as_deref(),
+                None,
+                &workspace_id,
+                work_directory_id.as_deref(),
+            )
+            .map_err(|e| match e {
+                nuomi_core::store::repos::sessions::BindingError::InvalidDirectory { .. } => {
+                    IpcError::new("session.invalid_directory", e.to_string())
+                }
+                nuomi_core::store::repos::sessions::BindingError::Store(err) => IpcError::from(err),
+            })?;
+            let workspace_id = repos::sessions::workspace_id_of(&db.0, &session.id)?;
+            Ok((session, workspace_id))
+        })
+        .await
+        .map_err(join_err)??;
+    Ok(ConversationDto::from(session).with_workspace(workspace_id))
 }
 
 pub async fn impl_list_conversations(
@@ -6545,7 +6697,8 @@ pub async fn impl_list_conversations(
             {
                 continue;
             }
-            let mut dto = ConversationDto::from(session.clone());
+            let workspace_id = repos::sessions::workspace_id_of(&db.0, &session.id)?;
+            let mut dto = ConversationDto::from(session.clone()).with_workspace(workspace_id);
             // ADR 0013: 参与者从 conversation_participants 读取，填充真实 name。
             let participants = repos::sessions::list_participants(&db.0, &session.id)?;
             let mut agent_refs = Vec::with_capacity(participants.len());
@@ -6580,12 +6733,14 @@ pub async fn impl_get_conversation(
         Vec<AgentRefDto>,
         Vec<nuomi_core::domain::TodoItem>,
         Option<String>,
+        String,
     );
-    let (session, participant_agents, todos, work_directory_id) =
+    let (session, participant_agents, todos, work_directory_id, workspace_id) =
         tokio::task::spawn_blocking(move || -> Result<ConvRow, IpcError> {
             let db = Db::open(&path)?;
             migrations::run(&db.0)?;
             let session = repos::sessions::get(&db.0, &sid)?;
+            let workspace_id = repos::sessions::workspace_id_of(&db.0, &sid)?;
             let participants = repos::sessions::list_participants(&db.0, &sid)?;
             // ADR 0013: 参与者填充真实 name（决策 10）。
             let agent_refs: Vec<AgentRefDto> = participants
@@ -6608,11 +6763,11 @@ pub async fn impl_get_conversation(
             // 删除时 binding 为 None，前端回退到不显示。
             let work_directory_id = repos::sessions::get_work_directory_binding(&db.0, &sid)?
                 .map(|b| b.work_directory_id);
-            Ok((session, agent_refs, todos, work_directory_id))
+            Ok((session, agent_refs, todos, work_directory_id, workspace_id))
         })
         .await
         .map_err(join_err)??;
-    let mut dto = ConversationDto::from(session);
+    let mut dto = ConversationDto::from(session).with_workspace(workspace_id);
     dto.participant_agents = participant_agents;
     dto.work_directory_id = work_directory_id;
     dto.todo_list = todos
@@ -6636,19 +6791,28 @@ pub async fn impl_set_conversation_agent(
         .and_then(|a| AgentRefKind::parse(&a.kind).map(|k| (k, a.id.clone())));
     let path = state.db_path.clone();
     let sid = session_id.clone();
-    let session = tokio::task::spawn_blocking(move || -> Result<Session, IpcError> {
-        let db = Db::open(&path)?;
-        migrations::run(&db.0)?;
-        // ADR 0013: 整体替换参与者列表（单聊切 Role Agent = 替换为 1 人）。
-        repos::sessions::clear_participants(&db.0, &sid)?;
-        if let Some((kind, id)) = &agent_owned {
-            repos::sessions::add_participant(&db.0, &sid, *kind, id, nuomi_core::domain::now_ms())?;
-        }
-        Ok(repos::sessions::get(&db.0, &sid)?)
-    })
-    .await
-    .map_err(join_err)??;
-    Ok(ConversationDto::from(session))
+    let (session, workspace_id) =
+        tokio::task::spawn_blocking(move || -> Result<(Session, String), IpcError> {
+            let db = Db::open(&path)?;
+            migrations::run(&db.0)?;
+            // ADR 0013: 整体替换参与者列表（单聊切 Role Agent = 替换为 1 人）。
+            repos::sessions::clear_participants(&db.0, &sid)?;
+            if let Some((kind, id)) = &agent_owned {
+                repos::sessions::add_participant(
+                    &db.0,
+                    &sid,
+                    *kind,
+                    id,
+                    nuomi_core::domain::now_ms(),
+                )?;
+            }
+            let session = repos::sessions::get(&db.0, &sid)?;
+            let workspace_id = repos::sessions::workspace_id_of(&db.0, &sid)?;
+            Ok((session, workspace_id))
+        })
+        .await
+        .map_err(join_err)??;
+    Ok(ConversationDto::from(session).with_workspace(workspace_id))
 }
 
 // ----------------------------------------------- update_conversation
@@ -6902,7 +7066,8 @@ pub async fn impl_list_archived_conversations(
         let sessions = repos::sessions::list_archived(&db.0, 200)?;
         let mut out = Vec::with_capacity(sessions.len());
         for session in &sessions {
-            let mut dto = ConversationDto::from(session.clone());
+            let workspace_id = repos::sessions::workspace_id_of(&db.0, &session.id)?;
+            let mut dto = ConversationDto::from(session.clone()).with_workspace(workspace_id);
             let participants = repos::sessions::list_participants(&db.0, &session.id)?;
             let mut agent_refs = Vec::with_capacity(participants.len());
             for (kind, id) in &participants {
@@ -10211,6 +10376,14 @@ pub enum StewardReplyDto {
         proposal_id: String,
         confirm_handle: String,
     },
+    ConversationMessagePending {
+        pending_id: String,
+        target_session_id: String,
+        target_title: String,
+        target_workspace_label: Option<String>,
+        text: String,
+        confirm_handle: String,
+    },
     EvolutionAccepted {
         cycle_id: String,
         progress_subscribe_handle: String,
@@ -10293,6 +10466,14 @@ impl From<nuomi_core::steward::kernel::StewardReply> for StewardReplyDto {
             } => Self::TeamProposalPending {
                 proposal_id,
                 confirm_handle,
+            },
+            R::ConversationMessagePending(payload) => Self::ConversationMessagePending {
+                pending_id: payload.pending_id,
+                target_session_id: payload.target_session_id,
+                target_title: payload.target_title,
+                target_workspace_label: payload.target_workspace_label,
+                text: payload.text,
+                confirm_handle: payload.confirm_handle,
             },
             R::EvolutionAccepted {
                 cycle_id,
@@ -13393,9 +13574,138 @@ pub async fn impl_list_mcp_tools(
 #[cfg(test)]
 mod tests {
     use super::{
-        is_sensitive_dir, mask_webhook_url, resolve_build_limits, SandboxLimitsDto,
-        SANDBOX_BUILD_DEFAULT_TIMEOUT_SECS,
+        cancel_pending_conversation_message, confirm_pending_conversation_message,
+        is_sensitive_dir, mask_webhook_url, resolve_build_limits, session_workspace_root, IpcError,
+        SandboxLimitsDto, SANDBOX_BUILD_DEFAULT_TIMEOUT_SECS,
     };
+
+    fn ipc_code(error: &IpcError) -> &'static str {
+        match error {
+            IpcError::Generic { code, .. } => code,
+        }
+    }
+
+    fn conversation_control_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        nuomi_core::store::migrations::run(&conn).unwrap();
+        nuomi_core::store::repos::workspaces::insert(
+            &conn,
+            &nuomi_core::store::repos::workspaces::WorkspaceEntry {
+                id: "ws-1".to_string(),
+                root_path: "/tmp/ws-1".to_string(),
+                color_tag: String::new(),
+                created_at: 1,
+                is_active: false,
+                is_pinned: false,
+                name: Some("Alpha".to_string()),
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, created_at, updated_at, workspace_id)
+             VALUES ('s-1', 'Fix login', 1, 1, 'ws-1')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn seed_pending(conn: &rusqlite::Connection, id: &str, target: &str) {
+        nuomi_core::store::repos::steward_pending_messages::insert(
+            conn,
+            &nuomi_core::store::repos::steward_pending_messages::PendingConversationMessage {
+                id: id.to_string(),
+                steward_session_id: "steward-1".to_string(),
+                target_session_id: target.to_string(),
+                target_title: "Fix login".to_string(),
+                target_workspace_label: Some("Alpha".to_string()),
+                text: "run the tests".to_string(),
+                status: nuomi_core::store::repos::steward_pending_messages::STATUS_PENDING
+                    .to_string(),
+                created_at: 1,
+                resolved_at: None,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn confirm_pending_message_claims_and_enqueues_once() {
+        let conn = conversation_control_db();
+        seed_pending(&conn, "p-1", "s-1");
+        let (entry, target) = confirm_pending_conversation_message(&conn, "p-1").unwrap();
+        assert_eq!(target, "s-1");
+        assert_eq!(entry.text, "run the tests");
+        assert_eq!(
+            nuomi_core::store::repos::message_queue::count_queued(&conn, "s-1").unwrap(),
+            1
+        );
+        let row = nuomi_core::store::repos::steward_pending_messages::get(&conn, "p-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.status,
+            nuomi_core::store::repos::steward_pending_messages::STATUS_SENT
+        );
+
+        // Duplicate / replayed confirmation cannot enqueue twice.
+        let err = confirm_pending_conversation_message(&conn, "p-1").unwrap_err();
+        assert_eq!(ipc_code(&err), "steward.conversation_message_not_pending");
+        assert_eq!(
+            nuomi_core::store::repos::message_queue::count_queued(&conn, "s-1").unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn cancel_pending_message_is_idempotent_and_blocks_confirm() {
+        let conn = conversation_control_db();
+        seed_pending(&conn, "p-1", "s-1");
+        cancel_pending_conversation_message(&conn, "p-1").unwrap();
+        cancel_pending_conversation_message(&conn, "p-1").unwrap();
+        let err = confirm_pending_conversation_message(&conn, "p-1").unwrap_err();
+        assert_eq!(ipc_code(&err), "steward.conversation_message_not_pending");
+        assert_eq!(
+            nuomi_core::store::repos::message_queue::count_queued(&conn, "s-1").unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn confirm_invalid_target_cancels_pending_and_errors() {
+        let conn = conversation_control_db();
+        seed_pending(&conn, "p-1", "s-1");
+        conn.execute("UPDATE sessions SET archived_at = 9 WHERE id = 's-1'", [])
+            .unwrap();
+        let err = confirm_pending_conversation_message(&conn, "p-1").unwrap_err();
+        assert_eq!(ipc_code(&err), "steward.conversation_target_invalid");
+        let row = nuomi_core::store::repos::steward_pending_messages::get(&conn, "p-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.status,
+            nuomi_core::store::repos::steward_pending_messages::STATUS_CANCELLED
+        );
+        assert_eq!(
+            nuomi_core::store::repos::message_queue::count_queued(&conn, "s-1").unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn session_workspace_root_prefers_target_workspace() {
+        let conn = conversation_control_db();
+        assert_eq!(
+            session_workspace_root(&conn, "s-1"),
+            Some(std::path::PathBuf::from("/tmp/ws-1"))
+        );
+        conn.execute(
+            "UPDATE sessions SET workspace_id = '__migrated__' WHERE id = 's-1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(session_workspace_root(&conn, "s-1"), None);
+    }
 
     /// SPEC D5 shape: scheme+host kept, per-segment first char, tail-4 of
     /// the last segment; the raw URL is never recoverable from the result.

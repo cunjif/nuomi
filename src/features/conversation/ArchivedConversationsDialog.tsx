@@ -27,7 +27,7 @@ interface ArchivedConversationsDialogProps {
 export function ArchivedConversationsDialog({ open, onClose }: ArchivedConversationsDialogProps): ReactNode {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
-  const selectSession = useUiStore((s) => s.selectSession);
+  const openConversation = useUiStore((s) => s.openConversation);
   const locale: RelativeTimeLocale = i18n.language === "en" ? "en" : "zh-CN";
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
 
@@ -72,7 +72,7 @@ export function ArchivedConversationsDialog({ open, onClose }: ArchivedConversat
     workspaces.some((ws) => ws.rootPath === archivedWorkspacePath);
 
   const handleView = (sessionId: string): void => {
-    selectSession(sessionId);
+    void openConversation(sessionId, null);
     onClose();
   };
 

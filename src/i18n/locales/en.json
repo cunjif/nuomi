@@ -1675,6 +1675,8 @@
     "provider_default_model_not_found": "The selected default model is not in this provider's model list — pick another or clear it",
     "role_name_conflict": "A role with this name is already bound to a provider — edit it instead of creating a new one",
     "steward_binding_unusable": "That provider is currently unusable (e.g. disabled in Settings) — enable it or pick another",
+    "steward_conversation_target_invalid": "Target conversation does not exist, is archived, or cannot be acted on",
+    "steward_conversation_message_not_pending": "This send request has already been handled or expired",
     "role_no_provider": "No provider available to generate a role",
     "role_director_invalid": "The generated role was rejected — adjust the description and retry",
     "role_director_failed": "Role generation failed",
@@ -1791,6 +1793,17 @@
     }
   },
   "steward": {
+    "conversationMessage": {
+      "title": "Confirm sending message",
+      "target": "Target conversation: {{title}}",
+      "workspace": "Workspace: {{label}}",
+      "confirm": "Send",
+      "cancel": "Cancel",
+      "confirming": "Sending...",
+      "sent": "Queued — the target conversation will process this instruction",
+      "cancelled": "Send cancelled",
+      "failed": "Send failed: {{message}}"
+    },
     "composer": {
       "placeholder": "Message the steward...",
       "pendingAttachments": "Pending attachments",

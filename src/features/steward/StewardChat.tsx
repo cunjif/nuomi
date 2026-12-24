@@ -12,6 +12,7 @@ import { StewardSettingsPanel } from "./StewardSettingsPanel";
 import { StewardComposer } from "./StewardComposer";
 import { BtwPanel } from "../btw/BtwPanel";
 import { StandaloneStewardBridge } from "./StewardRuntime";
+import { ConversationMessagePendingBubble } from "./ConversationMessagePendingBubble";
 import { SpeakerAside } from "../chat/SpeakerAside";
 import { MarkdownView } from "../chat/MarkdownView";
 import {
@@ -319,6 +320,13 @@ function MessageBubble({
     return (
       <StewardRow entryId={entryId} name={stewardName} roleGap={roleGap}>
         <TaskDispatchBubble reply={reply} />
+      </StewardRow>
+    );
+  }
+  if (reply && reply.type === "conversation_message_pending") {
+    return (
+      <StewardRow entryId={entryId} name={stewardName} roleGap={roleGap}>
+        <ConversationMessagePendingBubble reply={reply} />
       </StewardRow>
     );
   }

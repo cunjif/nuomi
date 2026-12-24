@@ -363,3 +363,33 @@ describe("StewardChat v2 — config proposal card", () => {
     await screen.findByText("已确认生效");
   });
 });
+
+describe("StewardChat — conversation message pending card", () => {
+  const pendingReply: StewardReplyDto = {
+    type: "conversation_message_pending",
+    pending_id: "p-1",
+    target_session_id: "s-1",
+    target_title: "Fix login",
+    target_workspace_label: "Alpha",
+    text: "run the tests",
+    confirm_handle: "steward_confirm_conversation_message",
+  };
+
+  it("renders the pending bubble and confirms through IPC", async () => {
+    const base = testDoubleCommands();
+    const confirm = vi.fn(base.stewardConfirmConversationMessage);
+    await setupStewardSession({
+      send: vi.fn(async () => okResult(pendingReply)),
+    });
+    injectIpcCommands({ stewardConfirmConversationMessage: confirm });
+
+    await submitDraft("让 Fix login 会话跑测试");
+    await screen.findByTestId("conversation-message-pending");
+    expect(screen.getByText(/目标会话：Fix login/)).toBeInTheDocument();
+    expect(screen.getByText("run the tests")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "确认发送" }));
+    await waitFor(() => expect(confirm).toHaveBeenCalledWith("p-1", true));
+    await screen.findByText("已加入队列，目标会话将处理该指令");
+  });
+});

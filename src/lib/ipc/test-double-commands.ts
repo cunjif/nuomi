@@ -1372,6 +1372,21 @@ export function testDoubleCommands(): CommandSet {
       task.updatedAt = Date.now();
       return ok(run);
     },
+    async stewardConfirmConversationMessage(pendingId, confirmed) {
+      if (!confirmed) return ok(null);
+      if (pendingId.trim().length === 0) {
+        return err(
+          "steward.conversation_message_not_pending",
+          "pending message not found or already resolved",
+        );
+      }
+      return ok({
+        id: nextId("q"),
+        text: "test double",
+        seq: 1,
+        createdAt: Date.now(),
+      });
+    },
     async runTeamSession(_sessionId, _teamId, _task) {
       return ok({ finalOutput: "team ok", converged: true, rounds: 1 });
     },

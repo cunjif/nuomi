@@ -259,6 +259,8 @@ export const ipc = {
   runTeamOnTask: (taskId: string, teamId: string) => unwrap(current.runTeamOnTask(taskId, teamId)),
   stewardConfirmTaskDispatch: (taskId: string, teamId: string, confirmed: boolean) =>
     unwrap(current.stewardConfirmTaskDispatch(taskId, teamId, confirmed)),
+  stewardConfirmConversationMessage: (pendingId: string, confirmed: boolean) =>
+    unwrap(current.stewardConfirmConversationMessage(pendingId, confirmed)),
   runTeamSession: (sessionId: string, teamId: string, task: string) =>
     unwrap(current.runTeamSession(sessionId, teamId, task)),
   listIntegrations: () => unwrap(current.listIntegrations()),

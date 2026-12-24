@@ -14,9 +14,11 @@ use serde_json::json;
 use tokio::task::spawn_blocking;
 
 use crate::domain::MemoryReader;
-use crate::harness::EventBus;
+use crate::harness::{Event, EventBus};
 use crate::plugins::MemoryService;
 use crate::providers::{SecretStore, ToolDef};
+use crate::store::repos::steward_pending_messages::{self, PendingConversationMessage};
+use crate::store::repos::{sessions, workspaces};
 use crate::store::Db;
 
 use super::artifact_store::{ArtifactStore, DEFAULT_READ_LIMIT as ARTIFACT_READ_DEFAULT_LIMIT};
@@ -48,6 +50,10 @@ const TASKS_DEFAULT_LIMIT: u32 = 20;
 const TASKS_MAX_LIMIT: u32 = 100;
 /// Scan bound for the workspace task list before in-memory filtering.
 const TASKS_SCAN_LIMIT: u32 = 200;
+/// Default number of conversations returned by `list_conversations`.
+const CONVERSATIONS_DEFAULT_LIMIT: u32 = 50;
+/// Hard cap for the `limit` argument of `list_conversations`.
+const CONVERSATIONS_MAX_LIMIT: u32 = 100;
 
 /// Execution context handed to every steward tool invocation. Cheap to
 /// clone; built once per agent-loop run and shared by all tools.
@@ -107,6 +113,7 @@ const REPRODUCIBLE_STEWARD_TOOLS: &[&str] = &[
     "read_app_state",
     "list_schedules",
     "list_tasks",
+    "list_conversations",
     "read_artifact",
     "memory_recall",
 ];
@@ -161,7 +168,7 @@ impl StewardToolRegistry {
         Self::default()
     }
 
-    /// The nine built-in tools, unregistered. Shared by the steward loop and
+    /// The built-in tools, unregistered. Shared by the steward loop and
     /// the unified adapter (ADR-0045) so both see exactly the same set.
     pub fn builtin_tools() -> Vec<Arc<dyn StewardTool>> {
         vec![
@@ -177,6 +184,10 @@ impl StewardToolRegistry {
             Arc::new(MemoryRecallTool),
             Arc::new(MemoryDispatchTool),
             Arc::new(MemoryGrantDecideTool),
+            Arc::new(ListConversationsTool),
+            Arc::new(OpenConversationTool),
+            Arc::new(CloseConversationTool),
+            Arc::new(SendConversationMessageTool),
         ]
     }
 
@@ -1237,6 +1248,351 @@ impl StewardTool for MemoryGrantDecideTool {
     }
 }
 
+// --------------------------------------- conversation control (ADR-0050)
+
+/// `list_conversations` — cross-workspace RoleAgent conversation listing
+/// with workspace, participant, busy and queue details (ADR-0050).
+struct ListConversationsTool;
+
+#[async_trait]
+impl StewardTool for ListConversationsTool {
+    fn name(&self) -> &'static str {
+        "list_conversations"
+    }
+
+    fn description(&self) -> &'static str {
+        "List RoleAgent conversations across all registered workspaces, most \
+         recently updated first. Excludes archived, deleted, steward and \
+         unregistered-workspace sessions. Each row carries id, title, kind, \
+         workspace id/name, bound RoleAgent names, whether the agent is busy \
+         and how many messages are queued."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": CONVERSATIONS_MAX_LIMIT,
+                    "default": CONVERSATIONS_DEFAULT_LIMIT,
+                    "description": "Maximum number of conversations to return."
+                }
+            },
+            "additionalProperties": false,
+        })
+    }
+
+    async fn execute(
+        &self,
+        ctx: &StewardToolContext,
+        arguments: &serde_json::Value,
+    ) -> Result<ToolOutcome, StewardError> {
+        let limit = match arguments.get("limit") {
+            None => CONVERSATIONS_DEFAULT_LIMIT,
+            Some(v) => {
+                let n = v.as_u64().ok_or_else(|| {
+                    StewardError::Intent("'limit' must be a positive integer".into())
+                })?;
+                u32::try_from(n)
+                    .map(|n| n.clamp(1, CONVERSATIONS_MAX_LIMIT))
+                    .map_err(|_| {
+                        StewardError::Intent("'limit' must be a positive integer".into())
+                    })?
+            }
+        };
+        let db_path = Arc::clone(&ctx.db_path);
+        let rows = spawn_blocking(move || -> Result<serde_json::Value, StewardError> {
+            let db = Db::open(&db_path)?;
+            let conn = &db.0;
+            let workspace_names: std::collections::HashMap<String, String> =
+                workspaces::list(conn)?
+                    .into_iter()
+                    .map(|w| {
+                        let label = super::targets::workspace_label(&w);
+                        (w.id, label)
+                    })
+                    .collect();
+            let sessions = sessions::list_all(conn, limit)?;
+            let mut out = Vec::new();
+            for s in sessions {
+                let workspace_id = sessions::workspace_id_of(conn, &s.id)?;
+                // Legacy __migrated__ / unregistered workspace rows are not
+                // actionable by the steward — omit them from the list.
+                let Some(workspace_name) = workspace_names.get(&workspace_id) else {
+                    continue;
+                };
+                let participants: Vec<String> = sessions::list_participants(conn, &s.id)?
+                    .into_iter()
+                    .map(|(kind, id)| {
+                        crate::services::name_agent_ref(conn, Some(&(kind, id.clone())))
+                            .ok()
+                            .flatten()
+                            .map(|r| r.name)
+                            .filter(|n| !n.trim().is_empty())
+                            .unwrap_or(id)
+                    })
+                    .collect();
+                let busy = sessions::get_busy(conn, &s.id).unwrap_or(false);
+                let queued_messages =
+                    crate::store::repos::message_queue::count_queued(conn, &s.id).unwrap_or(0);
+                out.push(json!({
+                    "id": s.id,
+                    "title": s.title,
+                    "kind": s.kind.as_str(),
+                    "workspace_id": workspace_id,
+                    "workspace_name": workspace_name,
+                    "participants": participants,
+                    "busy": busy,
+                    "queued_messages": queued_messages,
+                    "updated_at": s.updated_at,
+                }));
+            }
+            Ok(serde_json::Value::Array(out))
+        })
+        .await
+        .map_err(|e| StewardError::Store(format!("join error: {e}")))??;
+        Ok(ToolOutcome::Result(rows))
+    }
+}
+
+/// `open_conversation` — UI-only: asks the desktop UI to switch to the
+/// conversation tab (crossing workspaces when needed). Publishes
+/// `conversation.open_requested` on the domain event channel.
+struct OpenConversationTool;
+
+#[async_trait]
+impl StewardTool for OpenConversationTool {
+    fn name(&self) -> &'static str {
+        "open_conversation"
+    }
+
+    fn description(&self) -> &'static str {
+        "Open a conversation tab in the desktop UI (switches to that \
+         conversation, crossing workspaces when needed). UI-only: it never \
+         stops, deletes or modifies anything."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Id of the conversation to open."
+                }
+            },
+            "required": ["session_id"],
+            "additionalProperties": false,
+        })
+    }
+
+    async fn execute(
+        &self,
+        ctx: &StewardToolContext,
+        arguments: &serde_json::Value,
+    ) -> Result<ToolOutcome, StewardError> {
+        let session_id = arguments
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| StewardError::Intent("missing or empty 'session_id'".into()))?
+            .to_string();
+        let db_path = Arc::clone(&ctx.db_path);
+        let sid = session_id.clone();
+        let target = spawn_blocking(
+            move || -> Result<super::targets::ConversationTarget, StewardError> {
+                let db = Db::open(&db_path)?;
+                super::targets::load_target_conversation(&db.0, &sid)
+            },
+        )
+        .await
+        .map_err(|e| StewardError::Store(format!("join error: {e}")))??;
+        let Some(bus) = ctx.bus.as_ref() else {
+            return Err(StewardError::UiUnavailable(
+                "no desktop UI is attached; conversation tabs cannot be opened".into(),
+            ));
+        };
+        bus.publish(Event::new(
+            "conversation.open_requested",
+            json!({
+                "sessionId": target.session.id,
+                "workspaceId": target.workspace_id,
+                "workspaceLabel": target.workspace_label,
+            }),
+        ));
+        Ok(ToolOutcome::Result(json!({
+            "requested": true,
+            "session_id": target.session.id,
+            "workspace_id": target.workspace_id,
+            "title": target.session.title,
+        })))
+    }
+}
+
+/// `close_conversation` — UI-only: asks the desktop UI to remove the
+/// conversation tab. Never stops a running turn or deletes data.
+struct CloseConversationTool;
+
+#[async_trait]
+impl StewardTool for CloseConversationTool {
+    fn name(&self) -> &'static str {
+        "close_conversation"
+    }
+
+    fn description(&self) -> &'static str {
+        "Close a conversation tab in the desktop UI. UI-only: the \
+         conversation, its transcript and any running turn are untouched; \
+         the tab can be reopened at any time."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Id of the conversation whose tab should be closed."
+                }
+            },
+            "required": ["session_id"],
+            "additionalProperties": false,
+        })
+    }
+
+    async fn execute(
+        &self,
+        ctx: &StewardToolContext,
+        arguments: &serde_json::Value,
+    ) -> Result<ToolOutcome, StewardError> {
+        let session_id = arguments
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| StewardError::Intent("missing or empty 'session_id'".into()))?
+            .to_string();
+        let db_path = Arc::clone(&ctx.db_path);
+        let sid = session_id.clone();
+        let target = spawn_blocking(
+            move || -> Result<super::targets::ConversationTarget, StewardError> {
+                let db = Db::open(&db_path)?;
+                super::targets::load_target_conversation(&db.0, &sid)
+            },
+        )
+        .await
+        .map_err(|e| StewardError::Store(format!("join error: {e}")))??;
+        let Some(bus) = ctx.bus.as_ref() else {
+            return Err(StewardError::UiUnavailable(
+                "no desktop UI is attached; conversation tabs cannot be closed".into(),
+            ));
+        };
+        bus.publish(Event::new(
+            "conversation.close_requested",
+            json!({ "sessionId": target.session.id }),
+        ));
+        Ok(ToolOutcome::Result(json!({
+            "requested": true,
+            "session_id": target.session.id,
+        })))
+    }
+}
+
+/// `send_conversation_message` — records a pending message for another
+/// RoleAgent conversation and suspends for in-chat confirmation. The confirm
+/// IPC consumes the pending row atomically (ADR-0050).
+struct SendConversationMessageTool;
+
+#[async_trait]
+impl StewardTool for SendConversationMessageTool {
+    fn name(&self) -> &'static str {
+        "send_conversation_message"
+    }
+
+    fn description(&self) -> &'static str {
+        "Send an instruction into another RoleAgent conversation as if the \
+         user had typed it. Produces an in-chat confirmation request; nothing \
+         is sent until the user confirms. Does not open the tab — call \
+         open_conversation separately if the user should see it."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Id of the target conversation."
+                },
+                "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Instruction text to send as the user."
+                }
+            },
+            "required": ["session_id", "text"],
+            "additionalProperties": false,
+        })
+    }
+
+    fn suspend_on_call(&self) -> bool {
+        true
+    }
+
+    async fn execute(
+        &self,
+        ctx: &StewardToolContext,
+        arguments: &serde_json::Value,
+    ) -> Result<ToolOutcome, StewardError> {
+        let session_id = arguments
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| StewardError::Intent("missing or empty 'session_id'".into()))?
+            .to_string();
+        let text = arguments
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| StewardError::Intent("missing or empty 'text'".into()))?
+            .to_string();
+        let db_path = Arc::clone(&ctx.db_path);
+        let steward_session = ctx.session_id.clone();
+        let reply = spawn_blocking(move || -> Result<StewardReply, StewardError> {
+            let db = Db::open(&db_path)?;
+            let target = super::targets::load_target_conversation(&db.0, &session_id)?;
+            let pending_id = crate::domain::new_id();
+            let now = crate::domain::now_ms();
+            let row = PendingConversationMessage {
+                id: pending_id.clone(),
+                steward_session_id: steward_session,
+                target_session_id: target.session.id.clone(),
+                target_title: target.session.title.clone(),
+                target_workspace_label: Some(target.workspace_label.clone()),
+                text: text.clone(),
+                status: steward_pending_messages::STATUS_PENDING.to_string(),
+                created_at: now,
+                resolved_at: None,
+            };
+            steward_pending_messages::insert(&db.0, &row)?;
+            Ok(StewardReply::ConversationMessagePending(Box::new(
+                super::kernel::ConversationMessagePendingPayload {
+                    pending_id,
+                    target_session_id: target.session.id,
+                    target_title: target.session.title,
+                    target_workspace_label: Some(target.workspace_label),
+                    text,
+                    confirm_handle: "steward_confirm_conversation_message".into(),
+                },
+            )))
+        })
+        .await
+        .map_err(|e| StewardError::Store(format!("join error: {e}")))??;
+        Ok(ToolOutcome::Suspend(reply))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1288,7 +1644,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_has_twelve_tools_in_order() {
+    fn builtin_registry_has_sixteen_tools_in_order() {
         let reg = StewardToolRegistry::with_builtin_tools();
         assert_eq!(
             reg.names(),
@@ -1305,6 +1661,10 @@ mod tests {
                 "memory_recall",
                 "memory_dispatch",
                 "memory_grant_decide",
+                "list_conversations",
+                "open_conversation",
+                "close_conversation",
+                "send_conversation_message",
             ]
         );
     }
@@ -1316,6 +1676,7 @@ mod tests {
             "propose_config_change",
             "propose_team_dispatch",
             "dispatch_task_now",
+            "send_conversation_message",
         ];
         for name in reg.names() {
             let tool = reg.get(name).unwrap();
@@ -1334,7 +1695,7 @@ mod tests {
     fn tool_defs_serialization_format() {
         let reg = StewardToolRegistry::with_builtin_tools();
         let defs = reg.tool_defs();
-        assert_eq!(defs.len(), 12);
+        assert_eq!(defs.len(), 16);
         for def in &defs {
             assert!(!def.name.is_empty());
             assert!(!def.description.is_empty());
@@ -1819,5 +2180,286 @@ mod tests {
             }
             other => panic!("expected Result, got {other:?}"),
         }
+    }
+
+    fn ctx_with_bus(
+        db_path: Arc<str>,
+    ) -> (StewardToolContext, tokio::sync::broadcast::Receiver<Event>) {
+        let bus = EventBus::new(32);
+        let rx = bus.subscribe();
+        (
+            StewardToolContext {
+                bus: Some(bus),
+                ..ctx(db_path)
+            },
+            rx,
+        )
+    }
+
+    fn seed_workspace(conn: &rusqlite::Connection, id: &str, root: &str, name: Option<&str>) {
+        workspaces::insert(
+            conn,
+            &workspaces::WorkspaceEntry {
+                id: id.to_string(),
+                root_path: root.to_string(),
+                color_tag: String::new(),
+                created_at: 1,
+                is_active: false,
+                is_pinned: false,
+                name: name.map(str::to_string),
+            },
+        )
+        .unwrap();
+    }
+
+    fn seed_conversation(
+        conn: &rusqlite::Connection,
+        id: &str,
+        title: &str,
+        workspace_id: &str,
+        updated_at: i64,
+    ) {
+        let s = crate::domain::Session::new_chat(id.to_string(), title.to_string(), updated_at);
+        sessions::insert(conn, &s).unwrap();
+        sessions::set_workspace_id(conn, id, workspace_id).unwrap();
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+            rusqlite::params![id, updated_at],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_conversations_returns_details_across_workspaces() {
+        let reg = StewardToolRegistry::with_builtin_tools();
+        let dbp = db_path().await;
+        {
+            let db = Db::open(&dbp).unwrap();
+            seed_workspace(&db.0, "ws-a", "/tmp/a", Some("Alpha"));
+            seed_workspace(&db.0, "ws-b", "/tmp/b", None);
+            seed_conversation(&db.0, "s1", "Fix login", "ws-a", 300);
+            seed_conversation(&db.0, "s2", "Deploy", "ws-b", 200);
+            seed_conversation(&db.0, "s-legacy", "Legacy", "__migrated__", 100);
+            seed_conversation(&db.0, "s-arch", "Archived", "ws-a", 400);
+            db.0.execute(
+                "UPDATE sessions SET archived_at = 5 WHERE id = 's-arch'",
+                [],
+            )
+            .unwrap();
+            sessions::add_participant(&db.0, "s1", crate::domain::AgentRefKind::Role, "role-x", 1)
+                .unwrap();
+            crate::store::repos::message_queue::enqueue(&db.0, "s2", "queued 1").unwrap();
+            crate::store::repos::message_queue::enqueue(&db.0, "s2", "queued 2").unwrap();
+        }
+        let out = reg
+            .execute("list_conversations", &ctx(Arc::clone(&dbp)), &json!({}))
+            .await
+            .unwrap();
+        let value = match out {
+            ToolOutcome::Result(v) => v,
+            other => panic!("expected Result, got {other:?}"),
+        };
+        let items = value.as_array().unwrap();
+        assert_eq!(items.len(), 2, "archived/legacy sessions must be excluded");
+        assert_eq!(items[0]["id"], "s1");
+        assert_eq!(items[0]["workspace_id"], "ws-a");
+        assert_eq!(items[0]["workspace_name"], "Alpha");
+        assert_eq!(items[0]["participants"], json!(["role-x"]));
+        assert_eq!(items[0]["busy"], false);
+        assert_eq!(items[0]["queued_messages"], 0);
+        assert_eq!(items[0]["updated_at"], 300);
+        assert_eq!(items[1]["id"], "s2");
+        assert_eq!(items[1]["workspace_name"], "/tmp/b");
+        assert_eq!(items[1]["queued_messages"], 2);
+    }
+
+    #[tokio::test]
+    async fn list_conversations_clamps_and_validates_limit() {
+        let reg = StewardToolRegistry::with_builtin_tools();
+        let c = ctx(db_path().await);
+        let err = reg
+            .execute("list_conversations", &c, &json!({"limit": "x"}))
+            .await
+            .expect_err("non-integer limit must be rejected");
+        assert!(matches!(err, StewardError::Intent(_)));
+        let out = reg
+            .execute("list_conversations", &c, &json!({"limit": 999}))
+            .await
+            .unwrap();
+        assert!(matches!(out, ToolOutcome::Result(_)));
+    }
+
+    #[tokio::test]
+    async fn open_conversation_publishes_domain_event_with_workspace_label() {
+        let reg = StewardToolRegistry::with_builtin_tools();
+        let dbp = db_path().await;
+        {
+            let db = Db::open(&dbp).unwrap();
+            seed_workspace(&db.0, "ws-a", "/tmp/a", Some("Alpha"));
+            seed_conversation(&db.0, "s1", "Fix login", "ws-a", 100);
+        }
+        let (c, mut rx) = ctx_with_bus(Arc::clone(&dbp));
+        let out = reg
+            .execute("open_conversation", &c, &json!({"session_id": "s1"}))
+            .await
+            .unwrap();
+        match out {
+            ToolOutcome::Result(v) => {
+                assert_eq!(v["requested"], true);
+                assert_eq!(v["workspace_id"], "ws-a");
+            }
+            other => panic!("expected Result, got {other:?}"),
+        }
+        let ev = rx.try_recv().expect("open event");
+        assert_eq!(ev.topic, "conversation.open_requested");
+        assert_eq!(ev.payload["sessionId"], "s1");
+        assert_eq!(ev.payload["workspaceId"], "ws-a");
+        assert_eq!(ev.payload["workspaceLabel"], "Alpha");
+    }
+
+    #[tokio::test]
+    async fn close_conversation_publishes_domain_event() {
+        let reg = StewardToolRegistry::with_builtin_tools();
+        let dbp = db_path().await;
+        {
+            let db = Db::open(&dbp).unwrap();
+            seed_workspace(&db.0, "ws-a", "/tmp/a", None);
+            seed_conversation(&db.0, "s1", "Fix login", "ws-a", 100);
+        }
+        let (c, mut rx) = ctx_with_bus(Arc::clone(&dbp));
+        let out = reg
+            .execute("close_conversation", &c, &json!({"session_id": "s1"}))
+            .await
+            .unwrap();
+        assert!(matches!(out, ToolOutcome::Result(_)));
+        let ev = rx.try_recv().expect("close event");
+        assert_eq!(ev.topic, "conversation.close_requested");
+        assert_eq!(ev.payload["sessionId"], "s1");
+    }
+
+    #[tokio::test]
+    async fn open_and_close_require_event_bus() {
+        let reg = StewardToolRegistry::with_builtin_tools();
+        let dbp = db_path().await;
+        {
+            let db = Db::open(&dbp).unwrap();
+            seed_workspace(&db.0, "ws-a", "/tmp/a", None);
+            seed_conversation(&db.0, "s1", "Fix login", "ws-a", 100);
+        }
+        let c = ctx(dbp);
+        let err = reg
+            .execute("open_conversation", &c, &json!({"session_id": "s1"}))
+            .await
+            .expect_err("bus-less open must fail");
+        assert!(matches!(err, StewardError::UiUnavailable(_)));
+        let err = reg
+            .execute("close_conversation", &c, &json!({"session_id": "s1"}))
+            .await
+            .expect_err("bus-less close must fail");
+        assert!(matches!(err, StewardError::UiUnavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn conversation_tools_reject_invalid_targets() {
+        let reg = StewardToolRegistry::with_builtin_tools();
+        let dbp = db_path().await;
+        {
+            let db = Db::open(&dbp).unwrap();
+            seed_workspace(&db.0, "ws-a", "/tmp/a", None);
+            seed_conversation(&db.0, "s-arch", "Archived", "ws-a", 10);
+            db.0.execute(
+                "UPDATE sessions SET archived_at = 5 WHERE id = 's-arch'",
+                [],
+            )
+            .unwrap();
+            seed_conversation(&db.0, "s-legacy", "Legacy", "__migrated__", 10);
+            seed_conversation(&db.0, "s-steward", "Steward", "ws-a", 10);
+            db.0.execute(
+                "INSERT INTO steward_sessions (id, steward_id, title, goal, created_at, updated_at)
+                 VALUES ('s-steward', 'st1', '', NULL, 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let (c, _rx) = ctx_with_bus(Arc::clone(&dbp));
+        for sid in ["s-arch", "s-legacy", "s-steward"] {
+            let err = reg
+                .execute("open_conversation", &c, &json!({"session_id": sid}))
+                .await
+                .expect_err("invalid target must be rejected");
+            assert!(matches!(err, StewardError::Intent(_)), "{sid}: {err:?}");
+        }
+        let err = reg
+            .execute("open_conversation", &c, &json!({"session_id": "missing"}))
+            .await
+            .expect_err("missing target must be rejected");
+        assert!(matches!(err, StewardError::NotFound { .. }));
+        let err = reg
+            .execute(
+                "send_conversation_message",
+                &c,
+                &json!({"session_id": "missing", "text": "hi"}),
+            )
+            .await
+            .expect_err("missing target must be rejected");
+        assert!(matches!(err, StewardError::NotFound { .. }));
+    }
+
+    #[tokio::test]
+    async fn send_conversation_message_creates_pending_row_and_suspends() {
+        let reg = StewardToolRegistry::with_builtin_tools();
+        let dbp = db_path().await;
+        {
+            let db = Db::open(&dbp).unwrap();
+            seed_workspace(&db.0, "ws-a", "/tmp/a", Some("Alpha"));
+            seed_conversation(&db.0, "s1", "Fix login", "ws-a", 100);
+        }
+        let c = ctx(Arc::clone(&dbp));
+        let err = reg
+            .execute(
+                "send_conversation_message",
+                &c,
+                &json!({"session_id": "s1", "text": "   "}),
+            )
+            .await
+            .expect_err("empty text must be rejected");
+        assert!(matches!(err, StewardError::Intent(_)));
+        let out = reg
+            .execute(
+                "send_conversation_message",
+                &c,
+                &json!({"session_id": "s1", "text": "  run the tests  "}),
+            )
+            .await
+            .unwrap();
+        let reply = match out {
+            ToolOutcome::Suspend(r) => r,
+            other => panic!("expected Suspend, got {other:?}"),
+        };
+        let json = serde_json::to_value(&reply).unwrap();
+        assert_eq!(json["type"], "conversation_message_pending");
+        assert!(json["pending_id"].is_string());
+        let roundtrip: StewardReply = serde_json::from_value(json).unwrap();
+        let StewardReply::ConversationMessagePending(payload) = roundtrip else {
+            panic!("expected ConversationMessagePending");
+        };
+        assert_eq!(payload.target_session_id, "s1");
+        assert_eq!(payload.target_title, "Fix login");
+        assert_eq!(payload.target_workspace_label.as_deref(), Some("Alpha"));
+        assert_eq!(payload.text, "run the tests");
+        assert_eq!(
+            payload.confirm_handle,
+            "steward_confirm_conversation_message"
+        );
+        let pending_id = payload.pending_id;
+        let db = Db::open(&dbp).unwrap();
+        let row = steward_pending_messages::get(&db.0, &pending_id)
+            .unwrap()
+            .expect("pending row");
+        assert_eq!(row.status, steward_pending_messages::STATUS_PENDING);
+        assert_eq!(row.target_session_id, "s1");
+        assert_eq!(row.target_title, "Fix login");
+        assert_eq!(row.text, "run the tests");
+        assert_eq!(row.steward_session_id, "sess-1");
     }
 }
