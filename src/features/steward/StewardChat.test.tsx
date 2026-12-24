@@ -141,7 +141,9 @@ describe("StewardChat v2 — streaming render", () => {
     });
     // rAF batching may merge deltas — the accumulated buffer must render.
     await waitFor(() => expect(screen.getByText("你好，我是管家。")).toBeInTheDocument());
-    expect(screen.getByText("▍")).toBeInTheDocument();
+    // MarkdownView renders the streaming cursor as a pulsing bar (RoleAgent
+    // transcript contract), not a literal glyph.
+    expect(document.querySelector(".animate-pulse")).not.toBeNull();
 
     // Authoritative takeover: steward.message replaces the streamed buffer.
     act(() => {
@@ -154,7 +156,7 @@ describe("StewardChat v2 — streaming render", () => {
     await waitFor(() =>
       expect(screen.getByText("你好，我是糯米管家，请问有什么可以帮你？")).toBeInTheDocument(),
     );
-    expect(screen.queryByText("▍")).toBeNull();
+    expect(document.querySelector(".animate-pulse")).toBeNull();
 
     // The IPC return commits the final turn and closes the live bubble.
     await act(async () => {
@@ -163,7 +165,7 @@ describe("StewardChat v2 — streaming render", () => {
       );
     });
     await waitFor(() => expect(screen.getByText("你好")).toBeInTheDocument());
-    expect(screen.queryByText("▍")).toBeNull();
+    expect(document.querySelector(".animate-pulse")).toBeNull();
   });
 
   it("marks the turn degraded on steward.llm_failed and offers one-click resend", async () => {

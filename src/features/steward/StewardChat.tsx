@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect } from "react";
-import type { ReactNode } from "react";
+import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useStickToBottom } from "../../components/ui/useStickToBottom";
 import { ipc } from "../../lib/ipc/client";
@@ -12,6 +12,14 @@ import { StewardSettingsPanel } from "./StewardSettingsPanel";
 import { StewardComposer } from "./StewardComposer";
 import { BtwPanel } from "../btw/BtwPanel";
 import { StandaloneStewardBridge } from "./StewardRuntime";
+import { SpeakerAside } from "../chat/SpeakerAside";
+import { MarkdownView } from "../chat/MarkdownView";
+import {
+  BubbleToolbar,
+  BTW_ICON,
+  makeCopyAction,
+  type BubbleToolbarAction,
+} from "../chat/BubbleToolbar";
 import {
   useStewardStore,
   type StewardLiveTurn,
@@ -20,6 +28,7 @@ import {
 
 export function StewardChat(): ReactNode {
   const { t } = useTranslation();
+  const stewardName = t("shell.navSteward");
   const currentSessionId = useStewardStore((s) => s.sessionId);
   const messages = useStewardStore((s) => s.messages);
   const ensureError = useStewardStore((s) => s.ensureError);
@@ -29,6 +38,9 @@ export function StewardChat(): ReactNode {
   const sendText = useStewardStore((s) => s.sendMessage);
   const reloadMessages = useStewardStore((s) => s.reloadMessages);
   const [panelOpen, setPanelOpen] = useState(false);
+  // WeChat-style bubble toolbar: at most one message's toolbar is open at a
+  // time (same behavior as the RoleAgent transcript).
+  const [toolbarId, setToolbarId] = useState<string | null>(null);
   // ADR-0047: BTW side question panel (read-only, never persisted as a turn).
   // An anchor pins the question to one bubble; empty object = global ask.
   const [btw, setBtw] = useState<{ contextSeq?: number; contextText?: string } | null>(null);
@@ -54,6 +66,18 @@ export function StewardChat(): ReactNode {
     },
     [sendText],
   );
+  // Clicking anywhere outside a message row closes the open toolbar.
+  useEffect(() => {
+    if (toolbarId === null) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if ((e.target as HTMLElement).closest("[data-entry-id]") === null) {
+        setToolbarId(null);
+      }
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [toolbarId]);
+
   const pendingStewardSend = useUiStore((s) => s.pendingStewardSend);
 
   // Editor Tab selection action: consume the one-shot message once the
@@ -81,17 +105,18 @@ export function StewardChat(): ReactNode {
       <StandaloneStewardBridge />
     <div className="flex h-full">
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex shrink-0 items-center justify-end border-b border-ink-muted/20 px-3 py-1">
+        <div className="flex shrink-0 justify-end px-3 pt-1 pb-0">
           <button
             type="button"
             aria-label="管家设置"
-            className="rounded p-1 text-ink-muted hover:bg-surface hover:text-ink"
+            title="管家设置"
+            className="flex size-6 items-center justify-center rounded text-ink-muted hover:bg-surface-overlay hover:text-ink-accent focus-visible:ring-2 focus-visible:ring-ink-accent"
             onClick={() => setPanelOpen(true)}
           >
-            <Icon name="more" size={16} />
+            <Icon name="more" size={14} />
           </button>
         </div>
-        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto p-4">
+        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto pb-2 pt-1">
           {currentSessionId === null ? (
             <div className="flex h-full items-center justify-center text-sm text-ink-muted">
               {ensureError
@@ -103,38 +128,57 @@ export function StewardChat(): ReactNode {
               向管家发送消息，例如"诊断应用状态"、"触发进化"等
             </div>
           ) : (
-            <div className="space-y-3">
-              {messages.map((msg, i) => (
-                <MessageBubble
-                  key={i}
-                  msg={msg}
-                  sessionId={currentSessionId}
-                  onResend={handleResend}
-                  busy={sending}
-                  onBtw={
-                    msg.seq !== undefined
-                      ? () => setBtw({ contextSeq: msg.seq, contextText: msg.text })
-                      : undefined
-                  }
-                />
-              ))}
+            <>
+              {messages.map((msg, i) => {
+                const entryId = msg.seq !== undefined ? `m${msg.seq}` : `steward-${i}`;
+                return (
+                  <MessageBubble
+                    key={entryId}
+                    entryId={entryId}
+                    msg={msg}
+                    stewardName={stewardName}
+                    sessionId={currentSessionId}
+                    onResend={handleResend}
+                    busy={sending}
+                    roleGap={i > 0 && messages[i - 1]?.role !== msg.role}
+                    onBtw={
+                      msg.seq !== undefined
+                        ? () => setBtw({ contextSeq: msg.seq, contextText: msg.text })
+                        : undefined
+                    }
+                    toolbarOpen={toolbarId === entryId}
+                    onToolbarToggle={() =>
+                      setToolbarId((prev) => (prev === entryId ? null : entryId))
+                    }
+                    onToolbarClose={() => setToolbarId(null)}
+                  />
+                );
+              })}
               {live !== null && (
                 <>
-                  <MessageBubble msg={{ role: "user", text: live.userText }} />
-                  <LiveStewardBubble live={live} pending={sending} />
+                  <MessageBubble
+                    entryId="live-user"
+                    msg={{ role: "user", text: live.userText }}
+                    stewardName={stewardName}
+                    roleGap={
+                      messages.length > 0 && messages[messages.length - 1]?.role !== "user"
+                    }
+                    toolbarOpen={toolbarId === "live-user"}
+                    onToolbarToggle={() =>
+                      setToolbarId((prev) => (prev === "live-user" ? null : "live-user"))
+                    }
+                    onToolbarClose={() => setToolbarId(null)}
+                  />
+                  <LiveStewardBubble
+                    entryId="live-steward"
+                    live={live}
+                    pending={sending}
+                    stewardName={stewardName}
+                  />
                 </>
               )}
-            </div>
+            </>
           )}
-        </div>
-        <div className="flex items-center justify-end px-3 pt-1">
-          <button
-            type="button"
-            onClick={() => setBtw({})}
-            className="rounded px-2 py-0.5 text-xs text-ink-muted hover:bg-surface-overlay"
-          >
-            {t("btw.open")}
-          </button>
         </div>
         <StewardComposer
           sessionId={currentSessionId}
@@ -171,69 +215,127 @@ export function StewardChat(): ReactNode {
   );
 }
 
+function StewardRow({
+  entryId,
+  name,
+  isUser = false,
+  roleGap = false,
+  children,
+}: {
+  entryId: string;
+  name: string;
+  isUser?: boolean;
+  roleGap?: boolean;
+  children: ReactNode;
+}): ReactNode {
+  return (
+    <div
+      data-entry-id={entryId}
+      className={`flex gap-2 px-3 py-1 ${roleGap ? "mt-2" : ""} ${
+        isUser ? "flex-row-reverse" : ""
+      }`}
+    >
+      <SpeakerAside name={name} seed="steward" isUser={isUser} />
+      {children}
+    </div>
+  );
+}
+
 function MessageBubble({
+  entryId,
   msg,
+  stewardName,
   sessionId,
   onResend,
   busy,
   onBtw,
+  roleGap = false,
+  toolbarOpen = false,
+  onToolbarToggle,
+  onToolbarClose,
 }: {
+  entryId: string;
   msg: StewardChatMessage;
+  stewardName: string;
   sessionId?: string;
   onResend?: (text: string) => void;
   busy?: boolean;
   /** Opens the side-question panel anchored at this message (ADR-0047). */
   onBtw?: () => void;
+  roleGap?: boolean;
+  toolbarOpen?: boolean;
+  onToolbarToggle?: () => void;
+  onToolbarClose?: () => void;
 }): ReactNode {
   const { t } = useTranslation();
+  const closeToolbar = onToolbarClose ?? (() => {});
+  const actions: BubbleToolbarAction[] = [];
+  if (onBtw !== undefined) {
+    actions.push({
+      key: "btw",
+      label: t("chat.btw"),
+      icon: BTW_ICON,
+      onClick: () => {
+        closeToolbar();
+        onBtw();
+      },
+    });
+  }
+  const copyAction = makeCopyAction(msg.text, t, closeToolbar);
+  if (copyAction !== null) actions.push(copyAction);
+  const toolbarAvailable = actions.length > 0 && onToolbarToggle !== undefined;
+
+  const handleBubbleClick = (e: ReactMouseEvent<HTMLDivElement>): void => {
+    if (!toolbarAvailable) return;
+    if ((e.target as HTMLElement).closest("a, button") !== null) return;
+    if ((window.getSelection()?.toString() ?? "") !== "") return;
+    onToolbarToggle!();
+  };
+
   if (msg.role === "user") {
     return (
-      <div className="flex justify-end">
-        <div className="max-w-[80%] rounded bg-surface-overlay px-3 py-2 text-sm text-ink">
-          {msg.text}
-          {onBtw !== undefined && (
-            <div className="mt-1 text-right">
-              <button
-                type="button"
-                className="rounded px-1 py-0.5 text-[11px] text-ink-muted hover:bg-surface"
-                onClick={onBtw}
-              >
-                {t("chat.btw")}
-              </button>
-            </div>
-          )}
+      <StewardRow entryId={entryId} name={t("chat.you")} isUser roleGap={roleGap}>
+        <div
+          onClick={handleBubbleClick}
+          className={`relative max-w-[80%] rounded-lg bg-ink-accent/20 px-3 py-2 text-sm text-ink ${
+            toolbarAvailable ? "cursor-pointer" : ""
+          }`}
+        >
+          {toolbarOpen && <BubbleToolbar actions={actions} align="right" />}
+          <MarkdownView text={msg.text} />
         </div>
-      </div>
+      </StewardRow>
     );
   }
   const reply = msg.reply;
   if (reply && reply.type === "config_proposal" && sessionId !== undefined) {
-    return <ConfigProposalBubble reply={reply} sessionId={sessionId} />;
+    return (
+      <StewardRow entryId={entryId} name={stewardName} roleGap={roleGap}>
+        <ConfigProposalBubble reply={reply} sessionId={sessionId} />
+      </StewardRow>
+    );
   }
   if (reply && reply.type === "task_dispatch_pending") {
-    return <TaskDispatchBubble reply={reply} />;
+    return (
+      <StewardRow entryId={entryId} name={stewardName} roleGap={roleGap}>
+        <TaskDispatchBubble reply={reply} />
+      </StewardRow>
+    );
   }
   return (
-    <div className="flex justify-start">
+    <StewardRow entryId={entryId} name={stewardName} roleGap={roleGap}>
       <div
-        className={`max-w-[80%] whitespace-pre-wrap rounded px-3 py-2 text-sm text-ink ${
+        onClick={handleBubbleClick}
+        className={`relative max-w-[80%] rounded-lg px-3 py-2 text-sm text-ink ${
+          toolbarAvailable ? "cursor-pointer" : ""
+        } ${
           msg.failed === true
             ? "border border-dashed border-state-danger bg-state-danger/10"
-            : "bg-surface-raised"
+            : "border border-ink-muted/40 bg-surface-raised"
         }`}
       >
-        {msg.text}
-        {onBtw !== undefined && (
-          <div className="mt-1 text-right">
-            <button
-              type="button"
-              className="rounded px-1 py-0.5 text-[11px] text-ink-muted hover:bg-surface"
-              onClick={onBtw}
-            >
-              {t("chat.btw")}
-            </button>
-          </div>
-        )}
+        {toolbarOpen && <BubbleToolbar actions={actions} align="left" />}
+        <MarkdownView text={msg.text} />
         {msg.failed === true && msg.resendText !== undefined && onResend !== undefined && (
           <div className="mt-2">
             <button
@@ -247,27 +349,35 @@ function MessageBubble({
           </div>
         )}
       </div>
-    </div>
+    </StewardRow>
   );
 }
 
-/** Live (in-flight) steward bubble: streaming → tool call → authoritative takeover. */function LiveStewardBubble({ live, pending }: { live: StewardLiveTurn; pending: boolean }): ReactNode {
+/** Live (in-flight) steward bubble: streaming → tool call → authoritative takeover. */
+function LiveStewardBubble({
+  entryId,
+  live,
+  pending,
+  stewardName,
+}: {
+  entryId: string;
+  live: StewardLiveTurn;
+  pending: boolean;
+  stewardName: string;
+}): ReactNode {
   const text = live.authoritativeText ?? live.streamText;
   return (
-    <div className="flex justify-start">
-      <div className="max-w-[80%] rounded bg-surface-raised px-3 py-2 text-sm text-ink">
+    <StewardRow entryId={entryId} name={stewardName} roleGap>
+      <div className="relative max-w-[80%] rounded-lg border border-ink-muted/40 bg-surface-raised px-3 py-2 text-sm text-ink">
         {text.length > 0 ? (
-          <>
-            <span className="whitespace-pre-wrap">{text}</span>
-            {live.authoritativeText === null && <span className="animate-pulse">▍</span>}
-          </>
+          <MarkdownView text={text} streaming={live.authoritativeText === null} />
         ) : live.activeTool !== null ? (
           <span className="text-ink-muted">正在调用工具 {live.activeTool}...</span>
         ) : pending ? (
           <span className="text-ink-muted">思考中...</span>
         ) : null}
       </div>
-    </div>
+    </StewardRow>
   );
 }
 
@@ -300,35 +410,33 @@ function ConfigProposalBubble({
   });
   const busy = confirmMut.isPending || cancelMut.isPending;
   return (
-    <div className="flex justify-start">
-      <div className="max-w-[80%] rounded bg-surface-raised p-3">
-        <p className="mb-2 text-sm font-medium text-ink">配置变更建议</p>
-        <pre className="mb-3 max-h-60 overflow-auto rounded bg-surface px-2 py-1 text-xs text-ink-muted">
-          {reply.diff}
-        </pre>
-        {resolution === "pending" ? (
-          <div className="flex gap-2">
-            <button
-              className="rounded bg-ink-accent px-3 py-1 text-xs text-surface disabled:opacity-50"
-              onClick={() => confirmMut.mutate()}
-              disabled={busy}
-            >
-              {confirmMut.isPending ? "确认中..." : "确认变更"}
-            </button>
-            <button
-              className="rounded border border-ink-muted/40 px-3 py-1 text-xs text-ink-muted hover:bg-surface disabled:opacity-50"
-              onClick={() => cancelMut.mutate()}
-              disabled={busy}
-            >
-              {cancelMut.isPending ? "取消中..." : "取消"}
-            </button>
-          </div>
-        ) : (
-          <p className="text-xs text-ink-muted">
-            {resolution === "confirmed" ? "已确认生效" : "已取消，配置保持不变"}
-          </p>
-        )}
-      </div>
+    <div className="max-w-[80%] rounded-lg border border-ink-muted/40 bg-surface-raised p-3">
+      <p className="mb-2 text-sm font-medium text-ink">配置变更建议</p>
+      <pre className="mb-3 max-h-60 overflow-auto rounded bg-surface px-2 py-1 text-xs text-ink-muted">
+        {reply.diff}
+      </pre>
+      {resolution === "pending" ? (
+        <div className="flex gap-2">
+          <button
+            className="rounded bg-ink-accent px-3 py-1 text-xs text-surface disabled:opacity-50"
+            onClick={() => confirmMut.mutate()}
+            disabled={busy}
+          >
+            {confirmMut.isPending ? "确认中..." : "确认变更"}
+          </button>
+          <button
+            className="rounded border border-ink-muted/40 px-3 py-1 text-xs text-ink-muted hover:bg-surface disabled:opacity-50"
+            onClick={() => cancelMut.mutate()}
+            disabled={busy}
+          >
+            {cancelMut.isPending ? "取消中..." : "取消"}
+          </button>
+        </div>
+      ) : (
+        <p className="text-xs text-ink-muted">
+          {resolution === "confirmed" ? "已确认生效" : "已取消，配置保持不变"}
+        </p>
+      )}
     </div>
   );
 }
@@ -353,36 +461,34 @@ function TaskDispatchBubble({
   });
   const busy = confirmMut.isPending;
   return (
-    <div className="flex justify-start">
-      <div className="max-w-[80%] rounded bg-surface-raised p-3">
-        <p className="mb-2 text-sm font-medium text-ink">任务派发确认</p>
-        <p className="mb-3 text-xs text-ink-muted">
-          将任务 <span className="font-mono text-ink">{reply.task_id}</span> 派发给团队{" "}
-          <span className="font-mono text-ink">{reply.team_id}</span> 执行。
+    <div className="max-w-[80%] rounded-lg border border-ink-muted/40 bg-surface-raised p-3">
+      <p className="mb-2 text-sm font-medium text-ink">任务派发确认</p>
+      <p className="mb-3 text-xs text-ink-muted">
+        将任务 <span className="font-mono text-ink">{reply.task_id}</span> 派发给团队{" "}
+        <span className="font-mono text-ink">{reply.team_id}</span> 执行。
+      </p>
+      {resolution === "pending" ? (
+        <div className="flex gap-2">
+          <button
+            className="rounded bg-ink-accent px-3 py-1 text-xs text-surface disabled:opacity-50"
+            onClick={() => confirmMut.mutate(true)}
+            disabled={busy}
+          >
+            {confirmMut.isPending ? "启动中..." : "确认派发"}
+          </button>
+          <button
+            className="rounded border border-ink-muted/40 px-3 py-1 text-xs text-ink-muted hover:bg-surface disabled:opacity-50"
+            onClick={() => confirmMut.mutate(false)}
+            disabled={busy}
+          >
+            拒绝
+          </button>
+        </div>
+      ) : (
+        <p className="text-xs text-ink-muted">
+          {resolution === "confirmed" ? "已确认，团队运行已启动" : "已拒绝本次派发"}
         </p>
-        {resolution === "pending" ? (
-          <div className="flex gap-2">
-            <button
-              className="rounded bg-ink-accent px-3 py-1 text-xs text-surface disabled:opacity-50"
-              onClick={() => confirmMut.mutate(true)}
-              disabled={busy}
-            >
-              {confirmMut.isPending ? "启动中..." : "确认派发"}
-            </button>
-            <button
-              className="rounded border border-ink-muted/40 px-3 py-1 text-xs text-ink-muted hover:bg-surface disabled:opacity-50"
-              onClick={() => confirmMut.mutate(false)}
-              disabled={busy}
-            >
-              拒绝
-            </button>
-          </div>
-        ) : (
-          <p className="text-xs text-ink-muted">
-            {resolution === "confirmed" ? "已确认，团队运行已启动" : "已拒绝本次派发"}
-          </p>
-        )}
-      </div>
+      )}
     </div>
   );
 }
